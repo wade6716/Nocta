@@ -1,6 +1,13 @@
 import { create } from 'zustand';
 import { EmbyItem, EmbyMediaSource, MappedTrack } from '../api/embyClient';
 import { HwdecMode, ToneMappingMode, VideoAspectPreset } from '../player/types';
+import {
+  clampSubtitleBackOpacity,
+  clampSubtitleBorderSize,
+  clampSubtitleOpacity,
+  DEFAULT_SUBTITLE_COLOR,
+  normalizeHexColor,
+} from '../player/subtitleStyleUtils';
 
 export type DanmakuColorMode = 'vibrant' | 'monochrome' | 'blocked';
 
@@ -77,6 +84,13 @@ export interface PlayerPreferences {
   subDelay: number; // 秒
   subScale: number; // 0.6 ~ 1.8
   subPos: number; // 50 ~ 100
+  subOpacity: number; // 30 ~ 100
+  subColor: string; // #RRGGBB
+  subBorderSize: number; // 0 ~ 5
+  subBackOpacity: number; // 0 ~ 85
+  subBold: boolean;
+  subOverrideAssStyle: boolean;
+  subAvoidOsd: boolean;
   autoPlayNext: boolean; // 自动连播下一集
   pauseOnHeadphoneDisconnect: boolean; // 耳机摘下或断开连接时自动暂停
   defaultBottomAlign: boolean; // 宽银幕画面沉浸贴底全局默认开关
@@ -259,6 +273,13 @@ export const DEFAULT_PLAYER_PREFERENCES: PlayerPreferences = {
   subDelay: 0,
   subScale: 1.0,
   subPos: 100,
+  subOpacity: 100,
+  subColor: DEFAULT_SUBTITLE_COLOR,
+  subBorderSize: 2.5,
+  subBackOpacity: 0,
+  subBold: false,
+  subOverrideAssStyle: false,
+  subAvoidOsd: true,
   autoPlayNext: true,
   pauseOnHeadphoneDisconnect: true,
   defaultBottomAlign: false,
@@ -306,6 +327,21 @@ export function normalizePlayerPreferences(
     colorAdjust: raw?.colorAdjust
       ? { ...base.colorAdjust, ...raw.colorAdjust }
       : { ...base.colorAdjust },
+    subScale: Number.isFinite(Number(merged.subScale))
+      ? Math.max(0.6, Math.min(1.8, Math.round(Number(merged.subScale) * 100) / 100))
+      : base.subScale,
+    subPos: clampInt(merged.subPos, 50, 100, base.subPos),
+    subOpacity: clampSubtitleOpacity(merged.subOpacity, base.subOpacity),
+    subColor: normalizeHexColor(merged.subColor, base.subColor),
+    subBorderSize: clampSubtitleBorderSize(merged.subBorderSize, base.subBorderSize),
+    subBackOpacity: clampSubtitleBackOpacity(merged.subBackOpacity, base.subBackOpacity),
+    subBold: typeof merged.subBold === 'boolean' ? merged.subBold : base.subBold,
+    subOverrideAssStyle:
+      typeof merged.subOverrideAssStyle === 'boolean'
+        ? merged.subOverrideAssStyle
+        : base.subOverrideAssStyle,
+    subAvoidOsd:
+      typeof merged.subAvoidOsd === 'boolean' ? merged.subAvoidOsd : base.subAvoidOsd,
     pauseOnHeadphoneDisconnect:
       typeof merged.pauseOnHeadphoneDisconnect === 'boolean'
         ? merged.pauseOnHeadphoneDisconnect

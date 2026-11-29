@@ -49,6 +49,8 @@ export const OsdOverlayPage: React.FC = () => {
   const [comments, setComments] = useState<OsdCommentsPayload>([]);
   const [rawComments, setRawComments] = useState<OsdRawCommentsPayload>([]);
   const [osdVisible, setOsdVisible] = useState(true);
+  const [bottomSafeMaxSubPos, setBottomSafeMaxSubPos] = useState<number>(86);
+  const [isSubPosPreviewing, setIsSubPosPreviewing] = useState(false);
 
   const [activePanel, setActivePanel] = useState<ActivePanelType>('none');
   const [isProxyModalOpen, setIsProxyModalOpen] = useState(false);
@@ -251,6 +253,17 @@ export const OsdOverlayPage: React.FC = () => {
       document.body.style.cursor = 'default';
     };
   }, [resetHideTimer, sync?.paused, sync?.isLoading, isAnyPanelOpen]);
+
+  const hasSync = Boolean(sync);
+  const syncIsLoading = Boolean(sync?.isLoading);
+  useEffect(() => {
+    if (!hasSync) return;
+    send({
+      type: 'osd-visibility',
+      visible: osdVisible || syncIsLoading,
+      safeMaxSubPos: bottomSafeMaxSubPos,
+    });
+  }, [hasSync, osdVisible, syncIsLoading, bottomSafeMaxSubPos, send]);
 
   const handleVideoClick = useCallback(() => {
     if (contextMenu.visible) {
@@ -602,6 +615,8 @@ export const OsdOverlayPage: React.FC = () => {
 
       <PlayerOsd
         overlayMode
+        dimBottomBar={isSubPosPreviewing}
+        onBottomBarMetricsChange={setBottomSafeMaxSubPos}
         title={sync.title}
         subtitle={sync.subtitle}
         visible={osdVisible || sync.isLoading}
@@ -805,6 +820,10 @@ export const OsdOverlayPage: React.FC = () => {
           onVolumeChange={(volume) => send({ type: 'volume', volume })}
           hasNextEpisode={Boolean(sync.hasNextEpisode)}
           nextPreloadStatus={sync.nextPreloadStatus ?? null}
+          onSubPosPreviewChange={(active) => {
+            setIsSubPosPreviewing(active);
+            send({ type: 'sub-pos-preview', active });
+          }}
         />
       )}
 

@@ -132,6 +132,8 @@ export type OsdCommand =
   | { type: 'toggle-danmaku' }
   | { type: 'danmaku-offset-delta'; delta: number }
   | { type: 'sub-delay-delta'; delta: number }
+  | { type: 'osd-visibility'; visible: boolean; safeMaxSubPos?: number }
+  | { type: 'sub-pos-preview'; active: boolean }
   | { type: 'toggle-fullscreen' }
   | { type: 'toggle-window-mode' }
   | { type: 'back' }

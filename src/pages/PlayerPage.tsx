@@ -91,6 +91,10 @@ import { useDanmakuSession } from '../player/hooks/useDanmakuSession';
 import { useMacOsdOverlaySync } from '../player/hooks/useMacOsdOverlaySync';
 import { useNextEpisodePreloader } from '../player/hooks/useNextEpisodePreloader';
 import { useMediaSessionController } from '../player/hooks/useMediaSessionController';
+import {
+  computeEffectiveSubPos,
+  DEFAULT_SAFE_MAX_SUB_POS,
+} from '../player/subtitleStyleUtils';
 
 type ActivePanelType =
   | 'none'
@@ -246,6 +250,19 @@ export const PlayerPage: React.FC = () => {
   } | null>(null);
   const [probedMidRangeSupported, setProbedMidRangeSupported] = useState<boolean | null>(null);
   const [pendingSeekSeq, setPendingSeekSeq] = useState(0);
+  const [osdSafeMaxSubPos, setOsdSafeMaxSubPos] = useState<number>(DEFAULT_SAFE_MAX_SUB_POS);
+  const [overlayOsdVisible, setOverlayOsdVisible] = useState<boolean>(false);
+  const [isSubPosPreviewing, setIsSubPosPreviewing] = useState<boolean>(false);
+  const [debouncedOsdVisibleForSub, setDebouncedOsdVisibleForSub] = useState<boolean>(true);
+  const subAvoidSettleTimerRef = useRef<number | null>(null);
+  const effectiveSubPosRef = useRef<number>(
+    computeEffectiveSubPos({
+      baseSubPos: usePlayerStore.getState().playerPreferences.subPos,
+      avoidOsd: usePlayerStore.getState().playerPreferences.subAvoidOsd,
+      osdVisible: true,
+      safeMaxSubPos: DEFAULT_SAFE_MAX_SUB_POS,
+    })
+  );
   const probedRedirectKeysRef = useRef<Set<string>>(new Set());
   const probedMkvCuesByKeyRef = useRef<
     Map<
@@ -664,7 +681,13 @@ export const PlayerPage: React.FC = () => {
     engine.setSubtitleStyle?.({
       delay: prefs.subDelay,
       scale: prefs.subScale,
-      pos: prefs.subPos,
+      pos: effectiveSubPosRef.current,
+      opacity: prefs.subOpacity,
+      color: prefs.subColor,
+      borderSize: prefs.subBorderSize,
+      backOpacity: prefs.subBackOpacity,
+      bold: prefs.subBold,
+      overrideAssStyle: prefs.subOverrideAssStyle,
     });
   }, []);
 
@@ -1130,14 +1153,6 @@ export const PlayerPage: React.FC = () => {
       volumeMax: 200,
     });
   }, [playerPreferences.audioDelay, playerPreferences.nightMode]);
-
-  useEffect(() => {
-    engineRef.current?.setSubtitleStyle?.({
-      delay: playerPreferences.subDelay,
-      scale: playerPreferences.subScale,
-      pos: playerPreferences.subPos,
-    });
-  }, [playerPreferences.subDelay, playerPreferences.subScale, playerPreferences.subPos]);
 
   // Sync widescreen bottom-alignment into active engine
   useEffect(() => {
@@ -3684,6 +3699,15 @@ export const PlayerPage: React.FC = () => {
       case 'sub-delay-delta':
         handleAdjustSubDelay(cmd.delta);
         break;
+      case 'osd-visibility':
+        setOverlayOsdVisible(cmd.visible);
+        if (typeof cmd.safeMaxSubPos === 'number') {
+          setOsdSafeMaxSubPos(cmd.safeMaxSubPos);
+        }
+        break;
+      case 'sub-pos-preview':
+        setIsSubPosPreviewing(Boolean(cmd.active));
+        break;
       case 'toggle-fullscreen':
         handleToggleFullscreen();
         break;
@@ -3817,6 +3841,84 @@ export const PlayerPage: React.FC = () => {
     rawComments,
     onCommand: handleOsdCommand,
   });
+
+  useEffect(() => {
+    if (!osdOverlayActive) {
+      setOverlayOsdVisible(false);
+      setIsSubPosPreviewing(false);
+    }
+  }, [osdOverlayActive]);
+
+  const rawOsdVisibleForSub = osdOverlayActive
+    ? overlayOsdVisible
+    : isOsdVisible || isLoadingVideo || !!videoError;
+
+  useEffect(() => {
+    if (subAvoidSettleTimerRef.current !== null) {
+      window.clearTimeout(subAvoidSettleTimerRef.current);
+      subAvoidSettleTimerRef.current = null;
+    }
+    if (rawOsdVisibleForSub) {
+      setDebouncedOsdVisibleForSub(true);
+    } else {
+      subAvoidSettleTimerRef.current = window.setTimeout(() => {
+        subAvoidSettleTimerRef.current = null;
+        setDebouncedOsdVisibleForSub(false);
+      }, 200);
+    }
+  }, [rawOsdVisibleForSub]);
+
+  useEffect(() => {
+    return () => {
+      if (subAvoidSettleTimerRef.current !== null) {
+        window.clearTimeout(subAvoidSettleTimerRef.current);
+        subAvoidSettleTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const effectiveSubPos = useMemo(
+    () =>
+      computeEffectiveSubPos({
+        baseSubPos: playerPreferences.subPos,
+        avoidOsd: playerPreferences.subAvoidOsd,
+        osdVisible: debouncedOsdVisibleForSub,
+        safeMaxSubPos: osdSafeMaxSubPos,
+        previewingBasePos: isSubPosPreviewing,
+      }),
+    [
+      playerPreferences.subPos,
+      playerPreferences.subAvoidOsd,
+      debouncedOsdVisibleForSub,
+      osdSafeMaxSubPos,
+      isSubPosPreviewing,
+    ]
+  );
+  effectiveSubPosRef.current = effectiveSubPos;
+
+  useEffect(() => {
+    engineRef.current?.setSubtitleStyle?.({
+      delay: playerPreferences.subDelay,
+      scale: playerPreferences.subScale,
+      pos: effectiveSubPos,
+      opacity: playerPreferences.subOpacity,
+      color: playerPreferences.subColor,
+      borderSize: playerPreferences.subBorderSize,
+      backOpacity: playerPreferences.subBackOpacity,
+      bold: playerPreferences.subBold,
+      overrideAssStyle: playerPreferences.subOverrideAssStyle,
+    });
+  }, [
+    playerPreferences.subDelay,
+    playerPreferences.subScale,
+    effectiveSubPos,
+    playerPreferences.subOpacity,
+    playerPreferences.subColor,
+    playerPreferences.subBorderSize,
+    playerPreferences.subBackOpacity,
+    playerPreferences.subBold,
+    playerPreferences.subOverrideAssStyle,
+  ]);
 
   if (!item) {
     return (
@@ -4308,6 +4410,8 @@ export const PlayerPage: React.FC = () => {
         subtitle={item.SeriesName ? `${item.SeriesName} · 第 ${item.IndexNumber || 1} 集` : undefined}
         visible={!osdOverlayActive && (isOsdVisible || isLoadingVideo || !!videoError)}
         disableCenterClick={isLoadingVideo || !!videoError}
+        dimBottomBar={isSubPosPreviewing}
+        onBottomBarMetricsChange={setOsdSafeMaxSubPos}
         paused={paused}
         currentTime={currentTime}
         duration={effectiveDuration}
@@ -4510,6 +4614,7 @@ export const PlayerPage: React.FC = () => {
           onVolumeChange={(v) => handleVolumeChange(v, false)}
           hasNextEpisode={!!nextEpisode}
           nextPreloadStatus={nextPreloadStatus}
+          onSubPosPreviewChange={setIsSubPosPreviewing}
         />
       )}
 

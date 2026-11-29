@@ -19,9 +19,18 @@ import {
   PlayerTelemetry,
   ResolvedStreamProxyInfo,
   StreamProxyOverride,
+  SubtitleStyleOptions,
   ToneMappingMode,
   VideoAspectPreset,
 } from './types';
+import {
+  clampSubtitleBackOpacity,
+  clampSubtitleBorderSize,
+  clampSubtitleOpacity,
+  DEFAULT_SUBTITLE_COLOR,
+  formatMpvArgbColor,
+  normalizeHexColor,
+} from './subtitleStyleUtils';
 import { DEFAULT_EMBY_USER_AGENT, MappedTrack } from '../api/embyClient';
 import {
   isLoopbackUrl,
@@ -231,6 +240,8 @@ export class MpvPlayerEngine implements IPlayerEngine {
   private _lastProxyInfo: ResolvedStreamProxyInfo | null = null;
   private telemetryTimer: number | null = null;
   private telemetryDirty = false;
+  private subColor = DEFAULT_SUBTITLE_COLOR;
+  private subOpacity = 100;
 
   private timeUpdateListeners: Set<(currentTime: number, duration: number) => void> = new Set();
   private stateChangeListeners: Set<(state: PlayerState) => void> = new Set();
@@ -1385,7 +1396,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
     }
   }
 
-  async setSubtitleStyle(opts: { delay?: number; scale?: number; pos?: number }): Promise<void> {
+  async setSubtitleStyle(opts: SubtitleStyleOptions): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
     if (opts.delay !== undefined) {
       await setProperty('sub-delay', opts.delay).catch(() => {});
@@ -1395,6 +1406,37 @@ export class MpvPlayerEngine implements IPlayerEngine {
     }
     if (opts.pos !== undefined) {
       await setProperty('sub-pos', opts.pos).catch(() => {});
+    }
+    if (opts.color !== undefined || opts.opacity !== undefined) {
+      if (opts.color !== undefined) {
+        this.subColor = normalizeHexColor(opts.color, this.subColor);
+      }
+      if (opts.opacity !== undefined) {
+        this.subOpacity = clampSubtitleOpacity(opts.opacity, this.subOpacity);
+      }
+      await setProperty('sub-color', formatMpvArgbColor(this.subColor, this.subOpacity)).catch(() => {});
+      await setProperty('sub-border-color', formatMpvArgbColor('#000000', this.subOpacity)).catch(() => {});
+    }
+    if (opts.borderSize !== undefined) {
+      await setProperty('sub-border-size', clampSubtitleBorderSize(opts.borderSize)).catch(() => {});
+    }
+    if (opts.backOpacity !== undefined) {
+      const backPct = clampSubtitleBackOpacity(opts.backOpacity);
+      if (backPct <= 0) {
+        await setProperty('sub-border-style', 'outline-and-shadow').catch(() => {});
+        await setProperty('sub-back-color', '#00000000').catch(() => {});
+        await setProperty('sub-shadow-offset', 1).catch(() => {});
+      } else {
+        await setProperty('sub-border-style', 'background-box').catch(() => {});
+        await setProperty('sub-back-color', formatMpvArgbColor('#000000', backPct)).catch(() => {});
+        await setProperty('sub-shadow-offset', 0).catch(() => {});
+      }
+    }
+    if (opts.bold !== undefined) {
+      await setProperty('sub-bold', opts.bold ? 'yes' : 'no').catch(() => {});
+    }
+    if (opts.overrideAssStyle !== undefined) {
+      await setProperty('sub-ass-override', opts.overrideAssStyle ? 'force' : 'yes').catch(() => {});
     }
   }
 

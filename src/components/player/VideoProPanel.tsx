@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Sparkles,
@@ -22,6 +22,10 @@ import {
 } from '../../player/types';
 import { MappedTrack } from '../../api/embyClient';
 import { usePlayerStore } from '../../stores/usePlayerStore';
+import {
+  DEFAULT_SUBTITLE_COLOR,
+  SUBTITLE_COLOR_PRESETS,
+} from '../../player/subtitleStyleUtils';
 import {
   BUFFER_DURATION_PRESETS_SEC,
   MEMORY_CAP_PRESETS_MB,
@@ -54,6 +58,7 @@ interface VideoProPanelProps {
   onVolumeChange: (vol: number) => void;
   hasNextEpisode?: boolean;
   nextPreloadStatus?: NextEpisodePreloadStatus | null;
+  onSubPosPreviewChange?: (active: boolean) => void;
 }
 
 function formatSec(s: number | null): string {
@@ -83,8 +88,50 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
   onVolumeChange,
   hasNextEpisode,
   nextPreloadStatus,
+  onSubPosPreviewChange,
 }) => {
   const [activeTab, setActiveTab] = useState<'video' | 'subtitle' | 'audio'>('video');
+  const subPosPreviewTimerRef = useRef<number | null>(null);
+  const onSubPosPreviewChangeRef = useRef(onSubPosPreviewChange);
+  onSubPosPreviewChangeRef.current = onSubPosPreviewChange;
+
+  useEffect(() => {
+    if (!isOpen) {
+      if (subPosPreviewTimerRef.current !== null) {
+        window.clearTimeout(subPosPreviewTimerRef.current);
+        subPosPreviewTimerRef.current = null;
+      }
+      onSubPosPreviewChangeRef.current?.(false);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (subPosPreviewTimerRef.current !== null) {
+        window.clearTimeout(subPosPreviewTimerRef.current);
+        subPosPreviewTimerRef.current = null;
+      }
+      onSubPosPreviewChangeRef.current?.(false);
+    };
+  }, []);
+
+  const startSubPosPreview = () => {
+    if (subPosPreviewTimerRef.current !== null) {
+      window.clearTimeout(subPosPreviewTimerRef.current);
+      subPosPreviewTimerRef.current = null;
+    }
+    onSubPosPreviewChange?.(true);
+  };
+
+  const endSubPosPreviewSoon = () => {
+    if (subPosPreviewTimerRef.current !== null) {
+      window.clearTimeout(subPosPreviewTimerRef.current);
+    }
+    subPosPreviewTimerRef.current = window.setTimeout(() => {
+      subPosPreviewTimerRef.current = null;
+      onSubPosPreviewChangeRef.current?.(false);
+    }, 800);
+  };
 
   const engineType = usePlayerStore((s) => s.engineType);
   const setEngineType = usePlayerStore((s) => s.setEngineType);
@@ -799,6 +846,191 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                 </div>
               )}
 
+              {/* 字幕外观样式 */}
+              {isMpv && (
+                <div className="bg-black/35 rounded-2xl p-4 border border-white/10 space-y-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-white">字幕外观样式</span>
+                    <button
+                      onClick={() =>
+                        updatePlayerPreferences({
+                          subOpacity: 100,
+                          subColor: DEFAULT_SUBTITLE_COLOR,
+                          subBorderSize: 2.5,
+                          subBackOpacity: 0,
+                          subBold: false,
+                          subOverrideAssStyle: false,
+                          subScale: 1.0,
+                          subPos: 100,
+                          subAvoidOsd: true,
+                        })
+                      }
+                      className="flex items-center space-x-1 text-[11px] text-gray-300 hover:text-white transition cursor-pointer"
+                      title="恢复字幕默认样式与位置"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>恢复默认</span>
+                    </button>
+                  </div>
+
+                  {/* 文字颜色 */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-gray-300">
+                      <span>文字颜色</span>
+                      <span className="font-mono text-[11px] text-gray-400">
+                        {playerPreferences.subColor}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center space-x-2">
+                        {SUBTITLE_COLOR_PRESETS.map((preset) => {
+                          const isSelected =
+                            playerPreferences.subColor.toUpperCase() === preset.value.toUpperCase();
+                          return (
+                            <button
+                              key={preset.value}
+                              onClick={() => updatePlayerPreferences({ subColor: preset.value })}
+                              className={`w-6 h-6 rounded-full border transition cursor-pointer ${
+                                isSelected
+                                  ? 'ring-2 ring-primary ring-offset-2 ring-offset-[#141416] border-white'
+                                  : 'border-white/25 hover:scale-110'
+                              }`}
+                              style={{ backgroundColor: preset.value }}
+                              title={preset.label}
+                            />
+                          );
+                        })}
+                      </div>
+                      <label
+                        className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-gray-200 cursor-pointer flex items-center space-x-1.5"
+                        title="自定义文字颜色"
+                      >
+                        <span
+                          className="w-3 h-3 rounded-sm border border-white/30"
+                          style={{ backgroundColor: playerPreferences.subColor }}
+                        />
+                        <span>自定义</span>
+                        <input
+                          type="color"
+                          value={playerPreferences.subColor}
+                          onChange={(e) =>
+                            updatePlayerPreferences({ subColor: e.target.value.toUpperCase() })
+                          }
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* 文字不透明度 */}
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-xs text-gray-300">
+                      <span>文字不透明度</span>
+                      <span className="font-mono text-primary font-bold">
+                        {playerPreferences.subOpacity}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="30"
+                      max="100"
+                      step="5"
+                      value={playerPreferences.subOpacity}
+                      onChange={(e) =>
+                        updatePlayerPreferences({ subOpacity: parseInt(e.target.value, 10) })
+                      }
+                      className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
+                    />
+                  </div>
+
+                  {/* 描边粗细 */}
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-xs text-gray-300">
+                      <span>描边粗细</span>
+                      <span className="font-mono text-primary font-bold">
+                        {playerPreferences.subBorderSize.toFixed(1)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="5"
+                      step="0.5"
+                      value={playerPreferences.subBorderSize}
+                      onChange={(e) =>
+                        updatePlayerPreferences({ subBorderSize: parseFloat(e.target.value) })
+                      }
+                      className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
+                    />
+                  </div>
+
+                  {/* 背景底框透明度 */}
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-xs text-gray-300">
+                      <span>背景底框透明度</span>
+                      <span className="font-mono text-primary font-bold">
+                        {playerPreferences.subBackOpacity === 0
+                          ? '关闭'
+                          : `${playerPreferences.subBackOpacity}%`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="85"
+                      step="5"
+                      value={playerPreferences.subBackOpacity}
+                      onChange={(e) =>
+                        updatePlayerPreferences({ subBackOpacity: parseInt(e.target.value, 10) })
+                      }
+                      className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
+                    />
+                  </div>
+
+                  {/* 加粗 & 覆盖 ASS 样式开关 */}
+                  <div className="grid grid-cols-2 gap-2 pt-0.5">
+                    <button
+                      onClick={() =>
+                        updatePlayerPreferences({ subBold: !playerPreferences.subBold })
+                      }
+                      className={`px-3 py-2 rounded-xl text-[11px] font-medium border transition cursor-pointer flex items-center justify-between ${
+                        playerPreferences.subBold
+                          ? 'bg-primary/20 border-primary text-white'
+                          : 'bg-white/5 border-white/10 text-gray-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <span>字体加粗</span>
+                      <span className="font-mono text-[10px]">
+                        {playerPreferences.subBold ? '开' : '关'}
+                      </span>
+                    </button>
+
+                    <button
+                      onClick={() =>
+                        updatePlayerPreferences({
+                          subOverrideAssStyle: !playerPreferences.subOverrideAssStyle,
+                        })
+                      }
+                      className={`px-3 py-2 rounded-xl text-[11px] font-medium border transition cursor-pointer flex items-center justify-between ${
+                        playerPreferences.subOverrideAssStyle
+                          ? 'bg-primary/20 border-primary text-white'
+                          : 'bg-white/5 border-white/10 text-gray-300 hover:bg-white/10'
+                      }`}
+                      title="开启后将强制接管 ASS/SSA 特效字幕的自带颜色与半透明度"
+                    >
+                      <span>覆盖 ASS 样式</span>
+                      <span className="font-mono text-[10px]">
+                        {playerPreferences.subOverrideAssStyle ? '开' : '关'}
+                      </span>
+                    </button>
+                  </div>
+
+                  <p className="text-[11px] text-gray-400 leading-relaxed">
+                    若 ASS 字幕自带半透明色值，开启「覆盖 ASS 样式」即可应用自定义颜色与不透明度；蓝光图形字幕（PGS/VobSub）仅支持缩放与位置调节。
+                  </p>
+                </div>
+              )}
+
               {/* 字幕缩放与位置 */}
               {isMpv && (
                 <div className="space-y-4">
@@ -824,7 +1056,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
 
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-xs text-gray-300">
-                      <span>字幕垂直位置</span>
+                      <span>字幕基准垂直位置</span>
                       <span className="font-mono text-primary font-bold">
                         {playerPreferences.subPos}%
                       </span>
@@ -835,11 +1067,39 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                       max="100"
                       step="1"
                       value={playerPreferences.subPos}
-                      onChange={(e) =>
-                        updatePlayerPreferences({ subPos: parseInt(e.target.value, 10) })
-                      }
+                      onPointerDown={startSubPosPreview}
+                      onTouchStart={startSubPosPreview}
+                      onChange={(e) => {
+                        startSubPosPreview();
+                        updatePlayerPreferences({ subPos: parseInt(e.target.value, 10) });
+                      }}
+                      onPointerUp={endSubPosPreviewSoon}
+                      onTouchEnd={endSubPosPreviewSoon}
+                      onBlur={endSubPosPreviewSoon}
                       className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
                     />
+                  </div>
+
+                  {/* 控制栏自动避让开关 */}
+                  <div className="flex items-center justify-between gap-3 bg-black/35 rounded-2xl p-3.5 border border-white/10">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-white">控制栏出现时自动避让字幕</div>
+                      <div className="text-[11px] text-gray-400 mt-0.5">
+                        唤出底部控制栏时自动上移字幕防止遮挡，隐藏后自动回落
+                      </div>
+                    </div>
+                    <button
+                      onClick={() =>
+                        updatePlayerPreferences({ subAvoidOsd: !playerPreferences.subAvoidOsd })
+                      }
+                      className={`shrink-0 px-3 py-1.5 rounded-xl text-[11px] font-semibold border transition cursor-pointer ${
+                        playerPreferences.subAvoidOsd
+                          ? 'bg-primary text-white border-primary'
+                          : 'bg-white/5 text-gray-300 border-white/10 hover:bg-white/10'
+                      }`}
+                    >
+                      {playerPreferences.subAvoidOsd ? '已开启' : '已关闭'}
+                    </button>
                   </div>
                 </div>
               )}

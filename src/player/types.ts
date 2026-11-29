@@ -78,6 +78,18 @@ export interface PlayerLoadOptions {
   preserveStreamTimestamps?: boolean;
 }
 
+export interface SubtitleStyleOptions {
+  delay?: number;
+  scale?: number;
+  pos?: number;
+  opacity?: number;
+  color?: string;
+  borderSize?: number;
+  backOpacity?: number;
+  bold?: boolean;
+  overrideAssStyle?: boolean;
+}
+
 export interface IPlayerEngine {
   readonly state: PlayerState;
   readonly currentTime: number;
@@ -173,7 +185,7 @@ export interface IPlayerEngine {
     nightMode?: boolean;
     volumeMax?: number;
   }): Promise<void>;
-  setSubtitleStyle?(opts: { delay?: number; scale?: number; pos?: number }): Promise<void>;
+  setSubtitleStyle?(opts: SubtitleStyleOptions): Promise<void>;
   selectSecondarySubtitleTrack?(trackId: string | null): Promise<void>;
   addExternalSubtitle?(pathOrUrl: string): Promise<void>;
   frameStep?(direction: 'forward' | 'backward'): Promise<void>;

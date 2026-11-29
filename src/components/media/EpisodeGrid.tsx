@@ -14,8 +14,6 @@ import {
   resolveItemBackdropUrl,
   stripImageFormatWebp,
   ticksToSeconds,
-  formatFileSize,
-  getItemFileSize,
 } from '../../api/embyClient';
 
 const EPISODES_PER_PAGE = 24;
@@ -376,23 +374,7 @@ const EpisodeGridComponent: React.FC<EpisodeGridProps> = ({
               ? `E${String(ep.IndexNumber).padStart(2, '0')}`
               : 'EP';
 
-          const epSize = getItemFileSize(ep);
-          const epSizeLabel = formatFileSize(epSize);
-          const sourcesWithSize = (ep.MediaSources || []).filter(
-            (ms) => typeof ms.Size === 'number' && Number.isFinite(ms.Size) && ms.Size > 0
-          );
-          const primaryContainer =
-            sourcesWithSize[0]?.Container || ep.MediaSources?.[0]?.Container;
-          const epMetaTooltip = [
-            ep.RunTimeTicks ? formatMinutes(ep.RunTimeTicks) : null,
-            epSizeLabel
-              ? `体积：${epSizeLabel}${
-                  primaryContainer ? ` (${primaryContainer.toUpperCase()})` : ''
-                }${sourcesWithSize.length > 1 ? ` · 共 ${sourcesWithSize.length} 个版本` : ''}`
-              : null,
-          ]
-            .filter(Boolean)
-            .join(' · ');
+          const epDurationLabel = ep.RunTimeTicks ? formatMinutes(ep.RunTimeTicks) : null;
 
           return (
             <div
@@ -485,15 +467,10 @@ const EpisodeGridComponent: React.FC<EpisodeGridProps> = ({
                 {/* Hover subtle darken overlay (click anywhere on card opens top detail) */}
                 <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none" />
 
-                {/* Duration & file size badge */}
-                {(ep.RunTimeTicks || epSizeLabel) && (
-                  <div
-                    className="absolute bottom-2.5 right-2.5 max-w-[calc(100%-1.25rem)] px-2 py-0.5 rounded-md bg-black/80 backdrop-blur-md text-[11px] font-mono text-slate-200 tabular-nums border border-white/10 inline-flex items-center gap-1.5 truncate"
-                    title={epMetaTooltip || undefined}
-                  >
-                    {ep.RunTimeTicks && <span>{formatMinutes(ep.RunTimeTicks)}</span>}
-                    {ep.RunTimeTicks && epSizeLabel && <span className="text-slate-500">·</span>}
-                    {epSizeLabel && <span className="text-sky-300/95">{epSizeLabel}</span>}
+                {/* Duration badge */}
+                {epDurationLabel && (
+                  <div className="absolute bottom-2.5 right-2.5 max-w-[calc(100%-1.25rem)] px-2 py-0.5 rounded-md bg-black/80 backdrop-blur-md text-[11px] font-mono text-slate-200 tabular-nums border border-white/10 inline-flex items-center truncate">
+                    <span>{epDurationLabel}</span>
                   </div>
                 )}
 

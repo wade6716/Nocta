@@ -11,7 +11,6 @@ import {
   Info,
   CheckCircle2,
   Clock,
-  HardDrive,
   TriangleAlert,
   X,
   Loader2,
@@ -23,16 +22,15 @@ import {
   EmbyItem,
   FederatedHistoryServerStat,
   FederatedServerTarget,
-  formatFileSize,
   formatSeriesEpisodeBadge,
   getFederatedPlaybackHistory,
-  getItemFileSize,
   resolveItemBackdropUrl,
   stripImageFormatWebp,
   ticksToSeconds,
 } from '../api/embyClient';
 import { fetchAndPreparePlaybackSession } from '../player/playbackSessionService';
 import { ContinueWatchingSkeleton } from '../components/common/Skeletons';
+import { InfoHint } from '../components/common/InfoHint';
 
 type HistoryStatusFilter = 'all' | 'in_progress' | 'completed';
 
@@ -283,8 +281,6 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = ({
     });
   }, [filteredByServer, statusFilter, searchQuery]);
 
-  const successServerCount = stats.filter((s) => s.ok).length;
-
   return (
     <div className="w-full py-6 px-8 max-w-6xl mx-auto select-none space-y-6 pb-20">
       {/* 顶部标题与刷新 */}
@@ -295,37 +291,43 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = ({
             <span>继续观看与最近播放</span>
           </h1>
           <p className="text-xs text-slate-400 mt-1">
-            已联合拉取 {successServerCount}/{servers.length} 台 Emby 服务器的断点进度与最近播放记录，共 {items.length} 条记录
+            共 {items.length} 条观看记录
           </p>
         </div>
 
-        <button
-          onClick={() => fetchHistory(true)}
-          disabled={refreshing || loading}
-          className="self-start sm:self-auto px-3.5 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-slate-200 hover:text-white border border-white/[0.08] text-xs font-medium transition inline-flex items-center space-x-2 cursor-pointer disabled:opacity-50"
-          title="重新拉取全部服务器播放记录"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-primary' : ''}`} />
-          <span>{refreshing ? '同步中...' : '刷新记录'}</span>
-        </button>
-      </div>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          {failedStats.length > 0 && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200/90">
+              <TriangleAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>部分服务器暂未同步</span>
+              <InfoHint
+                align="right"
+                placement="bottom"
+                content={
+                  <div className="space-y-1">
+                    {failedStats.map((s) => (
+                      <div key={s.serverId}>
+                        {s.serverName}
+                        {s.error ? `：${s.error}` : ''}
+                      </div>
+                    ))}
+                  </div>
+                }
+              />
+            </div>
+          )}
 
-      {/* 离线/失败服务器提示 */}
-      {failedStats.length > 0 && (
-        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-start space-x-2.5 text-xs text-amber-200/90">
-          <TriangleAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <div className="leading-relaxed">
-            <span>以下服务器本次未能同步播放记录：</span>
-            {failedStats.map((s, idx) => (
-              <span key={s.serverId}>
-                {idx > 0 ? '、' : ''}
-                <strong className="text-amber-100">{s.serverName}</strong>
-                {s.error ? ` (${s.error})` : ''}
-              </span>
-            ))}
-          </div>
+          <button
+            onClick={() => fetchHistory(true)}
+            disabled={refreshing || loading}
+            className="px-3.5 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-slate-200 hover:text-white border border-white/[0.08] text-xs font-medium transition inline-flex items-center space-x-2 cursor-pointer disabled:opacity-50"
+            title="刷新播放记录"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-primary' : ''}`} />
+            <span>{refreshing ? '同步中...' : '刷新记录'}</span>
+          </button>
         </div>
-      )}
+      </div>
 
       {/* 多服务器筛选与状态/搜索工具条 */}
       <div className="space-y-3 bg-white/[0.02] border border-white/[0.06] rounded-2xl p-3.5">
@@ -427,8 +429,8 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = ({
           <p className="text-sm font-medium text-slate-300">暂无符合条件的播放记录</p>
           <p className="text-xs text-slate-500 max-w-md">
             {searchQuery || statusFilter !== 'all' || selectedServerId !== 'ALL'
-              ? '可尝试清空关键词、切换「全部」状态或选择「全部服务器」。'
-              : '在任意已连接服务器中播放电影或剧集后，将在此集中呈现续播进度与观看历史。'}
+              ? '试试清空搜索词或切换筛选条件。'
+              : '观看影片后将自动记录在此。'}
           </p>
         </div>
       ) : (
@@ -459,7 +461,6 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = ({
             const remainingMin =
               totalSec > posSec ? Math.max(1, Math.round((totalSec - posSec) / 60)) : 0;
             const inProgress = isItemInProgress(item);
-            const fileSizeLabel = formatFileSize(getItemFileSize(item));
             const relativePlayed = formatRelativePlayedTime(item.UserData?.LastPlayedDate);
             const fullPlayedTitle = formatFullDateTime(item.UserData?.LastPlayedDate);
             const seriesBadge = formatSeriesEpisodeBadge(item);
@@ -519,12 +520,10 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = ({
                     </div>
                   )}
 
-                  {/* 右下角时长与体积 */}
-                  {(totalSec > 0 || fileSizeLabel) && (
-                    <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-black/80 backdrop-blur-md border border-white/10 text-[10px] font-mono text-slate-200 tabular-nums inline-flex items-center gap-1">
-                      {totalSec > 0 && <span>{formatClockTime(totalSec)}</span>}
-                      {totalSec > 0 && fileSizeLabel && <span className="text-slate-500">·</span>}
-                      {fileSizeLabel && <span className="text-sky-300/95">{fileSizeLabel}</span>}
+                  {/* 右下角时长 */}
+                  {totalSec > 0 && (
+                    <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-black/80 backdrop-blur-md border border-white/10 text-[10px] font-mono text-slate-200 tabular-nums inline-flex items-center">
+                      <span>{formatClockTime(totalSec)}</span>
                     </div>
                   )}
 
@@ -621,13 +620,6 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = ({
                       >
                         <History className="w-3.5 h-3.5 text-slate-500" />
                         <span>{relativePlayed}播放</span>
-                      </span>
-                    )}
-
-                    {fileSizeLabel && (
-                      <span className="hidden sm:inline-flex items-center space-x-1 text-slate-400 font-mono text-[11px]">
-                        <HardDrive className="w-3.5 h-3.5 text-slate-500" />
-                        <span>{fileSizeLabel}</span>
                       </span>
                     )}
 

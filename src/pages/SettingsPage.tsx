@@ -54,6 +54,7 @@ import { usePlayerStore, DanmakuColorMode } from '../stores/usePlayerStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
 import { useThemeStore, ThemeMode } from '../stores/useThemeStore';
 import { EmbyHostsModal } from '../components/settings/EmbyHostsModal';
+import { InfoHint } from '../components/common/InfoHint';
 import {
   BUFFER_DURATION_PRESETS_SEC,
   MEMORY_CAP_PRESETS_MB,
@@ -596,7 +597,7 @@ export const SettingsPage: React.FC = () => {
         const parsed = JSON.parse(content);
         setImportPayloadPreview(parsed);
       } catch {
-        setImportError('文件内容不是有效的 JSON 格式');
+        setImportError('所选文件格式无效');
       }
     };
     reader.readAsText(file);
@@ -668,7 +669,7 @@ export const SettingsPage: React.FC = () => {
             <span>系统设置</span>
           </h1>
           <p className="text-xs text-gray-400 mt-0.5">
-            集中管理 Emby 服务器、弹幕 API 节点、播放器内核与网络偏好
+            管理服务器、弹幕、播放与网络偏好
           </p>
         </div>
       </div>
@@ -680,9 +681,9 @@ export const SettingsPage: React.FC = () => {
           {[
             { id: 'appearance', label: '外观与主题', icon: Palette },
             { id: 'servers', label: 'Emby 服务器', icon: Server },
-            { id: 'danmu', label: '弹幕 API 节点', icon: MessagesSquare },
+            { id: 'danmu', label: '弹幕服务', icon: MessagesSquare },
             { id: 'danmaku_pref', label: '弹幕偏好', icon: Sliders },
-            { id: 'playback', label: '播放与内核', icon: PlaySquare },
+            { id: 'playback', label: '播放设置', icon: PlaySquare },
             { id: 'network', label: '网络与代理', icon: Globe },
             { id: 'sync', label: '配置同步与备份', icon: FolderSync },
             { id: 'about', label: '关于与更新', icon: Info, hasBadge: hasPendingUpdateBadge },
@@ -723,10 +724,10 @@ export const SettingsPage: React.FC = () => {
               <div>
                 <h2 className="text-lg font-bold text-[#1D1D1F] dark:text-white flex items-center space-x-2">
                   <Palette className="w-5 h-5 text-primary" />
-                  <span>外观与玻璃材质</span>
+                  <span>外观与主题</span>
                 </h2>
                 <p className="text-xs text-gray-400 mt-1">
-                  自由切换亮色 / 暗色 / 跟随系统外观，支持 macOS 液态毛玻璃与原生桌面透视质感（播放页悬浮组件同步支持亮/暗双主题）。
+                  切换应用主题外观与窗口背景效果
                 </p>
               </div>
 
@@ -739,7 +740,7 @@ export const SettingsPage: React.FC = () => {
                       {
                         id: 'light',
                         title: '亮色模式',
-                        desc: 'Apple 中性银白 #F5F5F7 + 高对比墨黑',
+                        desc: '明亮通透的浅色界面',
                         icon: Sun,
                         previewBg: 'bg-gradient-to-br from-[#F5F5F7] via-[#FFFFFF] to-[#EAEAEF]',
                         previewCard: 'bg-white/95 border-black/10',
@@ -748,7 +749,7 @@ export const SettingsPage: React.FC = () => {
                       {
                         id: 'dark',
                         title: '暗色模式',
-                        desc: '深邃影院黑 #0A0A0C + 纯白对比沉浸',
+                        desc: '低眩光的沉浸深色界面',
                         icon: Moon,
                         previewBg: 'bg-gradient-to-br from-[#0A0A0C] via-[#161618] to-[#0A0A0C]',
                         previewCard: 'bg-[#1C1C1E]/95 border-white/15',
@@ -827,10 +828,10 @@ export const SettingsPage: React.FC = () => {
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 text-sm font-semibold text-white">
                     <Sparkles className="w-4 h-4 text-primary" />
-                    <span>系统桌面透视毛玻璃</span>
+                    <span>窗口透明毛玻璃</span>
                   </div>
                   <p className="text-xs text-gray-400 leading-relaxed">
-                    在 macOS 上启用原生 NSVisualEffectView 透视材质、Windows 11 上启用 Acrylic 亚克力透明，令侧边栏与顶栏柔和透出桌面壁纸；进入视频播放页时自动关闭以保障硬件硬解画质与性能。
+                    让侧边栏与顶栏柔和透出桌面背景（播放视频时自动关闭）
                   </p>
                 </div>
 
@@ -860,7 +861,7 @@ export const SettingsPage: React.FC = () => {
                 <div>
                   <h2 className="text-base font-bold text-white">Emby / Jellyfin 服务器管理</h2>
                   <p className="text-xs text-gray-400 mt-0.5">
-                    支持配置多个家庭 NAS 或远程服务器，并可在此快速切换与测速
+                    管理多个 Emby / Jellyfin 服务器并检测连接状态
                   </p>
                 </div>
                 {!isAddingEmby && !editingEmbyServer && (
@@ -871,7 +872,7 @@ export const SettingsPage: React.FC = () => {
                         onClick={handleTestAllEmbyServers}
                         disabled={testingAllEmby}
                         className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-gray-200 hover:text-white text-xs font-medium transition cursor-pointer disabled:opacity-50"
-                        title="并发测试所有服务器的连通性与延迟"
+                        title="测试全部服务器连接"
                       >
                         {testingAllEmby ? (
                           <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />
@@ -977,8 +978,12 @@ export const SettingsPage: React.FC = () => {
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="text-[11px] text-gray-400 block">
-                      自定义 User-Agent（可选，解决公益服 / Cloudflare / 302 直链拦截）
+                    <label className="text-[11px] text-gray-400 flex items-center gap-1.5">
+                      <span>自定义 User-Agent（可选）</span>
+                      <InfoHint
+                        align="left"
+                        content="部分公益服或 CDN 可能会拦截默认请求头，遇到无法加载时可在此自定义。"
+                      />
                     </label>
                     <input
                       type="text"
@@ -1200,7 +1205,7 @@ export const SettingsPage: React.FC = () => {
                             onClick={() => handleTestEmbyServer(server)}
                             disabled={isTestingRow}
                             className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 hover:text-primary transition cursor-pointer disabled:opacity-50"
-                            title="测试服务器延迟与通断"
+                            title="测试连接"
                           >
                             {isTestingRow ? (
                               <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />
@@ -1257,10 +1262,15 @@ export const SettingsPage: React.FC = () => {
             <div className="space-y-6">
               <div className="flex items-center justify-between border-b border-white/10 pb-4">
                 <div>
-                  <h2 className="text-base font-bold text-white">弹幕 API 节点设置</h2>
-                  <p className="text-xs text-gray-400 mt-0.5">
-                    配置第三方 danmu_api 服务端节点，Token 需直接填写在 URL 地址末尾
-                  </p>
+                  <h2 className="text-base font-bold text-white">弹幕服务设置</h2>
+                  <div className="text-xs text-gray-400 mt-0.5 flex items-center gap-1.5">
+                    <span>管理第三方弹幕服务地址</span>
+                    <InfoHint
+                      align="left"
+                      placement="bottom"
+                      content="若服务端开启了 Token 保护，请直接将 Token 附在地址末尾（如 http://host:9321/token）。"
+                    />
+                  </div>
                 </div>
                 {!isAddingDanmu && !editingDanmu && (
                   <button
@@ -1306,7 +1316,7 @@ export const SettingsPage: React.FC = () => {
                     </div>
                     <div>
                       <label className="text-[11px] text-gray-400 block mb-1">
-                        服务地址 (必须以 http:// 开头，并在路径末尾附带 Token)
+                        服务地址
                       </label>
                       <input
                         type="text"
@@ -1320,13 +1330,18 @@ export const SettingsPage: React.FC = () => {
                       <label className="text-[11px] text-gray-400 block mb-1">
                         首选匹配平台 (可选)
                       </label>
-                      <input
-                        type="text"
+                      <select
                         value={danmuFormPlatform}
                         onChange={(e) => setDanmuFormPlatform(e.target.value)}
-                        placeholder="留空自动匹配，或输入 bilibili1, qiyi, qq, youku"
-                        className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary"
-                      />
+                        className="w-full px-3 py-2 bg-black/40 border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-primary"
+                      >
+                        <option value="">自动最优匹配 (推荐)</option>
+                        <option value="bilibili1">哔哩哔哩 (Bilibili)</option>
+                        <option value="qiyi">爱奇艺 (iQiyi)</option>
+                        <option value="qq">腾讯视频 (Tencent)</option>
+                        <option value="youku">优酷视频 (Youku)</option>
+                        <option value="bahamut">巴哈姆特动画疯</option>
+                      </select>
                     </div>
                   </div>
 
@@ -1452,7 +1467,7 @@ export const SettingsPage: React.FC = () => {
           {activeTab === 'danmaku_pref' && (
             <div className="space-y-6">
               <div className="border-b border-white/10 pb-4">
-                <h2 className="text-base font-bold text-white">弹幕渲染与显示偏好</h2>
+                <h2 className="text-base font-bold text-white">弹幕显示偏好</h2>
                 <p className="text-xs text-gray-400 mt-0.5">
                   个性化配置全屏弹幕透明度、字号、滚动速度与色彩过滤
                 </p>
@@ -1537,9 +1552,9 @@ export const SettingsPage: React.FC = () => {
                 <div className="grid grid-cols-3 gap-3">
                   {(
                     [
-                      { id: 'vibrant', label: '绚丽彩色', desc: '保留源站全彩特效' },
-                      { id: 'monochrome', label: '纯净白字', desc: '所有弹幕统一纯白' },
-                      { id: 'blocked', label: '屏蔽彩弹', desc: '丢弃所有彩色弹幕' },
+                      { id: 'vibrant', label: '绚丽彩色', desc: '保留原始彩色' },
+                      { id: 'monochrome', label: '纯净白字', desc: '统一显示为白色' },
+                      { id: 'blocked', label: '屏蔽彩弹', desc: '仅显示白色弹幕' },
                     ] as const
                   ).map((m) => {
                     const isSelected = danmakuSettings.colorMode === m.id;
@@ -1614,15 +1629,15 @@ export const SettingsPage: React.FC = () => {
           {activeTab === 'playback' && (
             <div className="space-y-6">
               <div className="border-b border-white/10 pb-4">
-                <h2 className="text-base font-bold text-white">播放内核与音画渲染</h2>
+                <h2 className="text-base font-bold text-white">播放设置</h2>
                 <p className="text-xs text-gray-400 mt-0.5">
-                  切换播放解码核心，享受原生硬解零转码高保真视听体验
+                  配置播放引擎、缓冲、预加载与跳过偏好
                 </p>
               </div>
 
-              {/* 解码引擎切换 */}
+              {/* 播放引擎切换 */}
               <div className="space-y-3">
-                <label className="text-xs font-semibold text-white block">解码核心引擎</label>
+                <label className="text-xs font-semibold text-white block">播放引擎</label>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div
                     onClick={() => setEngineType('mpv')}
@@ -1635,12 +1650,12 @@ export const SettingsPage: React.FC = () => {
                     <div className="flex items-center justify-between">
                       <div className="flex items-center space-x-2">
                         <Zap className="w-4 h-4 text-primary" />
-                        <span className="text-sm font-bold">libmpv 原生硬解 (推荐)</span>
+                        <span className="text-sm font-bold">MPV 原生播放器（推荐）</span>
                       </div>
                       {engineType === 'mpv' && <CheckCircle2 className="w-4 h-4 text-primary" />}
                     </div>
                     <p className="text-xs text-gray-400 mt-2 leading-relaxed">
-                      基于底层 mpv-2 硬解引擎，支持 4K HDR、DTS-HD MA 与 Dolby Atmos 多声道直出，MKV 原始流 0 转码播放，NAS 与 CPU 负荷极低。
+                      支持 4K HDR、多声道与绝大多数视频格式，硬件解码更流畅。
                     </p>
                   </div>
 
@@ -1655,18 +1670,18 @@ export const SettingsPage: React.FC = () => {
                     <div className="flex items-center justify-between">
                       <div className="flex items-center space-x-2">
                         <Cpu className="w-4 h-4 text-gray-400" />
-                        <span className="text-sm font-bold">HTML5 兼容模式</span>
+                        <span className="text-sm font-bold">内置兼容播放器</span>
                       </div>
                       {engineType === 'html5' && <CheckCircle2 className="w-4 h-4 text-primary" />}
                     </div>
                     <p className="text-xs text-gray-400 mt-2 leading-relaxed">
-                      基于 Chromium / WebView2 原生 HTML5 播放器，仅在原画格式受浏览器原生支持（如 MP4/H.264）时直连播放。客户端严格禁止触发 Emby 服务端转码，遇不支持格式将明确提示并支持一键切换 MPV。
+                      适合常见 MP4 / H.264 视频；遇不支持格式可随时切回 MPV。
                     </p>
                   </div>
                 </div>
               </div>
 
-              {/* 内存缓冲与下一集智能预加载 */}
+              {/* 缓冲与下一集预加载 */}
               <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-start gap-2.5">
@@ -1674,26 +1689,28 @@ export const SettingsPage: React.FC = () => {
                       <Clock className="w-4 h-4" />
                     </div>
                     <div>
-                      <h3 className="text-xs font-semibold text-white">内存缓冲与下一集智能预加载</h3>
+                      <h3 className="text-xs font-semibold text-white flex items-center gap-1.5">
+                        <span>缓冲与下一集预加载</span>
+                        <InfoHint
+                          align="left"
+                          placement="bottom"
+                          content="缓存仅保存在临时内存中，不会写入硬盘；切换剧集时会自动停止并释放旧缓存。"
+                        />
+                      </h3>
                       <p className="text-[11px] text-gray-400 mt-0.5 leading-relaxed">
-                        全部缓存纯驻留内存（零磁盘写入），默认按 5 分钟时长预缓存；切集后自动停止下载并释放旧内存
+                        提前缓存视频以减少卡顿
                       </p>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex-shrink-0">
-                    纯内存模式
-                  </span>
                 </div>
 
-                {/* 当前播放缓冲时长 */}
+                {/* 提前缓冲时长 */}
                 <div className="p-3.5 rounded-xl bg-black/25 border border-white/5 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <div>
-                      <span className="text-xs font-medium text-gray-200 block">当前播放前向缓冲时长</span>
+                      <span className="text-xs font-medium text-gray-200 block">提前缓冲时长</span>
                       <span className="text-[11px] text-gray-500">
-                        {engineType === 'mpv'
-                          ? '控制 libmpv 解复用向后预读时长（受内存安全上限保护）'
-                          : '仅在使用 libmpv 原生内核时生效'}
+                        预先缓冲后续画面以减少卡顿（仅 MPV 生效）
                       </span>
                     </div>
                     <span className="text-xs font-mono font-bold text-primary">
@@ -1732,15 +1749,16 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 </div>
 
-                {/* 单缓存内存安全上限 */}
+                {/* 最大缓存占用 */}
                 <div className="p-3.5 rounded-xl bg-black/25 border border-white/5 space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <div>
-                      <span className="text-xs font-medium text-gray-200 block">单缓存内存安全上限</span>
-                      <span className="text-[11px] text-gray-500">
-                        约束高码率 4K 原盘的单集内存峰值，防止长时间缓冲引起内存溢出
-                      </span>
-                    </div>
+                    <span className="text-xs font-medium text-gray-200 flex items-center gap-1.5">
+                      <span>最大缓存占用</span>
+                      <InfoHint
+                        align="left"
+                        content="限制单集缓冲可占用的内存上限，防止高码率影片占用过多内存。"
+                      />
+                    </span>
                     <span className="text-xs font-mono font-bold text-sky-300">
                       {formatMemoryCapLabel(playerPreferences.cacheMemoryCapMB)}
                     </span>
@@ -1766,15 +1784,15 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 </div>
 
-                {/* 下一集内存预加载 */}
+                {/* 预加载下一集 */}
                 <div className="p-3.5 rounded-xl bg-black/25 border border-white/5 space-y-4">
                   <div className="flex items-center justify-between gap-4">
                     <div>
                       <p className="text-xs font-medium text-gray-200">
-                        下一集纯内存预加载（智能跳过已标记片头）
+                        预加载下一集
                       </p>
                       <p className="text-[11px] text-gray-500 mt-0.5 leading-relaxed">
-                        若已标记片头结束时长（或含章节片头），将跳过片头区间，仅在内存中缓存容器索引与片头后的正片内容；切集时立刻停止下载并在稳定播放后自动释放旧内存
+                        提前缓存下一集开头实现秒切（自动跳过已标记片头）
                       </p>
                     </div>
                     <button
@@ -1788,7 +1806,7 @@ export const SettingsPage: React.FC = () => {
                       className={`relative w-11 h-6 flex-shrink-0 rounded-full transition cursor-pointer ${
                         playerPreferences.preloadNextEnabled ? 'bg-primary' : 'bg-black/15 dark:bg-white/15'
                       }`}
-                      title="下一集内存预加载开关"
+                      title="预加载下一集"
                     >
                       <span
                         className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
@@ -1881,7 +1899,7 @@ export const SettingsPage: React.FC = () => {
                             <div className="p-3 rounded-lg bg-white/[0.03] border border-white/5 space-y-2">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span className="text-gray-300 font-medium">
-                                  当前集前向缓冲达标阈值
+                                  当前集缓冲达到
                                 </span>
                                 <span className="font-mono text-sky-300 font-semibold">
                                   {playerPreferences.preloadTriggerBufferSeconds} 秒
@@ -1926,7 +1944,7 @@ export const SettingsPage: React.FC = () => {
                             <div className="p-3 rounded-lg bg-white/[0.03] border border-white/5 space-y-2">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span className="text-gray-300 font-medium">
-                                  距本集结束剩余时长触发
+                                  距本集结束剩余
                                 </span>
                                 <span className="font-mono text-sky-300 font-semibold">
                                   剩余 &le;{' '}
@@ -1978,7 +1996,7 @@ export const SettingsPage: React.FC = () => {
                             <div className="p-3 rounded-lg bg-white/[0.03] border border-white/5 space-y-2">
                               <div className="flex items-center justify-between text-[11px]">
                                 <span className="text-gray-300 font-medium">
-                                  本集播放进度比例触发
+                                  本集播放进度达到
                                 </span>
                                 <span className="font-mono text-sky-300 font-semibold">
                                   &ge; {playerPreferences.preloadTriggerProgressPercent}%
@@ -2035,7 +2053,7 @@ export const SettingsPage: React.FC = () => {
                   <div>
                     <h3 className="text-xs font-semibold text-white">耳机与系统媒体控制</h3>
                     <p className="text-[11px] text-gray-400 mt-0.5">
-                      对接系统媒体会话（SMTC / Now Playing / MPRIS2）与音频输出路由监测，响应蓝牙耳机入耳摘下暂停或设备断开事件
+                      支持系统媒体快捷键，耳机断开时自动暂停播放。
                     </p>
                   </div>
                 </div>
@@ -2044,7 +2062,7 @@ export const SettingsPage: React.FC = () => {
                   <div>
                     <p className="text-xs font-medium text-gray-200">耳机摘下 / 断开自动暂停</p>
                     <p className="text-[11px] text-gray-500 mt-0.5">
-                      摘下支持佩戴检测的蓝牙耳机、放入充电盒断连，或拔下有线/USB 耳机导致音频退回外放时自动暂停播放（外放时连上耳机不中断）
+                      蓝牙或有线耳机断开时自动暂停，防止声音外放。
                     </p>
                   </div>
                   <button
@@ -2088,7 +2106,7 @@ export const SettingsPage: React.FC = () => {
                     <div>
                       <p className="text-xs font-medium text-gray-200">自动跳过片头</p>
                       <p className="text-[11px] text-gray-500 mt-0.5">
-                        起播进度位于片头区间时，自动定位到片头结束
+                        播放到片头时自动跳至正片
                       </p>
                     </div>
                     <button
@@ -2185,19 +2203,19 @@ export const SettingsPage: React.FC = () => {
                   </div>
                   <div>
                     <h3 className="text-xs font-semibold text-white">
-                      宽银幕画面沉浸贴底 (Bottom Alignment)
+                      宽银幕画面贴底
                     </h3>
                     <p className="text-[11px] text-gray-400 mt-0.5 leading-relaxed">
-                      针对 2.35:1 / 2.39:1 / 21:9 宽银幕电影，Nocta 会智能将视频画面贴紧显示器底边，将全部多余黑边聚合在屏幕顶部作为专属弹幕滑行区，彻底消除弹幕对人物面部和字幕的遮挡。
+                      将宽银幕画面下移贴底，在顶部黑边区域显示弹幕，减少遮挡。
                     </p>
                   </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-4 p-3 rounded-lg bg-black/20 border border-white/5">
                   <div>
-                    <p className="text-xs font-medium text-gray-200">默认开启画面沉浸贴底</p>
+                    <p className="text-xs font-medium text-gray-200">默认开启画面贴底</p>
                     <p className="text-[11px] text-gray-500 mt-0.5">
-                      作为全局默认策略对新影片生效；播放过程中仍可在画面调校或右键菜单为单部剧/电影单独覆盖
+                      对所有影片默认启用，播放时可随时为单部影片单独调整。
                     </p>
                   </div>
                   <button
@@ -2229,19 +2247,25 @@ export const SettingsPage: React.FC = () => {
           {activeTab === 'network' && (
             <div className="space-y-6">
               <div className="border-b border-white/10 pb-4">
-                <h2 className="text-base font-bold text-white">网络与全局代理配置</h2>
+                <h2 className="text-base font-bold text-white">网络与代理</h2>
                 <p className="text-xs text-gray-400 mt-0.5">
-                  配置用于 Emby 服务器、弹幕拉取与 WebDAV/S3 同步的全局网络代理规则
+                  配置应用访问网络时使用的代理方式
                 </p>
               </div>
 
               <div className="space-y-3">
-                <label className="text-xs font-semibold text-white block">代理模式</label>
+                <label className="text-xs font-semibold text-white flex items-center gap-1.5">
+                  <span>代理模式</span>
+                  <InfoHint
+                    align="left"
+                    content="直连例外会自动遵循系统的跳过代理设置。"
+                  />
+                </label>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   {[
-                    { id: 'system', label: '跟随系统代理', desc: '读取系统全局或 PAC 代理' },
-                    { id: 'direct', label: '直连模式', desc: '不走任何代理直接通信' },
-                    { id: 'manual', label: '手动指定代理', desc: '指定本地 HTTP/SOCKS 端口' },
+                    { id: 'system', label: '跟随系统代理', desc: '自动使用系统代理设置' },
+                    { id: 'direct', label: '直连模式', desc: '不使用代理，直接连接' },
+                    { id: 'manual', label: '手动指定代理', desc: '自定义代理地址与端口' },
                   ].map((m) => {
                     const isSelected = proxyType === m.id;
                     return (
@@ -2261,9 +2285,6 @@ export const SettingsPage: React.FC = () => {
                     );
                   })}
                 </div>
-                <p className="text-[11px] text-gray-500">
-                  绕过规则遵循操作系统的「跳过代理」列表与 NO_PROXY 环境变量，不再在应用内硬编码忽略局域网地址。
-                </p>
               </div>
 
               {proxyType === 'manual' && (
@@ -2297,7 +2318,7 @@ export const SettingsPage: React.FC = () => {
                     className="px-3.5 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-xs text-white font-medium transition cursor-pointer flex items-center space-x-1.5 disabled:opacity-50"
                   >
                     {proxyTesting && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                    <span>探测代理</span>
+                    <span>测试连接</span>
                   </button>
                 </div>
 
@@ -2364,7 +2385,7 @@ export const SettingsPage: React.FC = () => {
                   <span>配置同步与备份</span>
                 </h2>
                 <p className="text-xs text-gray-400 mt-0.5">
-                  支持本地 JSON 配置文件导出导入（可脱敏与加密），并可通过 WebDAV、S3、SMB 实现全量配置的多设备无缝流转
+                  导出或导入本地备份文件，或通过云端与 NAS 在多台设备间同步配置。
                 </p>
               </div>
 
@@ -2384,20 +2405,17 @@ export const SettingsPage: React.FC = () => {
                           <Download className="w-4 h-4 text-primary" />
                           <h3 className="text-sm font-semibold text-white">导出配置</h3>
                         </div>
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-gray-400">
-                          JSON 格式
-                        </span>
                       </div>
 
                       <p className="text-xs text-gray-400">
-                        将 Emby 服务器列表、弹幕 API 节点、弹幕偏好、手动匹配绑定、画面布局及片头片尾标记导出为标准备份文件。
+                        导出服务器、弹幕偏好与播放设置等全部配置。
                       </p>
 
                       <div className="p-2.5 rounded-lg bg-black/30 border border-white/5 space-y-1.5 text-[11px] text-gray-400">
                         <div className="flex justify-between">
                           <span>包含数据概览：</span>
                           <span className="text-gray-300 font-mono">
-                            {embyServers.length} 个服务器 · {danmuServers.length} 个弹幕节点
+                            {embyServers.length} 个服务器 · {danmuServers.length} 个弹幕源
                           </span>
                         </div>
                       </div>
@@ -2410,19 +2428,19 @@ export const SettingsPage: React.FC = () => {
                           onChange={(e) => setExportIncludeSecrets(e.target.checked)}
                           className="rounded border-white/20 text-primary focus:ring-primary accent-primary"
                         />
-                        <span>包含登录密码与 Token (若取消勾选则进行安全脱敏)</span>
+                        <span>包含账号密码与登录凭据（取消勾选将移除敏感信息）</span>
                       </label>
 
                       {/* 可选密码加密 */}
                       <div>
                         <label className="text-[11px] text-gray-400 block mb-1">
-                          备份文件加密密码 (可选，留空则为明文 JSON)
+                          加密密码（可选）
                         </label>
                         <input
                           type="password"
                           value={exportPassphrase}
                           onChange={(e) => setExportPassphrase(e.target.value)}
-                          placeholder="设置文件密码 (AES-256-GCM 加密)"
+                          placeholder="设置密码以加密备份文件（留空则不加密）"
                           className="w-full px-3 py-1.5 bg-black/30 border border-white/10 rounded-lg text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary"
                         />
                       </div>
@@ -2441,7 +2459,7 @@ export const SettingsPage: React.FC = () => {
                         {downloadResult ? (
                           <>
                             <Check className="w-3.5 h-3.5 text-white" />
-                            <span>下载完成并已打开</span>
+                            <span>已导出</span>
                           </>
                         ) : (
                           <>
@@ -2454,7 +2472,7 @@ export const SettingsPage: React.FC = () => {
                         onClick={handleCopyExport}
                         disabled={exporting}
                         className="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-gray-300 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1"
-                        title="复制 JSON 文本"
+                        title="复制配置内容"
                       >
                         {copiedToast ? (
                           <>
@@ -2469,50 +2487,6 @@ export const SettingsPage: React.FC = () => {
                         )}
                       </button>
                     </div>
-
-                    {downloadResult && (
-                      <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-2 text-xs animate-in fade-in slide-in-from-top-1">
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center space-x-1.5 text-emerald-400 font-semibold">
-                            <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
-                            <span>备份文件下载成功</span>
-                          </div>
-                          <button
-                            onClick={() => setDownloadResult(null)}
-                            className="text-gray-400 hover:text-white transition p-0.5 cursor-pointer"
-                            title="关闭提示"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                        <div
-                          className="text-gray-200 font-mono text-[11px] truncate bg-black/30 px-2 py-1 rounded"
-                          title={downloadResult.filePath || downloadResult.fileName}
-                        >
-                          {downloadResult.fileName}
-                        </div>
-                        {downloadResult.directory && (
-                          <div className="text-gray-400 text-[10px] truncate" title={downloadResult.directory}>
-                            保存目录: {downloadResult.directory}
-                          </div>
-                        )}
-                        <div className="pt-1.5 flex items-center justify-between border-t border-emerald-500/20 text-[11px]">
-                          <span className="text-emerald-300/90 text-[10px]">
-                            {downloadResult.openedFolder ? '已自动打开下载文件夹' : '文件已保存至下载目录'}
-                          </span>
-                          {downloadResult.filePath && (
-                            <button
-                              onClick={() => revealBackupInFileManager(downloadResult.directory || downloadResult.filePath!)}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 font-medium transition flex items-center space-x-1 cursor-pointer"
-                              title="打开下载目录"
-                            >
-                              <FolderOpen className="w-3 h-3" />
-                              <span>打开下载目录</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
                   </div>
 
                   {/* 导入卡片 */}
@@ -2670,10 +2644,10 @@ export const SettingsPage: React.FC = () => {
                   <div>
                     <div className="flex items-center space-x-2 text-xs font-semibold text-white">
                       <Cloud className="w-4 h-4 text-primary" />
-                      <span>多端远程同步 (Multi-Device Sync)</span>
+                      <span>多端远程同步</span>
                     </div>
                     <p className="text-[11px] text-gray-400 mt-0.5">
-                      通过云端或局域网存储在手机、平板、HTPC 与 PC 间自动保持配置同步
+                      通过网盘、对象存储或局域网 NAS 在多台设备间同步配置
                     </p>
                   </div>
 
@@ -2737,9 +2711,6 @@ export const SettingsPage: React.FC = () => {
                   {/* WebDAV 表单 */}
                   {syncStore.provider === 'webdav' && (
                     <div className="space-y-4">
-                      <div className="text-xs text-gray-400">
-                        支持任意兼容标准 WebDAV 的网盘服务（坚果云、Nextcloud、Alist 等）。
-                      </div>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div className="md:col-span-2">
                           <label className="text-[11px] text-gray-400 block mb-1">
@@ -2805,9 +2776,6 @@ export const SettingsPage: React.FC = () => {
                   {/* S3 表单 */}
                   {syncStore.provider === 's3' && (
                     <div className="space-y-4">
-                      <div className="text-xs text-gray-400">
-                        兼容 AWS S3、Cloudflare R2、MinIO、阿里云 OSS 及腾讯云 COS 等兼容 S3 的对象存储服务。
-                      </div>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div className="md:col-span-2">
                           <label className="text-[11px] text-gray-400 block mb-1">
@@ -2901,9 +2869,6 @@ export const SettingsPage: React.FC = () => {
                   {/* SMB 表单 */}
                   {syncStore.provider === 'smb' && (
                     <div className="space-y-4">
-                      <div className="text-xs text-gray-400">
-                        支持局域网 NAS (群晖、极空间、威联通、TrueNAS) 及 Windows 网络文件共享。
-                      </div>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div>
                           <label className="text-[11px] text-gray-400 block mb-1">主机名或 IP 地址</label>
@@ -2987,7 +2952,7 @@ export const SettingsPage: React.FC = () => {
                     <div className="flex items-center justify-between">
                       <div className="flex items-center space-x-1.5 text-xs font-semibold text-white">
                         <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                        <span>端到端同步加密密码 (Passphrase，推荐设置)</span>
+                        <span>同步加密密码（推荐）</span>
                       </div>
                       <button
                         type="button"
@@ -2999,7 +2964,7 @@ export const SettingsPage: React.FC = () => {
                     </div>
 
                     <p className="text-[11px] text-gray-400">
-                      设置密码后，配置数据在离开本机前将由系统通过 <span className="text-white font-mono">AES-256-GCM</span> 强加密，云端仅存放密文，彻底保障 Emby 账号密码与 Token 绝不外泄。多台设备同步需填写相同的密码。
+                      上传前会在本地加密配置，多台设备需填写相同密码。
                     </p>
 
                     <input
@@ -3008,7 +2973,7 @@ export const SettingsPage: React.FC = () => {
                       onChange={(e) =>
                         syncStore.updateSyncConfig({ encryptionPassphrase: e.target.value })
                       }
-                      placeholder="设置或填写同步解密密码 (留空则传输明文 JSON)"
+                      placeholder="输入加密密码（留空则不加密）"
                       className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary font-mono"
                     />
                   </div>
@@ -3110,7 +3075,7 @@ export const SettingsPage: React.FC = () => {
 
                     <button
                       onClick={() => {
-                        if (confirm('确定要将本机配置强制推送到远端覆盖吗？')) {
+                        if (confirm('确定要将本机配置上传并覆盖远程备份吗？')) {
                           handleSyncNow('upload_only');
                         }
                       }}
@@ -3123,7 +3088,7 @@ export const SettingsPage: React.FC = () => {
 
                     <button
                       onClick={() => {
-                        if (confirm('确定要从远端全量拉取并覆盖本机所有配置吗？')) {
+                        if (confirm('确定要从远端下载并覆盖本机所有配置吗？')) {
                           handleSyncNow('download_only');
                         }
                       }}
@@ -3131,7 +3096,7 @@ export const SettingsPage: React.FC = () => {
                       className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1.5"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>从远程拉取覆盖</span>
+                      <span>从远程下载覆盖</span>
                     </button>
                   </div>
                 </div>
@@ -3156,13 +3121,15 @@ export const SettingsPage: React.FC = () => {
                         v{updater.runtimeVersion}
                       </span>
                       {updater.platformTarget && (
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-black/[0.06] dark:bg-white/10 border border-black/[0.08] dark:border-white/15 text-[#48484A] dark:text-white/80 font-mono font-normal">
-                          {updater.platformTarget}
-                        </span>
+                        <InfoHint
+                          align="left"
+                          placement="bottom"
+                          content={`当前系统架构：${updater.platformTarget}`}
+                        />
                       )}
                     </h2>
                     <p className="text-xs text-gray-400 mt-1">
-                      沉浸式私人影院客户端 · 深度集成 Emby/Jellyfin 与高性能全网弹幕
+                      私人影院客户端 · 支持 Emby / Jellyfin 媒体库与弹幕播放
                     </p>
                     <p className="text-[11px] text-gray-500 mt-1 flex items-center space-x-1.5">
                       <Clock className="w-3 h-3" />
@@ -3209,7 +3176,7 @@ export const SettingsPage: React.FC = () => {
                     <div className="space-y-1 min-w-0">
                       <p className="font-medium break-words">{updater.error}</p>
                       <p className="text-[11px] text-red-300/80">
-                        请检查系统/全局代理设置，或尝试在下方配置 GitHub 下载加速镜像前缀。
+                        请检查网络或代理设置，也可在下方填写下载加速镜像地址。
                       </p>
                     </div>
                   </div>
@@ -3242,9 +3209,6 @@ export const SettingsPage: React.FC = () => {
                           }`}
                         >
                           {updater.updateInfo.channel === 'prerelease' ? '预发布' : '正式版'}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px] text-slate-300 font-mono">
-                          {updater.updateInfo.usedProxy ? '已走代理' : '直连'}
                         </span>
                       </div>
 
@@ -3331,9 +3295,9 @@ export const SettingsPage: React.FC = () => {
               <div className="p-4 rounded-xl bg-white/[0.03] border border-white/10 space-y-4">
                 <div className="flex items-center justify-between gap-4">
                   <div>
-                    <h3 className="text-xs font-semibold text-[#1D1D1F] dark:text-white">启动时自动静默检查更新</h3>
+                    <h3 className="text-xs font-semibold text-[#1D1D1F] dark:text-white">启动时自动检查更新</h3>
                     <p className="text-[11px] text-gray-400 mt-0.5">
-                      启动后延迟后台检查更新并智能复用全局代理，观影播放期间绝不打扰。
+                      在后台静默检查新版本，观影期间不打扰。
                     </p>
                   </div>
                   <label className="relative inline-flex items-center cursor-pointer flex-shrink-0">
@@ -3353,14 +3317,14 @@ export const SettingsPage: React.FC = () => {
                   <div>
                     <h3 className="text-xs font-semibold text-[#1D1D1F] dark:text-white">更新通道</h3>
                     <p className="text-[11px] text-gray-400 mt-0.5">
-                      Alpha / Beta 测试版默认订阅预发布通道，同时接收更高版本的正式版升级。
+                      正式版更稳定，预发布版可抢先体验新功能。
                     </p>
                   </div>
                   <div className="inline-flex rounded-xl bg-black/40 p-1 border border-white/10 self-start">
                     {(
                       [
-                        { id: 'stable', label: '正式版 (Stable)' },
-                        { id: 'prerelease', label: '预发布尝鲜版' },
+                        { id: 'stable', label: '正式版' },
+                        { id: 'prerelease', label: '预发布版' },
                       ] as const
                     ).map((opt) => {
                       const active = updater.channel === opt.id;
@@ -3383,8 +3347,12 @@ export const SettingsPage: React.FC = () => {
 
                 <div className="border-t border-white/[0.06] pt-4 space-y-2">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-semibold text-[#1D1D1F] dark:text-white">
-                      GitHub 下载加速镜像前缀（可选）
+                    <h3 className="text-xs font-semibold text-[#1D1D1F] dark:text-white flex items-center gap-1.5">
+                      <span>更新下载加速镜像（可选）</span>
+                      <InfoHint
+                        align="left"
+                        content="安装包均经过安全校验，镜像仅用于加速下载。"
+                      />
                     </h3>
                     {updater.ignoredVersion && (
                       <div className="flex items-center space-x-2 text-[11px] text-amber-300">
@@ -3408,9 +3376,6 @@ export const SettingsPage: React.FC = () => {
                     placeholder="例如 https://gh-proxy.example.com/ （留空则直接连接或走全局代理）"
                     className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 focus:border-sky-400/60 focus:outline-none text-xs text-gray-200 placeholder:text-gray-500 font-mono"
                   />
-                  <p className="text-[11px] text-gray-500 leading-relaxed">
-                    所有更新安装包均强制通过内置 Ed25519 公钥验签，使用镜像仅作网络中转，任何未签名或篡改文件均会被自动拒绝。
-                  </p>
                 </div>
               </div>
 
@@ -3437,11 +3402,8 @@ export const SettingsPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 项目与技术架构 */}
-              <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2 text-xs text-gray-400 leading-relaxed">
-                <p>
-                  <strong>技术栈架构</strong>：Tauri 2.0 + React 18 + TypeScript + libmpv 原生硬件解码 + Canvas 弹幕引擎。
-                </p>
+              {/* 开源仓库 */}
+              <div className="p-4 rounded-xl bg-white/5 border border-white/10 text-xs text-gray-400 leading-relaxed">
                 <p>
                   <strong>开源仓库</strong>：
                   <a
@@ -3468,7 +3430,7 @@ export const SettingsPage: React.FC = () => {
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-white">备份文件导出成功</span>
+              <span className="font-semibold text-white">备份文件已导出</span>
               <button
                 onClick={() => setDownloadResult(null)}
                 className="text-gray-400 hover:text-white transition p-0.5 ml-2 cursor-pointer"

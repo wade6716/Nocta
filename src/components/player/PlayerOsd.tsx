@@ -23,7 +23,6 @@ import {
   Minus,
   X,
   Layers,
-  Cpu,
   Crosshair,
 } from 'lucide-react';
 import {
@@ -153,9 +152,9 @@ function getProxyShortBadge(info?: ResolvedStreamProxyInfo | null): {
     case 'manual_http':
       return { text: '代理', cls: 'text-[#047857] dark:text-emerald-400' };
     case 'lan_bypass':
-      return { text: '旁路', cls: 'text-[#0F766E] dark:text-teal-400' };
+      return { text: '直连', cls: 'text-[#6E6E73] dark:text-white/60' };
     case 'socks5_fallback_direct':
-      return { text: '直连*', cls: 'text-[#B45309] dark:text-amber-400' };
+      return { text: '直连', cls: 'text-[#6E6E73] dark:text-white/60' };
     case 'direct':
     default:
       return { text: '直连', cls: 'text-[#6E6E73] dark:text-white/60' };
@@ -244,7 +243,6 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
   playbackRate,
   engineType = 'mpv',
   telemetry,
-  videoSpecLabel,
   danmakuVisible,
   audioTracks,
   subtitleTracks,
@@ -435,8 +433,6 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
     return `M0,${h} L${pts.join(' L')} L${w},${h} Z`;
   }, [showHeatmap, danmakuHeatmap]);
 
-  // 硬解标签
-  const hwdecActive = telemetry?.hwdecCurrent && telemetry.hwdecCurrent !== 'no';
   const proxyBadge = getProxyShortBadge(proxyInfo);
 
   // A-B 循环区间百分比
@@ -492,30 +488,6 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
           <div className="truncate min-w-0">
             <div className="flex items-center space-x-2">
               <h1 className="text-sm font-bold text-[#1D1D1F] dark:text-white tracking-wide truncate">{title}</h1>
-              {videoSpecLabel && (
-                <span className="hidden md:inline-flex shrink-0 px-1.5 py-0.2 rounded bg-black/[0.06] border border-black/[0.12] text-[#1D1D1F] dark:bg-white/[0.10] dark:border-white/[0.16] dark:text-white/90 text-[10px] font-mono font-bold">
-                  {videoSpecLabel}
-                </span>
-              )}
-              {engineType === 'mpv' && telemetry?.hwdecCurrent !== undefined && (
-                <span
-                  className={`hidden sm:inline-flex shrink-0 items-center space-x-1 px-1.5 py-0.2 rounded text-[10px] font-mono font-semibold border ${
-                    hwdecActive
-                      ? 'bg-emerald-500/[0.12] border-emerald-600/25 text-[#047857] dark:bg-emerald-500/15 dark:border-emerald-500/30 dark:text-emerald-300'
-                      : 'bg-amber-500/[0.12] border-amber-600/25 text-[#B45309] dark:bg-amber-500/15 dark:border-amber-500/30 dark:text-amber-300'
-                  }`}
-                  title={
-                    hwdecActive
-                      ? `硬件解码已激活: ${telemetry?.hwdecCurrent}`
-                      : '当前正处于 CPU 软解模式'
-                  }
-                >
-                  <Cpu className="w-2.5 h-2.5" />
-                  <span>
-                    {hwdecActive ? telemetry?.hwdecCurrent?.toUpperCase() : '软解'}
-                  </span>
-                </span>
-              )}
             </div>
             {subtitle && (
               <p className="text-xs text-[#6E6E73] dark:text-white/65 font-medium truncate tabular-nums">
@@ -807,7 +779,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                   ? 'bg-[#1D1D1F] border-[#1D1D1F] text-white dark:bg-white dark:border-white dark:text-[#1D1D1F]'
                   : 'bg-black/[0.05] hover:bg-black/[0.10] border-black/[0.08] text-[#1D1D1F] dark:bg-white/[0.06] dark:hover:bg-white/[0.12] dark:border-white/10 dark:text-white/90'
               }`}
-              title="点击查看实时缓冲监控与代理路由快切"
+              title="网络与代理"
             >
               <ArrowDown
                 className={`w-3 h-3 shrink-0 animate-pulse ${
@@ -905,7 +877,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                   ? 'bg-[#1D1D1F] text-white border-[#1D1D1F] dark:bg-white dark:text-[#1D1D1F] dark:border-white'
                   : 'bg-black/[0.05] hover:bg-black/[0.10] text-[#1D1D1F] border-black/[0.08] dark:bg-white/[0.06] dark:hover:bg-white/[0.14] dark:text-white/85 dark:border-white/10'
               }`}
-              title="打开弹幕控制中心 (换源绑定、时间微调、防刷屏与弹幕列表)"
+              title="弹幕设置"
             >
               <Sliders className="w-3.5 h-3.5" />
               <span>弹幕</span>
@@ -1007,7 +979,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                       ? 'bg-[#1D1D1F] text-white border-[#1D1D1F] dark:bg-white dark:text-[#1D1D1F] dark:border-white'
                       : 'bg-black/[0.05] hover:bg-black/[0.10] text-[#1D1D1F] border-black/[0.08] dark:bg-white/[0.06] dark:hover:bg-white/[0.14] dark:text-white dark:border-white/[0.08]'
                   }`}
-                  title="切换多版本原画片源"
+                  title="切换清晰度版本"
                 >
                   <Layers className="w-3.5 h-3.5" />
                   <span className="hidden lg:inline">版本</span>
@@ -1015,7 +987,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                 {showSourceMenu && (
                   <div className="absolute bottom-full mb-3 right-0 bg-white/[0.96] dark:bg-[#141416]/[0.95] border border-black/[0.12] dark:border-white/[0.12] rounded-xl p-2 w-72 space-y-1 max-h-64 overflow-y-auto z-30">
                     <span className="text-[11px] font-semibold text-[#6E6E73] dark:text-white/55 px-2 block mb-1">
-                      切换原画版本 (0 转码直连)
+                      切换版本
                     </span>
                     {availableMediaSources.map((ms) => {
                       const isActive = activeMediaSourceId === ms.Id;
@@ -1023,7 +995,6 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                       const specLine = [
                         meta.resolutionLabel,
                         meta.hdrLabel,
-                        meta.containerLabel,
                         meta.sizeLabel,
                       ]
                         .filter(Boolean)
@@ -1185,7 +1156,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                 {showSubtitleMenu && (
                   <div className="absolute bottom-full mb-3 right-0 bg-white/[0.96] dark:bg-[#141416]/[0.95] border border-black/[0.12] dark:border-white/[0.12] rounded-xl p-2 w-64 space-y-1 max-h-60 overflow-y-auto z-30">
                     <span className="text-[11px] font-semibold text-[#6E6E73] dark:text-white/55 px-2 block mb-1">
-                      主字幕选择 (双语次字幕可在调校面板设置)
+                      字幕选择
                     </span>
                     <button
                       onClick={(e) => {
@@ -1236,7 +1207,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                     ? 'bg-[#1D1D1F] text-white border-[#1D1D1F] dark:bg-white dark:text-[#1D1D1F] dark:border-white'
                     : 'bg-black/[0.05] text-[#1D1D1F] hover:bg-black/[0.10] border-black/[0.08] dark:bg-white/[0.06] dark:text-white dark:hover:bg-white/[0.14] dark:border-white/[0.08]'
                 }`}
-                title="画质、硬解、宽银幕贴底、双语字幕与音频增益调校"
+                title="画面与音频设置"
               >
                 <Sparkles
                   className={`w-4 h-4 ${
@@ -1280,7 +1251,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                     ? 'bg-[#1D1D1F] text-white border-[#1D1D1F] dark:bg-white dark:text-[#1D1D1F] dark:border-white'
                     : 'bg-black/[0.05] text-[#1D1D1F] hover:bg-black/[0.10] border-black/[0.08] dark:bg-white/[0.06] dark:text-white dark:hover:bg-white/[0.14] dark:border-white/[0.08]'
                 }`}
-                title="实时硬解与媒体技术信息 (快捷键 I)"
+                title="播放详情 (I)"
               >
                 <Info className="w-4 h-4" />
               </button>

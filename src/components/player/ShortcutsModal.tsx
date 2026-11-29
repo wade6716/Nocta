@@ -41,8 +41,8 @@ const SHORTCUT_GROUPS = [
       { key: 'L', desc: '快捷跳过片头' },
       { key: 'P / N', desc: '切换上一集 / 下一集' },
       { key: 'T', desc: '播放器窗口置顶 / 取消置顶' },
-      { key: 'S', desc: '保存当前无损 PNG 截图' },
-      { key: 'I', desc: '实时硬解与解码遥测面板' },
+      { key: 'S', desc: '截取当前画面' },
+      { key: 'I', desc: '打开播放详情' },
       { key: 'F / 双击', desc: '进入 / 退出全屏' },
       { key: 'Esc / ?', desc: '关闭浮层或返回 / 快捷键面板' },
     ],
@@ -68,7 +68,6 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
             </div>
             <div>
               <h3 className="text-sm font-bold text-[#1D1D1F] dark:text-white tracking-wide">快捷键与手势指南</h3>
-              <p className="text-[11px] text-[#6E6E73] dark:text-white/55">高沉浸低打扰操作 · 单手键盘与鼠标全掌控</p>
             </div>
           </div>
           <button

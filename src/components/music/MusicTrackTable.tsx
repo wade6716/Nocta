@@ -3,7 +3,6 @@ import { useNavigate } from 'react-router-dom';
 import { Play, Pause, Heart, ListPlus, Plus, Music } from 'lucide-react';
 import { EmbyItem } from '../../api/embyClient';
 import {
-  formatAudioQualityBadge,
   formatMusicDuration,
   formatTrackArtists,
   getTrackDurationSeconds,
@@ -69,7 +68,7 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
   if (tracks.length === 0) {
     return (
       <div className="py-16 text-center text-sm text-slate-400">
-        暂无曲目
+        暂无歌曲
       </div>
     );
   }
@@ -79,7 +78,6 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
       {tracks.map((track, idx) => {
         const isCurrent = currentTrackId === track.Id;
         const isFav = localFavorites[track.Id] ?? Boolean(track.UserData?.IsFavorite);
-        const quality = formatAudioQualityBadge(track);
         const durationSec = getTrackDurationSeconds(track);
         const coverUrl = showCover
           ? resolveMusicCoverUrl(server.url, track, { maxWidth: 120, quality: 80 })
@@ -137,20 +135,6 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
                 >
                   {track.Name}
                 </span>
-                {quality && (
-                  <span
-                    title={quality.detail}
-                    className={`hidden sm:inline-flex px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold flex-shrink-0 border ${
-                      quality.isHiRes
-                        ? 'bg-amber-500/15 border-amber-400/35 text-amber-300'
-                        : quality.isLossless
-                        ? 'bg-purple-500/15 border-purple-400/30 text-purple-300'
-                        : 'bg-white/[0.06] border-white/[0.08] text-slate-400'
-                    }`}
-                  >
-                    {quality.label}
-                  </span>
-                )}
               </div>
               <div className="text-xs text-slate-400 truncate mt-0.5">
                 {formatTrackArtists(track)}

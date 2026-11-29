@@ -10,13 +10,13 @@ import {
   LoaderCircle,
   User,
   Lock,
-  ShieldAlert,
   ArrowRight,
   Eye,
   EyeOff,
   Activity,
   TriangleAlert,
 } from 'lucide-react';
+import { InfoHint } from '../common/InfoHint';
 import { useAuthStore, SavedServer } from '../../stores/useAuthStore';
 import { useMediaStore } from '../../stores/useMediaStore';
 import { ProxyConfig, ProxyType } from '../../api/http';
@@ -394,7 +394,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       setEditingId(null);
       setNotice({
         tone: 'warn',
-        text: `已保存「${displayName}」，但当前未能连接：${reason}。配置已记录，服务器恢复后可在列表中点击测试按钮重试。`,
+        text: `已保存「${displayName}」，但暂时无法连接（${reason}），可稍后重新测试。`,
       });
       onSaved?.();
     } catch (err: any) {
@@ -472,9 +472,14 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       <div className="relative w-full max-w-xl bg-[#161922] border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 bg-white/[0.02]">
-          <div className="flex items-center space-x-2.5">
+          <div className="flex items-center space-x-2">
             <Server className="w-5 h-5 text-primary" />
             <h2 className="text-base font-semibold text-white">Emby / Jellyfin 服务器管理</h2>
+            <InfoHint
+              align="left"
+              placement="bottom"
+              content="服务器账号密码仅保存在本机，请勿在公共设备上保存。离线时也可先保存配置，稍后重试连接。"
+            />
           </div>
           <button
             onClick={onClose}
@@ -486,14 +491,6 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          <div className="bg-primary/10 border border-primary/20 rounded-xl p-3.5 flex items-start space-x-3 text-xs text-gray-300">
-            <ShieldAlert className="w-4 h-4 text-primary flex-shrink-0 mt-0.5" />
-            <span>
-              可随时修改已保存服务器的名称、地址与登录账号，连接不上也能先保存配置。为便于随时查看，
-              登录密码会以明文形式与访问令牌一起保存在本机 localStorage，请勿在共享设备上使用。
-            </span>
-          </div>
-
           {notice && !isEditing && (
             <div
               className={`border rounded-xl p-3.5 flex items-start justify-between space-x-3 text-xs leading-relaxed ${TONE_STYLES[notice.tone]}`}
@@ -666,7 +663,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                   placeholder="如: 客厅 NAS / 远程 VPS"
                   className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-primary"
                 />
-                <p className="text-[11px] text-gray-500">留空则沿用服务器自报的名称。</p>
+                <p className="text-[11px] text-gray-500">留空将自动使用服务器名称。</p>
               </div>
 
               <div className="space-y-1.5">
@@ -705,7 +702,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                     type={showPassword ? 'text' : 'password'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="留空表示沿用已保存的登录凭据"
+                    placeholder={editingId ? '留空则保持原密码' : '输入登录密码'}
                     className="w-full bg-black/40 border border-white/10 rounded-lg pl-9 pr-10 py-2 text-sm text-white focus:outline-none focus:border-primary"
                   />
                   <button
@@ -717,22 +714,25 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
-                <p className="text-[11px] text-gray-500">
-                  已自动填入本机记住的密码，可点击右侧眼睛按钮查看。仅调整名称时不会重新登录；改动密码后保存会立即重新验证。
-                </p>
+                {editingId && (
+                  <p className="text-[11px] text-gray-500">
+                    修改地址、账号或密码后将重新验证登录。
+                  </p>
+                )}
                 {editingId && originalPasswordMissing && (
                   <p className="text-[11px] text-amber-400/80">
-                    该服务器保存于早期版本，未记住密码。重新输入并保存一次后即可随时查看。
+                    未保存密码，重新输入并保存后即可查看。
                   </p>
                 )}
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs text-gray-300 font-medium">
-                  自定义 User-Agent
-                  <span className="ml-1.5 text-[11px] text-gray-500 font-normal">
-                    （可选，解决公益服 / Cloudflare / 302 直链拦截）
-                  </span>
+                <label className="text-xs text-gray-300 font-medium flex items-center gap-1.5">
+                  <span>自定义 User-Agent（可选）</span>
+                  <InfoHint
+                    align="left"
+                    content="部分服务器或 CDN 可能拦截默认请求头，无法加载时可在此自定义。"
+                  />
                 </label>
                 <input
                   type="text"
@@ -812,10 +812,6 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                   </button>
                 </div>
               </div>
-
-              <p className="text-[11px] text-gray-500 text-right">
-                连接失败也会保存配置，仅标记为「连接失败」，可稍后重试。
-              </p>
             </form>
           )}
         </div>

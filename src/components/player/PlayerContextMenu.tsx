@@ -257,7 +257,7 @@ export const PlayerContextMenu: React.FC<PlayerContextMenuProps> = ({
       >
         <span className="flex items-center space-x-2.5">
           <Sparkles className="w-3.5 h-3.5 text-[#B45309] dark:text-amber-400" />
-          <span>画质、硬解与音字幕调校</span>
+          <span>画面与音频</span>
         </span>
       </button>
 
@@ -267,7 +267,7 @@ export const PlayerContextMenu: React.FC<PlayerContextMenuProps> = ({
       >
         <span className="flex items-center space-x-2.5">
           <Globe className="w-3.5 h-3.5 text-[#047857] dark:text-emerald-400" />
-          <span>网络缓冲与代理快切</span>
+          <span>网络与代理</span>
         </span>
         <span className="text-[10px] font-mono text-[#047857] dark:text-emerald-400 truncate max-w-[68px]">
           {proxySummary}
@@ -308,7 +308,7 @@ export const PlayerContextMenu: React.FC<PlayerContextMenuProps> = ({
       >
         <span className="flex items-center space-x-2.5">
           <Camera className="w-3.5 h-3.5 text-[#6E6E73] dark:text-white/60" />
-          <span>截取当前无损画面</span>
+          <span>截取当前画面</span>
         </span>
         <kbd className="text-[10px] font-mono text-[#6E6E73] dark:text-white/50">S</kbd>
       </button>
@@ -319,7 +319,7 @@ export const PlayerContextMenu: React.FC<PlayerContextMenuProps> = ({
       >
         <span className="flex items-center space-x-2.5">
           <Info className="w-3.5 h-3.5 text-[#6E6E73] dark:text-white/60" />
-          <span>实时硬解与媒体信息</span>
+          <span>播放详情</span>
         </span>
         <kbd className="text-[10px] font-mono text-[#6E6E73] dark:text-white/50">I</kbd>
       </button>

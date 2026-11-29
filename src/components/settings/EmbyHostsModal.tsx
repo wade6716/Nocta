@@ -207,7 +207,7 @@ export const EmbyHostsModal: React.FC<EmbyHostsModalProps> = ({
             </label>
             <label
               className="inline-flex items-center space-x-2 cursor-pointer select-none"
-              title="起播后静默探测视频直链的 301/302 重定向链，完整捕获网盘/CDN 真实域名"
+              title="播放时自动记录视频跳转后的真实网盘/CDN 域名"
             >
               <input
                 type="checkbox"
@@ -215,7 +215,7 @@ export const EmbyHostsModal: React.FC<EmbyHostsModalProps> = ({
                 onChange={(e) => setProbePlaybackRedirects(e.target.checked)}
                 className="rounded border-white/20 bg-black/40 text-primary focus:ring-primary"
               />
-              <span className="text-gray-200">静默探测播放 302 重定向</span>
+              <span className="text-gray-200">收集播放跳转域名</span>
             </label>
           </div>
 
@@ -431,7 +431,7 @@ export const EmbyHostsModal: React.FC<EmbyHostsModalProps> = ({
             <div className="flex items-center justify-between gap-3">
               <span className="text-[11px] text-gray-400 flex items-center space-x-1">
                 <RefreshCw className="w-3 h-3" />
-                <span>已纳入多端同步配置，跨设备自动合并域名记录</span>
+                <span>支持多端自动同步</span>
               </span>
               <div className="flex items-center space-x-2">
                 <button

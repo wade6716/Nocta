@@ -21,25 +21,25 @@ export const PRELOAD_TRIGGER_MODE_OPTIONS: Array<{
     id: 'smart',
     label: '智能综合 (推荐)',
     shortLabel: '智能',
-    desc: '稳定播放后，满足缓冲达标、临近片尾或进度阈值任一条件即静默触发',
+    desc: '当前集播放流畅后自动开始',
   },
   {
     id: 'buffer_ready',
     label: '缓冲达标后',
     shortLabel: '缓冲达标',
-    desc: '优先保证当前集前向缓冲达到设定时长后再下载下一集，不抢首帧带宽',
+    desc: '当前集缓冲充足后再加载下一集',
   },
   {
     id: 'remaining_time',
     label: '临近片尾剩余时间',
     shortLabel: '临近片尾',
-    desc: '仅当距离本集结束不足指定分钟数时才开始内存预加载',
+    desc: '距离本集结束不足指定时间时开始',
   },
   {
     id: 'progress',
     label: '按本集播放进度',
     shortLabel: '按进度',
-    desc: '本集观看进度达到指定百分比后启动下一集内存预加载',
+    desc: '播放达到指定进度时开始',
   },
 ];
 
@@ -74,18 +74,18 @@ export function formatPreloadDurationMMSS(seconds?: number): string {
 }
 
 export function formatPreloadStateText(status?: NextEpisodePreloadStatus | null): string {
-  if (!status) return '等待触发条件';
+  if (!status) return '等待触发';
   switch (status.status) {
     case 'probing':
-      return '正在探测直链...';
+      return '准备中...';
     case 'downloading':
-      return '正在写入内存...';
+      return '预加载中...';
     case 'ready':
-      return '已就绪 (内存驻留)';
+      return '已就绪';
     case 'active':
-      return '播放命中';
+      return '已使用';
     case 'released':
-      return '已自动释放内存';
+      return '已暂停';
     case 'error':
       return status.error || '预加载失败';
     case 'cancelled':

@@ -27,6 +27,7 @@ import {
   setItemFavorite,
 } from '../../api/embyMusicClient';
 import { findActiveLyricIndex, LyricLine } from '../../music/lyricsUtils';
+import { InfoHint } from '../common/InfoHint';
 
 export const NowPlayingOverlay: React.FC = () => {
   const isNowPlayingOpen = useMusicPlayerStore((s) => s.isNowPlayingOpen);
@@ -288,10 +289,22 @@ export const NowPlayingOverlay: React.FC = () => {
                 {formatTrackArtists(currentTrack)}
                 {currentTrack.Album ? ` · ${currentTrack.Album}` : ''}
               </p>
-              {quality && (
-                <div className="mt-2 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.1] text-[11px] font-mono text-purple-200">
-                  <span>{quality.label}</span>
-                  {quality.detail && <span className="text-slate-400">· {quality.detail}</span>}
+              {quality && (quality.isHiRes || quality.isLossless || quality.detail) && (
+                <div className="mt-2 inline-flex items-center gap-1.5">
+                  {(quality.isHiRes || quality.isLossless) && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.1] text-[11px] font-mono text-purple-200">
+                      {quality.isHiRes ? 'Hi-Res' : '无损'}
+                    </span>
+                  )}
+                  {quality.detail && (
+                    <InfoHint
+                      surface="player"
+                      align="left"
+                      placement="bottom"
+                      content={quality.detail}
+                      ariaLabel="查看音频信息"
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -400,7 +413,7 @@ export const NowPlayingOverlay: React.FC = () => {
           className="lg:col-span-7 h-[42vh] lg:h-[68vh] overflow-y-auto px-4 custom-scrollbar flex flex-col"
         >
           {lyricsLoading ? (
-            <div className="m-auto text-sm text-slate-400 animate-pulse">正在匹配同步歌词...</div>
+            <div className="m-auto text-sm text-slate-400 animate-pulse">加载歌词中...</div>
           ) : lyrics.length > 0 ? (
             <div className="py-[24vh] space-y-5">
               {lyrics.map((line, idx) => {
@@ -427,10 +440,7 @@ export const NowPlayingOverlay: React.FC = () => {
               <div className="w-14 h-14 rounded-2xl bg-white/[0.06] border border-white/[0.1] mx-auto flex items-center justify-center text-slate-400">
                 <Music className="w-7 h-7" />
               </div>
-              <p className="text-base font-semibold text-slate-200">纯音乐或暂未匹配到时间轴歌词</p>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Emby 服务端若在同目录放置同名 `.lrc` 文件并启用歌词插件，此处将自动呈现逐句焦点滚动歌词。
-              </p>
+              <p className="text-sm font-medium text-slate-300">暂无歌词</p>
             </div>
           )}
         </div>

@@ -9,10 +9,10 @@ import {
   RotateCcw,
   Camera,
   Repeat,
-  FileUp,
   Layers,
   Clock,
 } from 'lucide-react';
+import { InfoHint } from '../common/InfoHint';
 import {
   HwdecMode,
   NextEpisodePreloadStatus,
@@ -69,8 +69,6 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
   onClose,
   layoutKey,
   seriesName,
-  videoAspectRatio,
-  isWidescreen,
   telemetry,
   subtitleTracks,
   selectedSubtitleId,
@@ -115,7 +113,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-black/[0.08] dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.02]">
           <div className="flex items-center space-x-2">
             <Sparkles className="w-4 h-4 text-[#B45309] dark:text-amber-400" />
-            <h2 className="text-sm font-semibold tracking-wide text-[#1D1D1F] dark:text-white">画质、硬解与音字幕调校</h2>
+            <h2 className="text-sm font-semibold tracking-wide text-[#1D1D1F] dark:text-white">画面与音频</h2>
           </div>
           <button
             onClick={onClose}
@@ -138,7 +136,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
               }`}
             >
               <Cpu className="w-3.5 h-3.5" />
-              <span>画面硬解</span>
+              <span>画面</span>
             </button>
             <button
               onClick={() => setActiveTab('subtitle')}
@@ -149,7 +147,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
               }`}
             >
               <Subtitles className="w-3.5 h-3.5" />
-              <span>字幕增强</span>
+              <span>字幕</span>
             </button>
             <button
               onClick={() => setActiveTab('audio')}
@@ -160,7 +158,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
               }`}
             >
               <Volume2 className="w-3.5 h-3.5" />
-              <span>音频工具</span>
+              <span>音频</span>
             </button>
           </div>
         </div>
@@ -169,12 +167,18 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
         <div className="flex-1 overflow-y-auto p-4 space-y-5 custom-scrollbar text-xs">
           {activeTab === 'video' && (
             <>
-              {/* 真实硬件解码状态与策略 */}
+              {/* 硬件解码 */}
               <div className="bg-black/35 rounded-2xl p-4 border border-white/10 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-white flex items-center space-x-1.5">
                     <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>硬件解码状态</span>
+                    <span>硬件解码</span>
+                    <InfoHint
+                      surface="player"
+                      align="left"
+                      placement="bottom"
+                      content="优先使用显卡解码以降低 CPU 占用，画面异常时可切换为兼容硬解或软件解码。"
+                    />
                   </span>
                   <span
                     className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold ${
@@ -184,10 +188,10 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                     }`}
                   >
                     {telemetry.hwdecCurrent && telemetry.hwdecCurrent !== 'no'
-                      ? `${telemetry.hwdecCurrent.toUpperCase()} 硬解中`
+                      ? '硬解中'
                       : isMpv
-                      ? '软件解码'
-                      : '浏览器解码'}
+                      ? '软解中'
+                      : '兼容模式'}
                   </span>
                 </div>
 
@@ -195,10 +199,10 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                   <div className="grid grid-cols-4 gap-1.5">
                     {(
                       [
-                        { mode: 'auto-safe', label: '安全硬解' },
-                        { mode: 'auto', label: '强力硬解' },
-                        { mode: 'auto-copy', label: '零拷贝备选' },
-                        { mode: 'no', label: '纯软解' },
+                        { mode: 'auto-safe', label: '自动' },
+                        { mode: 'auto', label: '强制硬解' },
+                        { mode: 'auto-copy', label: '兼容硬解' },
+                        { mode: 'no', label: '软件解码' },
                       ] as { mode: HwdecMode; label: string }[]
                     ).map((opt) => (
                       <button
@@ -213,13 +217,6 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                         {opt.label}
                       </button>
                     ))}
-                  </div>
-                )}
-
-                {telemetry.fps !== undefined && (
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1 border-t border-white/5 font-mono">
-                    <span>实时帧率: {telemetry.fps.toFixed(1)} fps</span>
-                    <span>丢帧: {telemetry.droppedFrames ?? 0}</span>
                   </div>
                 )}
               </div>
@@ -263,12 +260,17 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                 </div>
               )}
 
-              {/* 宽银幕画面沉浸贴底（从弹幕抽屉迁移至此处，保持每剧/每集独立记忆） */}
+              {/* 宽银幕画面贴底 */}
               <div className="bg-black/35 rounded-2xl p-4 border border-white/10 space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center space-x-2">
                     <ArrowDownToLine className="w-4 h-4 text-primary" />
-                    <span className="font-semibold text-white">宽银幕贴底 (顶部留黑)</span>
+                    <span className="font-semibold text-white">宽银幕贴底</span>
+                    <InfoHint
+                      surface="player"
+                      align="left"
+                      content="将宽银幕画面移至屏幕底部，顶部黑边区域用于显示弹幕，减少画面遮挡。"
+                    />
                   </div>
                   <label className="relative inline-flex items-center cursor-pointer">
                     <input
@@ -281,23 +283,6 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                     />
                     <div className="w-9 h-5 bg-black/[0.14] dark:bg-white/15 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#1D1D1F] dark:peer-checked:bg-emerald-500" />
                   </label>
-                </div>
-
-                <div className="flex items-center justify-between text-[11px] pt-1 border-t border-black/[0.06] dark:border-white/5">
-                  <span className="text-gray-400">画幅检测:</span>
-                  {videoAspectRatio ? (
-                    <span
-                      className={`px-2 py-0.5 rounded font-mono font-medium ${
-                        isWidescreen
-                          ? 'bg-green-500/20 text-green-300 border border-green-500/30'
-                          : 'bg-white/10 text-gray-300'
-                      }`}
-                    >
-                      {videoAspectRatio.toFixed(2)}:1 {isWidescreen ? '· 宽银幕推荐' : '· 标准'}
-                    </span>
-                  ) : (
-                    <span className="text-gray-500 font-mono">检测中...</span>
-                  )}
                 </div>
 
                 {currentLayout.bottomAlign && layoutKey && (
@@ -352,7 +337,14 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                 <div className="space-y-4 pt-2 border-t border-white/10">
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-gray-300">
-                      <span className="font-medium">HDR 色调映射 (SDR 屏幕观感优化)</span>
+                      <span className="font-medium flex items-center gap-1.5">
+                        <span>HDR 色调映射</span>
+                        <InfoHint
+                          surface="player"
+                          align="left"
+                          content="在普通 SDR 屏幕上观看 HDR 影片时优化色彩与亮度还原。"
+                        />
+                      </span>
                       <span className="font-mono text-primary text-[11px]">
                         {playerPreferences.toneMapping}
                       </span>
@@ -384,11 +376,13 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
 
                   {/* 去色带开关 */}
                   <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
-                    <div>
-                      <div className="font-medium text-white">动画去色带 (Deband)</div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        平滑暗部色彩断层，观看动漫暗场更纯净
-                      </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-white">动画去色带</span>
+                      <InfoHint
+                        surface="player"
+                        align="left"
+                        content="平滑暗场画面的色彩断层，改善动漫暗部观感。"
+                      />
                     </div>
                     <label className="relative inline-flex items-center cursor-pointer">
                       <input
@@ -450,12 +444,17 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                 </div>
               )}
 
-              {/* 内存缓冲与下一集智能预加载 */}
+              {/* 缓冲与下一集预加载 */}
               <div className="bg-black/35 rounded-2xl p-4 border border-white/10 space-y-3.5">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-white flex items-center space-x-1.5">
                     <Clock className="w-3.5 h-3.5 text-sky-400" />
-                    <span>内存缓冲与预加载</span>
+                    <span>缓冲与预加载</span>
+                    <InfoHint
+                      surface="player"
+                      align="left"
+                      content="提前缓存当前视频与下一集开头内容以减少卡顿，仅占用临时内存，不写入硬盘。"
+                    />
                   </span>
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono">
                     上限 {formatMemoryCapLabel(playerPreferences.cacheMemoryCapMB)}
@@ -465,7 +464,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                 {/* 当前播放缓冲时长 */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] text-gray-300">
-                    <span>当前播放缓冲时长</span>
+                    <span>提前缓冲时长</span>
                     <span className="font-mono text-primary font-semibold">
                       {formatMinutesLabel(playerPreferences.bufferDurationSeconds)}
                     </span>
@@ -490,7 +489,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                 {/* 单缓存内存上限 */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] text-gray-300">
-                    <span>单缓存内存安全上限</span>
+                    <span>缓存上限</span>
                     <span className="font-mono text-slate-300">
                       {formatMemoryCapLabel(playerPreferences.cacheMemoryCapMB)}
                     </span>
@@ -512,14 +511,16 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                   </div>
                 </div>
 
-                {/* 下一集内存预加载开关与时长 */}
+                {/* 下一集预加载开关与时长 */}
                 <div className="pt-2.5 border-t border-white/10 space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <div>
-                      <div className="font-medium text-white">下一集内存预加载</div>
-                      <div className="text-[10px] text-slate-400">
-                        跳过已标记片头时长，切集自动停下释放内存
-                      </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-white">预加载下一集</span>
+                      <InfoHint
+                        surface="player"
+                        align="left"
+                        content="提前缓存下一集开头（自动跳过已标记片头），切集更迅速。"
+                      />
                     </div>
                     <label className="relative inline-flex items-center cursor-pointer">
                       <input
@@ -652,18 +653,11 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                                   {(nextPreloadStatus.cachedBytes / (1024 * 1024)).toFixed(1)} MB
                                 </span>
                               </div>
-                              {(nextPreloadStatus.skippedIntro || nextPreloadStatus.cappedByMemory) && (
+                              {nextPreloadStatus.skippedIntro && (
                                 <div className="flex flex-wrap gap-1 pt-0.5">
-                                  {nextPreloadStatus.skippedIntro && (
-                                    <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30 text-[10px] font-mono">
-                                      已跳过片头 {formatSec(nextPreloadStatus.startSeconds)}
-                                    </span>
-                                  )}
-                                  {nextPreloadStatus.cappedByMemory && (
-                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px]">
-                                      已触及内存上限保护
-                                    </span>
-                                  )}
+                                  <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30 text-[10px] font-mono">
+                                    已跳过片头 {formatSec(nextPreloadStatus.startSeconds)}
+                                  </span>
                                 </div>
                               )}
                             </>
@@ -675,12 +669,12 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                 </div>
               </div>
 
-              {/* 播放内核切换（迁移自弹幕抽屉） */}
+              {/* 播放引擎切换 */}
               <div className="space-y-2 pt-3 border-t border-white/10">
                 <div className="flex justify-between items-center text-gray-300">
-                  <span className="font-medium">播放器内核 (切换即生效)</span>
+                  <span className="font-medium">播放引擎</span>
                   <span className="font-mono text-primary font-bold text-[11px]">
-                    {isMpv ? 'libmpv 原生硬解' : 'WebView 兼容'}
+                    {isMpv ? '原生播放器' : '兼容模式'}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -692,7 +686,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                         : 'bg-black/[0.05] hover:bg-black/[0.10] text-[#48484A] dark:bg-white/[0.06] dark:hover:bg-white/10 dark:text-white/75'
                     }`}
                   >
-                    libmpv 原生硬解
+                    原生播放器
                   </button>
                   <button
                     onClick={() => setEngineType('html5')}
@@ -702,7 +696,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                         : 'bg-black/[0.05] hover:bg-black/[0.10] text-[#48484A] dark:bg-white/[0.06] dark:hover:bg-white/10 dark:text-white/75'
                     }`}
                   >
-                    WebView 兼容
+                    兼容模式
                   </button>
                 </div>
               </div>
@@ -713,9 +707,17 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
             <div className="space-y-5">
               {/* 主字幕快捷选择 */}
               <div className="space-y-2">
-                <span className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider block">
-                  主字幕轨道 (快捷键 C 轮换)
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider">
+                    主字幕轨道 (快捷键 C 轮换)
+                  </span>
+                  <InfoHint
+                    surface="player"
+                    align="left"
+                    placement="bottom"
+                    content="可将电脑上的 .srt / .ass / .ssa / .vtt 字幕文件直接拖入播放窗口加载。"
+                  />
+                </div>
                 <select
                   value={selectedSubtitleId || ''}
                   onChange={(e) => onSelectSubtitleTrack(e.target.value || null)}
@@ -841,23 +843,23 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                   </div>
                 </div>
               )}
-
-              {/* 拖放本地外挂字幕提示 */}
-              <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-400/25 flex items-start space-x-2.5 text-sky-200">
-                <FileUp className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
-                <div className="text-[11px] leading-relaxed">
-                  支持直接将电脑上的 <code className="text-white">.srt / .ass / .ssa / .vtt</code> 字幕文件拖入播放窗口，无需上传服务器即可即时叠加显示。
-                </div>
-              </div>
             </div>
           )}
 
           {activeTab === 'audio' && (
             <div className="space-y-5">
-              {/* 软件音量增益 */}
+              {/* 音量增强 */}
               <div className="bg-black/35 rounded-2xl p-4 border border-white/10 space-y-2.5">
                 <div className="flex justify-between items-center">
-                  <span className="font-semibold text-white">软件音量增益 (最高 200%)</span>
+                  <span className="font-semibold text-white flex items-center gap-1.5">
+                    <span>音量增强</span>
+                    <InfoHint
+                      surface="player"
+                      align="left"
+                      placement="bottom"
+                      content="人声偏小时可突破 100% 音量上限放大声音。"
+                    />
+                  </span>
                   <span
                     className={`font-mono font-bold ${
                       volume > 100 ? 'text-amber-400' : 'text-primary'
@@ -875,20 +877,19 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                   onChange={(e) => onVolumeChange(parseInt(e.target.value, 10))}
                   className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
                 />
-                <p className="text-[10px] text-slate-400">
-                  针对 5.1/7.1 原盘电影人声偏小场景，支持突破系统 100% 限制进行放大。
-                </p>
               </div>
 
               {isMpv && (
                 <>
-                  {/* 夜间动态人声均衡 */}
+                  {/* 夜间人声均衡 */}
                   <div className="flex items-center justify-between p-3.5 rounded-xl bg-black/30 border border-white/10">
-                    <div>
-                      <div className="font-medium text-white">夜间人声均衡 (Dynamic Norm)</div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        压缩爆炸巨大声差、放大清晰人声对白
-                      </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-white">夜间人声均衡</span>
+                      <InfoHint
+                        surface="player"
+                        align="left"
+                        content="平衡宏大音效与对白音量，夜间观影更清晰不吵人。"
+                      />
                     </div>
                     <label className="relative inline-flex items-center cursor-pointer">
                       <input
@@ -1007,7 +1008,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                     className="w-full py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white font-medium flex items-center justify-center space-x-2 transition cursor-pointer border border-white/10"
                   >
                     <Camera className="w-4 h-4 text-sky-400" />
-                    <span>截取当前无损 PNG 画面 (快捷键 S)</span>
+                    <span>截取当前画面 (S)</span>
                   </button>
                 )}
               </div>

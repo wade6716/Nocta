@@ -33,7 +33,7 @@ export const MusicQueueDrawer: React.FC = () => {
         <div className="h-14 px-5 border-b border-white/[0.08] flex items-center justify-between">
           <div>
             <h3 className="text-sm font-bold text-white">播放队列</h3>
-            <p className="text-[11px] text-slate-400">共 {queue.length} 首曲目</p>
+            <p className="text-[11px] text-slate-400">共 {queue.length} 首歌曲</p>
           </div>
           <div className="flex items-center gap-1">
             {queue.length > 0 && (

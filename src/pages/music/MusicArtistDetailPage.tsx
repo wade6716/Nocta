@@ -168,7 +168,7 @@ export const MusicArtistDetailPage: React.FC = () => {
 
           <div className="flex-1 min-w-0 space-y-3 text-center sm:text-left">
             <span className="inline-block text-[11px] font-mono uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-purple-500/20 border border-purple-400/30 text-purple-300">
-              艺术家
+              歌手
             </span>
             <h1 className="text-3xl sm:text-4xl font-extrabold text-white">{artist.Name}</h1>
             {artist.Overview && (
@@ -206,12 +206,12 @@ export const MusicArtistDetailPage: React.FC = () => {
 
         {tracksLoading && topTracks.length === 0 ? (
           <section className="space-y-3">
-            <h2 className="text-lg font-semibold text-white">热门曲目</h2>
+            <h2 className="text-lg font-semibold text-white">热门歌曲</h2>
             <MusicTrackTableSkeleton rows={5} />
           </section>
         ) : topTracks.length > 0 && (
           <section className="space-y-3">
-            <h2 className="text-lg font-semibold text-white">热门曲目</h2>
+            <h2 className="text-lg font-semibold text-white">热门歌曲</h2>
             <MusicTrackTable tracks={topTracks} server={serverCtx} showCover showAlbumColumn />
           </section>
         )}

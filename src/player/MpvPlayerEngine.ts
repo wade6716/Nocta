@@ -128,7 +128,7 @@ export async function resolveMpvProxyDetailed(
         configuredProxy: trimmed,
         overrideMode: override,
         notice:
-          'SOCKS5 本地隧道桥接启动失败，libmpv 视频流已自动回退直连；建议使用 HTTP/混合端口（如 7890）或重试',
+          'SOCKS5 代理连接失败，已自动直连；建议使用 HTTP 代理端口或检查代理设置。',
       };
     }
 
@@ -144,27 +144,22 @@ export async function resolveMpvProxyDetailed(
   }
 }
 
-function formatMpvEndFileError(errorCode?: number, fileError?: string): string {
+function formatMpvEndFileError(errorCode?: number): string {
   switch (errorCode) {
     case -13:
-      return '媒体流加载失败 (libmpv error -13)：服务器可能拦截了当前 User-Agent/鉴权头，或直链/网络代理异常';
+      return '视频加载失败，服务器拒绝了访问或网络连接异常';
     case -14:
-      return '音频输出初始化失败 (libmpv error -14)';
+      return '音频设备初始化失败，请检查系统声音输出';
     case -15:
-      return '视频渲染初始化失败 (libmpv error -15)';
+      return '画面渲染初始化失败，请尝试切换解码方式';
     case -16:
-      return '无可播放的音视频轨道 (libmpv error -16)';
+      return '该文件未包含可播放的音视频内容';
     case -17:
-      return '无法识别的媒体格式 (libmpv error -17)';
+      return '无法识别的视频格式';
     case -18:
-      return '不支持的媒体协议或格式 (libmpv error -18)';
+      return '暂不支持此视频来源或格式';
     default:
-      if (typeof errorCode === 'number') {
-        return fileError
-          ? `libmpv 播放出错 (${errorCode}): ${fileError}`
-          : `libmpv 播放出错 (code ${errorCode})`;
-      }
-      return fileError ? `libmpv 播放出错: ${fileError}` : 'libmpv 播放出错或媒体流异常中断';
+      return '视频播放异常中断，请重试';
   }
 }
 
@@ -332,7 +327,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
                 MpvPlayerEngine.mpvInstanceCreated = true;
               } else {
                 console.error('[MpvEngine Init Error]', err);
-                throw new Error(`初始化 libmpv 原生内核失败: ${msg}`);
+                throw new Error('播放器初始化失败，请重启应用或切换兼容模式');
               }
             }
           }
@@ -778,10 +773,9 @@ export class MpvPlayerEngine implements IPlayerEngine {
             this.awaitingFileLoaded = false;
             const errorCode =
               typeof (ev as any).error === 'number' ? (ev as any).error : undefined;
-            const fileError = (ev as any).file_error;
             console.error('[MpvEngine End-File Error]', ev);
             this.setState('idle');
-            const errText = formatMpvEndFileError(errorCode, fileError);
+            const errText = formatMpvEndFileError(errorCode);
             this.errorListeners.forEach((cb) => cb(errText));
           } else if (reason === 'eof') {
             // 切换新流期间被 replace 中止或处于 awaitingFileLoaded 时忽略旧流的 EOF 事件
@@ -1007,7 +1001,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
       if (this.isDestroyed || currentEpoch !== this.loadEpoch) return;
       this.awaitingFileLoaded = false;
       this.setState('idle');
-      this.errorListeners.forEach((cb) => cb(initErr?.message || '初始化 libmpv 失败'));
+      this.errorListeners.forEach((cb) => cb(initErr?.message || '播放器初始化失败，请重启应用或切换兼容模式'));
       return;
     }
 
@@ -1144,7 +1138,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
       this.awaitingFileLoaded = false;
       console.error('[MpvEngine Load Error]', err);
       this.setState('idle');
-      this.errorListeners.forEach((cb) => cb(err?.message || String(err) || '加载媒体流失败'));
+      this.errorListeners.forEach((cb) => cb(err?.message || String(err) || '加载视频失败'));
     }
   }
 

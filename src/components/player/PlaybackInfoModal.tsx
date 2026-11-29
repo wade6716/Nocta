@@ -260,7 +260,7 @@ export const PlaybackInfoModal: React.FC<PlaybackInfoModalProps> = ({
             </div>
             <div>
               <div className="flex items-center space-x-2">
-                <h3 className="text-sm font-bold text-[#1D1D1F] dark:text-white tracking-tight">实时硬解与媒体技术信息</h3>
+                <h3 className="text-sm font-bold text-[#1D1D1F] dark:text-white tracking-tight">播放详情</h3>
                 <span
                   className={`text-[10px] px-2 py-0.5 rounded-full font-medium border flex items-center space-x-1 ${
                     engineType === 'mpv'
@@ -275,7 +275,7 @@ export const PlaybackInfoModal: React.FC<PlaybackInfoModalProps> = ({
                         : 'bg-[#1D1D1F] dark:bg-white'
                     }`}
                   />
-                  <span>{engineType === 'mpv' ? 'DirectPlay 原画直出' : 'HTML5 引擎'}</span>
+                  <span>{engineType === 'mpv' ? '原画播放' : '兼容模式'}</span>
                 </span>
               </div>
               <p className="text-[11px] text-[#6E6E73] dark:text-white/55 mt-0.5 truncate max-w-md">
@@ -417,7 +417,7 @@ export const PlaybackInfoModal: React.FC<PlaybackInfoModalProps> = ({
           <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.06] space-y-3">
             <div className="flex items-center space-x-2 text-slate-300 font-semibold text-xs border-b border-white/[0.04] pb-2">
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-              <span>实时解码引擎遥测 (Hardware Telemetry)</span>
+              <span>解码与渲染状态</span>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-y-3 gap-x-4">
@@ -533,7 +533,7 @@ export const PlaybackInfoModal: React.FC<PlaybackInfoModalProps> = ({
           <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.06] space-y-3">
             <div className="flex items-center space-x-2 text-slate-300 font-semibold text-xs border-b border-white/[0.04] pb-2">
               <Film className="w-3.5 h-3.5 text-primary" />
-              <span>视频流技术规格 (Video Stream)</span>
+              <span>视频规格</span>
               {is4K && (
                 <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 text-[10px] font-bold">
                   4K UHD
@@ -612,7 +612,7 @@ export const PlaybackInfoModal: React.FC<PlaybackInfoModalProps> = ({
           <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.06] space-y-3">
             <div className="flex items-center space-x-2 text-slate-300 font-semibold text-xs border-b border-white/[0.04] pb-2">
               <Volume2 className="w-3.5 h-3.5 text-amber-400" />
-              <span>当前音频配置 (Audio Stream)</span>
+              <span>音频规格</span>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-y-3 gap-x-4">

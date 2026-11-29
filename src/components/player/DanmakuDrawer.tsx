@@ -38,6 +38,7 @@ import { MpvDanmakuBridge } from './MpvDanmakuBridge';
 import { usePlayerStore, DanmakuColorMode } from '../../stores/usePlayerStore';
 import { DanmuServerEntry, useDanmuStore } from '../../stores/useDanmuStore';
 import { DanmuServerModal } from '../danmu/DanmuServerModal';
+import { InfoHint } from '../common/InfoHint';
 
 interface DanmuSearchResultWithServer extends DanmuAnimeSearchResult {
   _server: DanmuServerEntry;
@@ -521,13 +522,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
 
     const anySucceeded = settled.some((s) => s.status === 'fulfilled' && s.value.ok);
     if (!anySucceeded) {
-      const firstErr = settled.find(
-        (s): s is PromiseFulfilledResult<{ ok: false; count: number; error?: string }> =>
-          s.status === 'fulfilled' && !s.value.ok && Boolean(s.value.error)
-      )?.value.error;
-      setSearchError(
-        `搜索失败${firstErr ? `（${firstErr}）` : ''}，请检查弹幕 API 节点是否连通`
-      );
+      setSearchError('搜索失败，请检查弹幕服务连接');
     }
 
     setSearching(false);
@@ -701,7 +696,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
             <button
               onClick={() => setIsServerModalOpen(true)}
               className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.10] dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-xs text-[#48484A] hover:text-[#1D1D1F] dark:text-white/75 dark:hover:text-white transition border border-black/[0.08] dark:border-white/10 cursor-pointer"
-              title="配置弹幕 API 节点"
+              title="管理弹幕服务"
             >
               <Server className="w-3.5 h-3.5 text-[#1D1D1F] dark:text-white" />
               <span className="truncate max-w-[80px]">{activeServer.name}</span>
@@ -782,8 +777,16 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
               {/* Current Bound / Matched Source Card */}
               <div className="bg-black/35 rounded-2xl p-4 border border-white/10 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                    当前弹幕来源
+                  <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <span>当前弹幕来源</span>
+                    {!currentBinding && (
+                      <InfoHint
+                        surface="player"
+                        align="left"
+                        placement="bottom"
+                        content="若自动匹配不准确，可在下方搜索并手动绑定，同剧后续分集会自动延续。"
+                      />
+                    )}
                   </span>
                   {currentBinding ? (
                     <span className="px-2 py-0.5 rounded-full bg-green-500/20 text-green-400 text-[11px] font-semibold flex items-center space-x-1">
@@ -815,10 +818,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                       <span>平台: {currentBinding.sourcePlatform || 'Danmu API'}</span>
                     </div>
 
-                    <div className="pt-2 flex items-center justify-between">
-                      <span className="text-[11px] text-gray-500">
-                        下次播放将自动沿用此绑定
-                      </span>
+                    <div className="pt-2 flex items-center justify-end">
                       <button
                         onClick={handleUnbind}
                         className="px-2.5 py-1 bg-red-500/15 hover:bg-red-500/25 text-red-400 rounded-lg text-xs font-medium transition flex items-center space-x-1 cursor-pointer"
@@ -836,9 +836,6 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                     {sourceCommentCount > 0 && (
                       <div className="text-xs text-gray-400">已载入 {sourceCommentCount} 条弹幕</div>
                     )}
-                    <p className="text-[11px] text-gray-500">
-                      若自动匹配不准确，在下方搜番绑定任意一集后，同剧后续分集将自动沿用该番剧源。
-                    </p>
                   </div>
                 )}
 
@@ -872,17 +869,17 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                           ? 'bg-primary/15 border-primary/40 text-primary'
                           : 'bg-white/5 border-white/10 text-gray-400 hover:text-white'
                       }`}
-                      title="切换全部弹幕节点并发搜索 / 仅当前节点搜索"
+                      title="切换搜索全部弹幕源或仅当前源"
                     >
                       <Server className="w-3 h-3" />
                       <span>
                         {searchAllNodes
-                          ? `全部节点并发 (${danmuServers.length})`
+                          ? `搜索全部源 (${danmuServers.length})`
                           : `仅当前: ${activeServer.name}`}
                       </span>
                     </button>
                   ) : (
-                    <span className="text-[11px] text-gray-500">节点: {activeServer.name}</span>
+                    <span className="text-[11px] text-gray-500">弹幕源: {activeServer.name}</span>
                   )}
                 </div>
 
@@ -1045,14 +1042,14 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                         <span className="text-[11px] text-gray-400 block leading-relaxed">
                           {currentMatchedEpIndex >= 0 ? (
                             <>
-                              已自动匹配至{' '}
+                              已匹配至{' '}
                               <span className="text-sky-300 font-semibold font-mono">
                                 {parsedEpisodes[currentMatchedEpIndex]?.parsed.badgeLabel}
                               </span>
-                              ，点击分集立即拉取并绑定（同剧集后续自动延续）：
+                              ，点击分集立即加载弹幕：
                             </>
                           ) : (
-                            '点击分集立即拉取弹幕并绑定（同剧集后续分集自动延续）：'
+                            '点击分集立即加载弹幕：'
                           )}
                         </span>
 
@@ -1341,13 +1338,17 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
           {activeTab === 'time' && (
             <div className="space-y-5">
               <div className="bg-black/35 rounded-2xl p-5 border border-white/10 text-center">
-                <span className="text-xs text-gray-400 block mb-1.5 font-medium">当前弹幕时间偏移</span>
+                <div className="flex items-center justify-center gap-1.5 mb-1.5">
+                  <span className="text-xs text-gray-400 font-medium">当前弹幕时间偏移</span>
+                  <InfoHint
+                    surface="player"
+                    placement="bottom"
+                    content="正值让弹幕提前出现，负值延后出现；播放时可按 G / H 快速微调。"
+                  />
+                </div>
                 <div className="text-4xl font-mono font-bold text-primary tabular-nums tracking-tight">
                   {currentOffset > 0 ? `+${currentOffset.toFixed(1)}` : currentOffset.toFixed(1)}s
                 </div>
-                <p className="text-[11px] text-gray-400 mt-2.5 leading-relaxed">
-                  正值代表弹幕提前出现，负值代表延后出现。支持播放时按键盘 <kbd className="px-1 rounded bg-white/10 text-white font-mono">G</kbd> / <kbd className="px-1 rounded bg-white/10 text-white font-mono">H</kbd> 秒速微调。
-                </p>
               </div>
 
               {durationDiff && durationDiff > 10 && suggestedSignedOffset !== null && (
@@ -1355,7 +1356,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                   <div className="flex items-start space-x-2">
                     <AlertTriangle className="w-4 h-4 flex-shrink-0 text-amber-400 mt-0.5" />
                     <div className="leading-relaxed">
-                      弹幕源时长 ({formatSec(sourceDuration)}) 与 Emby 视频 ({formatSec(videoDuration)}) 相差 {durationDiff} 秒，可能是片头前导长度不同所致。
+                      弹幕时长 ({formatSec(sourceDuration)}) 与视频 ({formatSec(videoDuration)}) 相差 {durationDiff} 秒，可能是片头长度不同所致。
                     </div>
                   </div>
                   <button
@@ -1375,7 +1376,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
 
               <div className="space-y-2.5">
                 <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider block">
-                  快捷微调 (5 档触感调节)
+                  快捷微调
                 </span>
                 <div className="grid grid-cols-5 gap-1.5">
                   <button
@@ -1427,11 +1428,14 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
               {/* 防刷屏与高能热力图开关 */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between p-3 rounded-xl bg-black/35 border border-white/10">
-                  <div>
-                    <div className="text-xs font-semibold text-white">重复弹幕智能合并防刷屏</div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">
-                      3 秒内相同刷屏弹幕自动折叠为「文本 ×N」
-                    </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-semibold text-white">重复弹幕合并防刷屏</span>
+                    <InfoHint
+                      surface="player"
+                      align="left"
+                      placement="bottom"
+                      content="3 秒内相同的刷屏弹幕自动折叠为「文本 ×N」。"
+                    />
                   </div>
                   <label className="relative inline-flex items-center cursor-pointer">
                     <input
@@ -1447,11 +1451,13 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                 <div className="flex items-center justify-between p-3 rounded-xl bg-black/35 border border-white/10">
                   <div className="flex items-center space-x-2">
                     <Flame className="w-4 h-4 text-sky-400 shrink-0" />
-                    <div>
-                      <div className="text-xs font-semibold text-white">进度条高能弹幕密度曲线</div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        识别名场面波峰并渲染于进度条上方
-                      </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-semibold text-white">进度条弹幕热度曲线</span>
+                      <InfoHint
+                        surface="player"
+                        align="left"
+                        content="在进度条上方显示弹幕密度起伏，方便快速定位热门片段。"
+                      />
                     </div>
                   </div>
                   <label className="relative inline-flex items-center cursor-pointer">

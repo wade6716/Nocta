@@ -18,6 +18,7 @@ import {
   SystemProxyResult,
 } from '../../api/http';
 import { useAuthStore } from '../../stores/useAuthStore';
+import { InfoHint } from '../common/InfoHint';
 
 interface NetworkProxyModalProps {
   isOpen: boolean;
@@ -162,7 +163,7 @@ export const NetworkProxyModal: React.FC<NetworkProxyModalProps> = ({ isOpen, on
             <div>
               <h2 className="text-base font-bold text-white tracking-wide">网络与代理设置</h2>
               <p className="text-xs text-gray-400">
-                配置 Emby 媒体库 API 与 原生视频播放 (libmpv) 的代理网络
+                配置媒体库访问与视频播放的网络代理
               </p>
             </div>
           </div>
@@ -257,7 +258,14 @@ export const NetworkProxyModal: React.FC<NetworkProxyModalProps> = ({ isOpen, on
           {proxyType === 'system' && (
             <div className="p-3.5 rounded-xl bg-card border border-white/5 space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-xs text-gray-400 font-medium">当前操作系统代理探测结果：</span>
+                <span className="text-xs text-gray-400 font-medium flex items-center gap-1.5">
+                  <span>当前系统代理状态：</span>
+                  <InfoHint
+                    align="left"
+                    placement="bottom"
+                    content="自动遵循系统的代理与跳过代理设置。"
+                  />
+                </span>
                 <button
                   type="button"
                   onClick={() => handleDetectSystemProxy(true)}
@@ -265,7 +273,7 @@ export const NetworkProxyModal: React.FC<NetworkProxyModalProps> = ({ isOpen, on
                   className="text-xs text-primary hover:text-primary-hover flex items-center space-x-1 cursor-pointer transition"
                 >
                   <RefreshCw className={`w-3 h-3 ${detectingSystem ? 'animate-spin' : ''}`} />
-                  <span>重新探测</span>
+                  <span>重新检测</span>
                 </button>
               </div>
 
@@ -289,9 +297,6 @@ export const NetworkProxyModal: React.FC<NetworkProxyModalProps> = ({ isOpen, on
                   {systemProxy.bypass.join(', ')}
                 </div>
               )}
-              <p className="text-[11px] text-gray-500 leading-normal">
-                提示：支持 Windows 注册表（含跳过代理列表 ProxyOverride）、macOS 系统代理与忽略列表（ExceptionsList）及 Linux / NO_PROXY。绕过规则仅遵循操作系统列表，不再在应用内硬编码忽略局域网地址。
-              </p>
             </div>
           )}
 
@@ -318,7 +323,7 @@ export const NetworkProxyModal: React.FC<NetworkProxyModalProps> = ({ isOpen, on
                   </label>
                   <input
                     type="text"
-                    placeholder="若代理需鉴权请填写"
+                    placeholder="需要验证时填写"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     className="w-full px-3 py-2 bg-[#12141a] border border-white/10 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary transition"
@@ -330,7 +335,7 @@ export const NetworkProxyModal: React.FC<NetworkProxyModalProps> = ({ isOpen, on
                   </label>
                   <input
                     type="password"
-                    placeholder="若代理需鉴权请填写"
+                    placeholder="需要验证时填写"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     className="w-full px-3 py-2 bg-[#12141a] border border-white/10 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary transition"
@@ -420,12 +425,12 @@ export const NetworkProxyModal: React.FC<NetworkProxyModalProps> = ({ isOpen, on
               {testing ? (
                 <>
                   <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />
-                  <span>正在发送探测请求...</span>
+                  <span>正在测试...</span>
                 </>
               ) : (
                 <>
                   <ExternalLink className="w-3.5 h-3.5" />
-                  <span>开始测试该代理配置</span>
+                  <span>测试连接</span>
                 </>
               )}
             </button>

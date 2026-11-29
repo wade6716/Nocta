@@ -232,7 +232,7 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = ({ isActive = tru
           <h1 className="text-xl font-bold tracking-tight text-white flex items-center gap-2">
             <span>发现音乐</span>
             <span className="text-xs font-normal text-slate-400 font-mono">
-              · {currentServer?.name || 'Emby 音乐库'}
+              · {currentServer?.name || '音乐库'}
             </span>
           </h1>
         </div>
@@ -264,7 +264,7 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = ({ isActive = tru
           </div>
           <h2 className="text-lg font-bold text-white">当前服务器暂无音乐库</h2>
           <p className="text-xs text-slate-400 leading-relaxed">
-            当前连接的服务器「{currentServer?.name}」未配置类型为「音乐 (Music)」的媒体库，您可以切换其他包含音乐的 Emby 服务器或返回影视空间继续追剧。
+            当前服务器暂无音乐内容，可切换其他服务器或返回影视空间。
           </p>
           <div className="pt-2 flex items-center justify-center gap-3">
             <button
@@ -315,7 +315,7 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = ({ isActive = tru
                 <div className="flex-1 min-w-0 space-y-3">
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-purple-500/20 border border-purple-400/35 text-purple-300 text-[11px] font-semibold">
                     <Sparkles className="w-3 h-3" />
-                    <span>最新入库专辑</span>
+                    <span>最新专辑</span>
                   </div>
                   <h2
                     onClick={() => navigate(`/music/album/${heroAlbum.Id}`, { state: { previewItem: heroAlbum } })}
@@ -481,7 +481,7 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = ({ isActive = tru
               <div className="flex items-center justify-between">
                 <h2 className="text-lg font-semibold text-slate-100 flex items-center gap-2">
                   <Mic2 className="w-4 h-4 text-purple-400" />
-                  <span>艺术家</span>
+                  <span>歌手</span>
                 </h2>
                 <button
                   onClick={() => navigate('/music/artists')}

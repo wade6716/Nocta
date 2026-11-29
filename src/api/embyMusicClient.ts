@@ -655,7 +655,7 @@ export function getTrackDurationSeconds(item?: EmbyItem | null): number {
  * 提取歌曲/专辑的艺术家显示名
  */
 export function formatTrackArtists(item?: EmbyItem | null): string {
-  if (!item) return '未知艺术家';
+  if (!item) return '未知歌手';
   if (Array.isArray(item.Artists) && item.Artists.length > 0) {
     return item.Artists.join(' / ');
   }
@@ -666,7 +666,7 @@ export function formatTrackArtists(item?: EmbyItem | null): string {
   if (Array.isArray(item.ArtistItems) && item.ArtistItems.length > 0) {
     return item.ArtistItems.map((a) => a.Name).join(' / ');
   }
-  return '未知艺术家';
+  return '未知歌手';
 }
 
 /**

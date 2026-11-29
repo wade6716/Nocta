@@ -3,14 +3,10 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Check,
-  Film,
-  HardDrive,
   Layers,
   Loader2,
   Play,
   Star,
-  Subtitles,
-  Volume2,
 } from 'lucide-react';
 import { useAuthStore } from '../stores/useAuthStore';
 import { findCachedItemById, useMediaStore } from '../stores/useMediaStore';
@@ -35,8 +31,6 @@ import {
   resolveItemPosterUrl,
   stripImageFormatWebp,
   ticksToSeconds,
-  formatFileSize,
-  getItemFileSize,
   formatSeriesEpisodeBadge,
 } from '../api/embyClient';
 import {
@@ -52,69 +46,15 @@ import { DetailAboutSection } from '../components/media/DetailAboutSection';
 
 interface DetailedSourceSpecs {
   resolution?: string;
-  dimensions?: string;
   hdr?: string;
-  bitDepth?: string;
-  videoCodec?: string;
-  fps?: string;
-  bitrate?: string;
-  container?: string;
-  size?: string;
-  audioSummary?: string;
-  subtitleCount: number;
 }
 
 function extractDetailedSourceSpecs(source?: EmbyMediaSource): DetailedSourceSpecs {
-  if (!source) return { subtitleCount: 0 };
-  const streams = source.MediaStreams || [];
-  const videoStream = streams.find((s) => s.Type === 'Video');
-  const audioStreams = streams.filter((s) => s.Type === 'Audio');
-  const subtitleStreams = streams.filter((s) => s.Type === 'Subtitle');
-
+  if (!source) return {};
   const meta = formatMediaSourceMeta(source);
-  const width = videoStream?.Width || 0;
-  const height = videoStream?.Height || 0;
-  const dimensions = width > 0 && height > 0 ? `${width}×${height}` : undefined;
-  const bitDepth = videoStream?.BitDepth ? `${videoStream.BitDepth}-bit` : undefined;
-  const videoCodec = videoStream?.Codec ? videoStream.Codec.toUpperCase() : undefined;
-
-  const rawFps = videoStream?.RealFrameRate || videoStream?.AverageFrameRate;
-  const fps = rawFps && rawFps > 0 ? `${Number(rawFps.toFixed(2))} fps` : undefined;
-
-  const rawBitrate = source.Bitrate || videoStream?.BitRate;
-  const bitrate =
-    rawBitrate && rawBitrate > 0
-      ? rawBitrate >= 1_000_000
-        ? `${(rawBitrate / 1_000_000).toFixed(1)} Mbps`
-        : `${Math.round(rawBitrate / 1000)} kbps`
-      : undefined;
-
-  let audioSummary: string | undefined;
-  if (audioStreams.length > 0) {
-    const primaryAudio = audioStreams.find((a) => a.IsDefault) || audioStreams[0];
-    const codecPart = primaryAudio?.Codec ? primaryAudio.Codec.toUpperCase() : '';
-    const chPart =
-      primaryAudio?.ChannelLayout ||
-      (primaryAudio?.Channels ? `${primaryAudio.Channels}ch` : '');
-    const spec = [codecPart, chPart].filter(Boolean).join(' ');
-    audioSummary =
-      audioStreams.length > 1
-        ? `${audioStreams.length} 条音轨${spec ? ` · ${spec}` : ''}`
-        : spec || '1 条音轨';
-  }
-
   return {
     resolution: meta.resolutionLabel,
-    dimensions,
     hdr: meta.hdrLabel,
-    bitDepth,
-    videoCodec,
-    fps,
-    bitrate,
-    container: meta.containerLabel || undefined,
-    size: meta.sizeLabel,
-    audioSummary,
-    subtitleCount: subtitleStreams.length,
   };
 }
 
@@ -782,33 +722,14 @@ export const DetailPage: React.FC = () => {
       : '';
 
   const primaryPlayLabel = startingPlay
-    ? '正在获取直连流...'
+    ? '准备播放...'
     : hasSeriesContext
     ? activePlayableItem
-      ? `${activeHasResume ? '继续播放' : '立即播放'} 第 ${activePlayableItem.IndexNumber ?? 1} 集${
-          activeSpecs.resolution ? ` · ${activeSpecs.resolution}` : ''
-        }`
+      ? `${activeHasResume ? '继续播放' : '立即播放'} 第 ${activePlayableItem.IndexNumber ?? 1} 集`
       : '正在加载分集...'
-    : `${activeHasResume ? '继续播放' : '立即播放'}${
-        activeSpecs.resolution ? ` · ${activeSpecs.resolution}` : ''
-      }`;
-
-  const seasonTotalSizeSummary: { label: string; tooltip: string } | null = (() => {
-    if (!hasSeriesContext || episodesLoading || episodes.length === 0) return null;
-    const sizedEpisodes = episodes
-      .map((ep) => getItemFileSize(ep))
-      .filter((size): size is number => typeof size === 'number' && size > 0);
-    if (sizedEpisodes.length === 0) return null;
-
-    const totalBytes = sizedEpisodes.reduce((sum, size) => sum + size, 0);
-    const prefix = seasons.length > 1 ? '本季' : '共';
-    const totalLabel = formatFileSize(totalBytes);
-    const avgLabel = formatFileSize(totalBytes / sizedEpisodes.length);
-    return {
-      label: `${prefix} ${totalLabel}`,
-      tooltip: `当前季共 ${episodes.length} 集（已统计 ${sizedEpisodes.length} 集），总体积 ${totalLabel}，单集均约 ${avgLabel}`,
-    };
-  })();
+    : activeHasResume
+    ? '继续播放'
+    : '立即播放';
 
   const posterUrl = resolveItemPosterUrl(currentServer!.url, item, {
     maxWidth: 500,
@@ -923,14 +844,6 @@ export const DetailPage: React.FC = () => {
               <ArrowLeft className="w-3.5 h-3.5 group-hover:-translate-x-0.5 transition-transform" />
               <span>返回</span>
             </button>
-
-            <div
-              className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/30 backdrop-blur-xl border border-white/[0.12] text-[11px] text-white/80"
-              title="支持 Bilibili / 优爱腾全域弹幕自动匹配与时间轴微调"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-              <span>弹幕引擎就绪</span>
-            </div>
           </div>
 
           {/* 均衡双栏 Hero：左海报定锚 + 右侧一体化信息流 */}
@@ -991,7 +904,7 @@ export const DetailPage: React.FC = () => {
                 </div>
 
                 {/* 轻量主体元信息行（点分隔，无沉重边框堆叠） */}
-                {(seriesMetaParts.length > 0 || seasonTotalSizeSummary) && (
+                {seriesMetaParts.length > 0 && (
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-white/80">
                     {seriesMetaParts.map((part, idx) => (
                       <React.Fragment key={`${part}-${idx}`}>
@@ -999,17 +912,6 @@ export const DetailPage: React.FC = () => {
                         <span>{part}</span>
                       </React.Fragment>
                     ))}
-                    {seasonTotalSizeSummary && (
-                      <>
-                        {seriesMetaParts.length > 0 && <span className="text-white/40">·</span>}
-                        <span
-                          className="font-mono tabular-nums text-white/65"
-                          title={seasonTotalSizeSummary.tooltip}
-                        >
-                          {seasonTotalSizeSummary.label}
-                        </span>
-                      </>
-                    )}
                   </div>
                 )}
               </div>
@@ -1044,57 +946,27 @@ export const DetailPage: React.FC = () => {
                 </div>
               )}
 
-              {/* Row 3: Infuse 风格单行紧凑媒体技术规格标（极简半透黑白微标） */}
-              {activePlayableItem && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                  {activePlayableItem.RunTimeTicks && (
-                    <span className="px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.12] text-white/90 tabular-nums">
-                      {Math.round(ticksToSeconds(activePlayableItem.RunTimeTicks) / 60)} 分钟
-                    </span>
-                  )}
-                  {activeSpecs.resolution && (
-                    <span className="px-2 py-0.5 rounded-md bg-white/[0.14] border border-white/[0.22] text-white font-semibold">
-                      {activeSpecs.resolution}
-                      {activeSpecs.dimensions ? ` (${activeSpecs.dimensions})` : ''}
-                    </span>
-                  )}
-                  {(activeSpecs.hdr || activeSpecs.bitDepth) && (
-                    <span className="px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.12] text-white/90">
-                      {[activeSpecs.hdr, activeSpecs.bitDepth].filter(Boolean).join(' · ')}
-                    </span>
-                  )}
-                  {(activeSpecs.videoCodec || activeSpecs.fps || activeSpecs.bitrate) && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.12] text-white/85">
-                      <Film className="w-3 h-3 text-white/65" />
-                      <span>
-                        {[activeSpecs.videoCodec, activeSpecs.fps, activeSpecs.bitrate]
-                          .filter(Boolean)
-                          .join(' · ')}
+              {/* Row 3: 精简观影元信息（仅保留片长与画质标） */}
+              {activePlayableItem &&
+                (activePlayableItem.RunTimeTicks || activeSpecs.resolution || activeSpecs.hdr) && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                    {activePlayableItem.RunTimeTicks && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.12] text-white/90 tabular-nums">
+                        {Math.round(ticksToSeconds(activePlayableItem.RunTimeTicks) / 60)} 分钟
                       </span>
-                    </span>
-                  )}
-                  {(activeSpecs.container || activeSpecs.size) && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.12] text-white/85 tabular-nums">
-                      <HardDrive className="w-3 h-3 text-white/65" />
-                      <span>
-                        {[activeSpecs.container, activeSpecs.size].filter(Boolean).join(' · ')}
+                    )}
+                    {activeSpecs.resolution && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.14] border border-white/[0.22] text-white font-semibold">
+                        {activeSpecs.resolution}
                       </span>
-                    </span>
-                  )}
-                  {activeSpecs.audioSummary && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.12] text-white/85">
-                      <Volume2 className="w-3 h-3 text-white/65" />
-                      <span>{activeSpecs.audioSummary}</span>
-                    </span>
-                  )}
-                  {activeSpecs.subtitleCount > 0 && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.12] text-white/85">
-                      <Subtitles className="w-3 h-3 text-white/65" />
-                      <span>{activeSpecs.subtitleCount} 条字幕</span>
-                    </span>
-                  )}
-                </div>
-              )}
+                    )}
+                    {activeSpecs.hdr && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/[0.12] text-white/90">
+                        {activeSpecs.hdr}
+                      </span>
+                    )}
+                  </div>
+                )}
 
               {/* Row 4: 智能切换简介区（支持极简「本集简介 / 剧集简介」切换） */}
               {(activeOverviewText || canToggleOverview) && (
@@ -1175,7 +1047,7 @@ export const DetailPage: React.FC = () => {
                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                     <span
                       className="inline-flex items-center gap-1 text-[11px] text-white/60 mr-0.5"
-                      title="切换清晰度 / 封装版本"
+                      title="切换版本"
                     >
                       <Layers className="w-3.5 h-3.5 text-white/75" />
                     </span>

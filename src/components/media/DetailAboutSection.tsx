@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, ChevronDown, Copy } from 'lucide-react';
 import {
   EmbyItem,
   EmbyMediaSource,
@@ -252,6 +252,7 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
   overviewText,
 }) => {
   const [copiedInfo, setCopiedInfo] = useState(false);
+  const [showMediaSpecs, setShowMediaSpecs] = useState(false);
   const [showAllAudio, setShowAllAudio] = useState(false);
   const [showAllSubtitles, setShowAllSubtitles] = useState(false);
 
@@ -302,28 +303,6 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
     sourceMeta?.resolutionLabel
   );
 
-  const rawContainer =
-    sourceMeta?.containerLabel ||
-    activeMediaSource?.Container?.toUpperCase() ||
-    (activeMediaSource?.IsRemote ? 'STRM' : null);
-  const protocolLabel = activeMediaSource?.Protocol
-    ? activeMediaSource.Protocol === 'File'
-      ? '本地 / 挂载直读'
-      : activeMediaSource.Protocol === 'Http'
-      ? 'HTTP 远程流'
-      : activeMediaSource.Protocol
-    : activeMediaSource?.IsRemote
-    ? '远程直链 (STRM)'
-    : null;
-  const containerAndProtocol =
-    [rawContainer, protocolLabel].filter(Boolean).join(' · ') || null;
-
-  const directCapabilities: string[] = [];
-  if (activeMediaSource?.SupportsDirectPlay) directCapabilities.push('DirectPlay');
-  if (activeMediaSource?.SupportsDirectStream) directCapabilities.push('DirectStream');
-  const directCapabilityText =
-    directCapabilities.length > 0 ? directCapabilities.join(' / ') : '100% 零转码直出';
-
   const fileSizeText =
     activeMediaSource?.Size && activeMediaSource.Size > 0
       ? formatFileSize(activeMediaSource.Size)
@@ -358,14 +337,14 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
       videoSpecs.colorRange
   );
   const hasContainerSection = Boolean(
-    containerAndProtocol ||
-      fileSizeText ||
+    fileSizeText ||
       videoSpecs.totalBitrateDisplay ||
       clockDuration ||
       versionDisplay ||
       fileName ||
       safePath
   );
+  const hasMediaSpecCard = hasVideoSection || hasColorSection || hasContainerSection;
 
   const handleCopyMediaInfo = async () => {
     const lines: string[] = [`[${titleText}]`];
@@ -385,8 +364,6 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
     pushIf('传递函数', videoSpecs.colorTransfer);
     pushIf('色彩矩阵', videoSpecs.colorSpace);
     pushIf('色彩范围', videoSpecs.colorRange);
-    pushIf('封装与协议', containerAndProtocol);
-    pushIf('直出支持', directCapabilityText);
     pushIf('文件大小', fileSizeText);
     pushIf('总码率', videoSpecs.totalBitrateDisplay);
     pushIf('精确时长', clockDuration);
@@ -450,9 +427,17 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
           )}
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* 卡片 1：影片信息 (3/12) */}
-          <div className="lg:col-span-3 rounded-2xl bg-white dark:bg-[#1C1C1E] p-5 ring-1 ring-black/[0.04] dark:ring-white/[0.07] flex flex-col justify-between space-y-3">
+        <div
+          className={`grid grid-cols-1 gap-5 items-start ${
+            hasMediaSpecCard ? 'lg:grid-cols-12' : 'lg:grid-cols-2'
+          }`}
+        >
+          {/* 卡片 1：影片信息 */}
+          <div
+            className={`${
+              hasMediaSpecCard ? 'lg:col-span-3' : ''
+            } rounded-2xl bg-white dark:bg-[#1C1C1E] p-5 ring-1 ring-black/[0.04] dark:ring-white/[0.07] flex flex-col justify-between space-y-3`}
+          >
             <div>
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[#86868B] dark:text-white/50 mb-3">
                 影片信息
@@ -468,7 +453,6 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
                 <InfoRow label="地区" value={locations} />
                 <InfoRow label="入库日期" value={dateCreated} mono />
                 <InfoRow label="外部编号" value={providerTags} mono />
-                <InfoRow label="Emby ID" value={activePlayableItem?.Id || item.Id} mono />
               </div>
             </div>
 
@@ -479,90 +463,115 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
             )}
           </div>
 
-          {/* 卡片 2：画质与封装 (5/12 重点加宽，结构化展示全维度 MediaInfo) */}
-          <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#1C1C1E] p-5 ring-1 ring-black/[0.04] dark:ring-white/[0.07] space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#86868B] dark:text-white/50">
-                画质与封装
-              </h3>
+          {/* 卡片 2：媒体参数（默认折叠，按需展开） */}
+          {hasMediaSpecCard && (
+            <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#1C1C1E] p-5 ring-1 ring-black/[0.04] dark:ring-white/[0.07] space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#86868B] dark:text-white/50">
+                  媒体参数
+                </h3>
 
-              {(hasVideoSection || hasColorSection || hasContainerSection) && (
-                <button
-                  type="button"
-                  onClick={handleCopyMediaInfo}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F5F5F7] hover:bg-black/[0.08] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[11px] font-medium text-[#3A3A3C] dark:text-white/85 transition cursor-pointer"
-                  title="复制完整媒体技术参数"
-                >
-                  {copiedInfo ? (
-                    <>
-                      <Check className="w-3 h-3 text-emerald-500" />
-                      <span>已复制</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>复制信息</span>
-                    </>
+                <div className="flex items-center gap-2">
+                  {showMediaSpecs && (
+                    <button
+                      type="button"
+                      onClick={handleCopyMediaInfo}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F5F5F7] hover:bg-black/[0.08] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[11px] font-medium text-[#3A3A3C] dark:text-white/85 transition cursor-pointer"
+                      title="复制媒体参数"
+                    >
+                      {copiedInfo ? (
+                        <>
+                          <Check className="w-3 h-3 text-emerald-500" />
+                          <span>已复制</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>复制信息</span>
+                        </>
+                      )}
+                    </button>
                   )}
-                </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowMediaSpecs((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F5F5F7] hover:bg-black/[0.08] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[11px] font-medium text-[#3A3A3C] dark:text-white/85 transition cursor-pointer"
+                  >
+                    <span>{showMediaSpecs ? '收起媒体参数' : '查看媒体参数'}</span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        showMediaSpecs ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {!showMediaSpecs ? (
+                <p className="text-xs text-[#6E6E73] dark:text-white/60 leading-relaxed">
+                  {[
+                    sourceMeta?.resolutionLabel,
+                    sourceMeta?.hdrLabel,
+                    fileSizeText,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || '可展开查看分辨率、编码、色彩与文件详情；播放时也可按 I 查看。'}
+                </p>
+              ) : (
+                <div className="space-y-4">
+                  {hasVideoSection && (
+                    <div>
+                      <div className="text-[11px] font-medium text-[#6E6E73] dark:text-white/55 mb-1">
+                        视频规格
+                      </div>
+                      <InfoRow label="流摘要" value={videoSpecs.streamSummary} />
+                      <InfoRow label="分辨率与画幅" value={videoSpecs.resolutionDisplay} mono />
+                      <InfoRow label="视频编码" value={videoSpecs.videoCodecDisplay} mono />
+                      <InfoRow label="视频轨码率" value={videoSpecs.videoBitrateDisplay} mono />
+                      <InfoRow label="帧率" value={videoSpecs.fpsDisplay} mono />
+                      <InfoRow label="扫描与参考帧" value={videoSpecs.scanDisplay} />
+                    </div>
+                  )}
+
+                  {hasColorSection && (
+                    <div className="pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
+                      <div className="text-[11px] font-medium text-[#6E6E73] dark:text-white/55 mb-1">
+                        色彩与动态范围
+                      </div>
+                      <InfoRow label="动态范围 / HDR" value={videoSpecs.dynamicRangeDisplay} />
+                      <InfoRow label="色深与像素格式" value={videoSpecs.pixelDisplay} mono />
+                      <InfoRow label="色域原色" value={videoSpecs.colorPrimaries} mono />
+                      <InfoRow label="传递函数" value={videoSpecs.colorTransfer} mono />
+                      <InfoRow label="色彩矩阵" value={videoSpecs.colorSpace} mono />
+                      <InfoRow label="色彩范围" value={videoSpecs.colorRange} mono />
+                    </div>
+                  )}
+
+                  {hasContainerSection && (
+                    <div className="pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
+                      <div className="text-[11px] font-medium text-[#6E6E73] dark:text-white/55 mb-1">
+                        文件信息
+                      </div>
+                      <InfoRow label="文件体积" value={fileSizeText} mono />
+                      <InfoRow label="总码率" value={videoSpecs.totalBitrateDisplay} mono />
+                      <InfoRow label="精确片长" value={clockDuration} mono />
+                      <InfoRow label="当前版本" value={versionDisplay} />
+                      <InfoRow label="文件名" value={fileName} mono />
+                      <InfoRow label="媒体路径" value={safePath} mono />
+                    </div>
+                  )}
+                </div>
               )}
             </div>
+          )}
 
-            {hasVideoSection || hasColorSection || hasContainerSection ? (
-              <div className="space-y-4">
-                {hasVideoSection && (
-                  <div>
-                    <div className="text-[11px] font-medium text-[#6E6E73] dark:text-white/55 mb-1">
-                      视频流规格
-                    </div>
-                    <InfoRow label="流摘要" value={videoSpecs.streamSummary} />
-                    <InfoRow label="分辨率与画幅" value={videoSpecs.resolutionDisplay} mono />
-                    <InfoRow label="视频编码" value={videoSpecs.videoCodecDisplay} mono />
-                    <InfoRow label="视频轨码率" value={videoSpecs.videoBitrateDisplay} mono />
-                    <InfoRow label="帧率" value={videoSpecs.fpsDisplay} mono />
-                    <InfoRow label="扫描与参考帧" value={videoSpecs.scanDisplay} />
-                  </div>
-                )}
-
-                {hasColorSection && (
-                  <div className="pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
-                    <div className="text-[11px] font-medium text-[#6E6E73] dark:text-white/55 mb-1">
-                      色彩与动态范围
-                    </div>
-                    <InfoRow label="动态范围 / HDR" value={videoSpecs.dynamicRangeDisplay} />
-                    <InfoRow label="色深与像素格式" value={videoSpecs.pixelDisplay} mono />
-                    <InfoRow label="色域原色" value={videoSpecs.colorPrimaries} mono />
-                    <InfoRow label="传递函数" value={videoSpecs.colorTransfer} mono />
-                    <InfoRow label="色彩矩阵" value={videoSpecs.colorSpace} mono />
-                    <InfoRow label="色彩范围" value={videoSpecs.colorRange} mono />
-                  </div>
-                )}
-
-                {hasContainerSection && (
-                  <div className="pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
-                    <div className="text-[11px] font-medium text-[#6E6E73] dark:text-white/55 mb-1">
-                      封装与文件源
-                    </div>
-                    <InfoRow label="封装与协议" value={containerAndProtocol} />
-                    <InfoRow label="直出能力" value={directCapabilityText} mono />
-                    <InfoRow label="文件体积" value={fileSizeText} mono />
-                    <InfoRow label="容器总码率" value={videoSpecs.totalBitrateDisplay} mono />
-                    <InfoRow label="精确片长" value={clockDuration} mono />
-                    <InfoRow label="当前版本" value={versionDisplay} />
-                    <InfoRow label="文件名" value={fileName} mono />
-                    <InfoRow label="媒体路径" value={safePath} mono />
-                  </div>
-                )}
-              </div>
-            ) : (
-              <p className="text-xs text-[#6E6E73] dark:text-white/55 leading-relaxed">
-                当前片源将在起播时自动直连并由硬件解码器实时探测视频参数，支持 100% 原画零转码输出。
-              </p>
-            )}
-          </div>
-
-          {/* 卡片 3：音轨与字幕明细 (4/12) */}
-          <div className="lg:col-span-4 rounded-2xl bg-white dark:bg-[#1C1C1E] p-5 ring-1 ring-black/[0.04] dark:ring-white/[0.07] space-y-4">
+          {/* 卡片 3：音轨与字幕明细 */}
+          <div
+            className={`${
+              hasMediaSpecCard ? 'lg:col-span-4' : ''
+            } rounded-2xl bg-white dark:bg-[#1C1C1E] p-5 ring-1 ring-black/[0.04] dark:ring-white/[0.07] space-y-4`}
+          >
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[#86868B] dark:text-white/50">
               音轨与字幕
             </h3>
@@ -590,46 +599,33 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
                       {displayedAudioStreams.map((a) => {
                         const title =
                           a.DisplayTitle || a.Title || a.DisplayLanguage || a.Language || '音轨';
-                        const codec = [
-                          a.Codec ? a.Codec.toUpperCase() : null,
-                          a.Profile || null,
-                          a.AudioSpatialFormat || null,
-                        ]
-                          .filter(Boolean)
-                          .join(' ');
-                        const ch = a.ChannelLayout || (a.Channels ? `${a.Channels}ch` : '');
-                        const sample = formatSampleRate(a.SampleRate);
-                        const br = formatBitrate(a.BitRate);
-                        const depth = a.BitDepth ? `${a.BitDepth}-bit` : null;
-                        const techSpecs = [codec, ch, sample, br, depth].filter(Boolean).join(' · ');
+                        const ch = a.ChannelLayout || (a.Channels ? `${a.Channels} 声道` : '');
 
                         return (
                           <div
                             key={`aud-${a.Index}`}
-                            className="py-1.5 border-b border-black/[0.04] dark:border-white/[0.05] last:border-b-0 space-y-0.5"
+                            className="py-1.5 border-b border-black/[0.04] dark:border-white/[0.05] last:border-b-0 flex items-center justify-between gap-2 text-xs"
                           >
-                            <div className="flex items-center justify-between gap-2 text-xs">
-                              <span className="font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
-                                {title}
-                              </span>
-                              <div className="flex items-center gap-1 flex-shrink-0">
-                                {a.IsDefault && (
-                                  <span className="px-1.5 py-0.2 rounded bg-black/[0.06] dark:bg-white/[0.12] text-[10px] font-medium text-[#3A3A3C] dark:text-white/85">
-                                    默认
-                                  </span>
-                                )}
-                                {a.IsForced && (
-                                  <span className="px-1.5 py-0.2 rounded bg-black/[0.06] dark:bg-white/[0.12] text-[10px] font-medium text-[#3A3A3C] dark:text-white/85">
-                                    强制
-                                  </span>
-                                )}
-                              </div>
+                            <span className="font-medium text-[#1D1D1F] dark:text-[#F5F5F7] truncate">
+                              {title}
+                            </span>
+                            <div className="flex items-center gap-1 flex-shrink-0">
+                              {ch && (
+                                <span className="text-[10.5px] font-mono text-[#86868B] dark:text-white/50">
+                                  {ch}
+                                </span>
+                              )}
+                              {a.IsDefault && (
+                                <span className="px-1.5 py-0.2 rounded bg-black/[0.06] dark:bg-white/[0.12] text-[10px] font-medium text-[#3A3A3C] dark:text-white/85">
+                                  默认
+                                </span>
+                              )}
+                              {a.IsForced && (
+                                <span className="px-1.5 py-0.2 rounded bg-black/[0.06] dark:bg-white/[0.12] text-[10px] font-medium text-[#3A3A3C] dark:text-white/85">
+                                  强制
+                                </span>
+                              )}
                             </div>
-                            {techSpecs && (
-                              <div className="text-[11px] font-mono text-[#86868B] dark:text-white/50 tabular-nums">
-                                {techSpecs}
-                              </div>
-                            )}
                           </div>
                         );
                       })}
@@ -641,7 +637,7 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
                   <div className="space-y-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-medium text-[#6E6E73] dark:text-white/55">
-                        内封 / 外挂字幕（{subtitleStreams.length}）
+                        字幕（{subtitleStreams.length}）
                       </span>
                       {subtitleStreams.length > 10 && (
                         <button
@@ -663,8 +659,7 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
                           sub.Language ||
                           '字幕';
                         const flags = [
-                          sub.Codec ? sub.Codec.toUpperCase() : null,
-                          sub.IsExternal ? '外挂' : '内封',
+                          sub.IsExternal ? '外挂' : null,
                           sub.IsDefault ? '默认' : null,
                           sub.IsForced ? '强制' : null,
                           sub.IsHearingImpaired ? '听障' : null,
@@ -683,9 +678,11 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
                             >
                               {label}
                             </span>
-                            <span className="text-[10.5px] font-mono text-[#86868B] dark:text-white/50 flex-shrink-0">
-                              {flags}
-                            </span>
+                            {flags && (
+                              <span className="text-[10.5px] font-mono text-[#86868B] dark:text-white/50 flex-shrink-0">
+                                {flags}
+                              </span>
+                            )}
                           </div>
                         );
                       })}
@@ -695,7 +692,7 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
               </div>
             ) : (
               <p className="text-xs text-[#6E6E73] dark:text-white/55 leading-relaxed">
-                起播时将自动由播放器解析音轨与内封字幕，支持拖放外挂 `.srt / .ass / .vtt` 字幕及全网弹幕自动匹配。
+                暂无轨道信息
               </p>
             )}
           </div>

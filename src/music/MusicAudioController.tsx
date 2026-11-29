@@ -232,7 +232,7 @@ export const MusicAudioController: React.FC = () => {
   // 7. 非视频页时同步系统媒体会话（SMTC / Now Playing / MPRIS2）
   useEffect(() => {
     if (isVideoPlayerRoute || !currentTrack) return;
-    const title = currentTrack.Name || '未知曲目';
+    const title = currentTrack.Name || '未知歌曲';
     const artist = formatTrackArtists(currentTrack);
 
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && typeof MediaMetadata !== 'undefined') {
@@ -388,7 +388,7 @@ export const MusicAudioController: React.FC = () => {
     const store = useMusicPlayerStore.getState();
     store.setLoading(false);
     store.setPlaying(false);
-    store.setError('无法播放该音频流，请检查服务器状态或格式支持');
+    store.setError('暂时无法播放此歌曲，请稍后重试');
   };
 
   return (

@@ -3,7 +3,6 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, Disc3, Heart, Play, Shuffle } from 'lucide-react';
 import { EmbyItem } from '../../api/embyClient';
 import {
-  formatAudioQualityBadge,
   formatMusicDuration,
   formatTrackArtists,
   getAlbumTracks,
@@ -117,11 +116,6 @@ export const MusicAlbumDetailPage: React.FC = () => {
     [tracks]
   );
 
-  const qualityBadge = useMemo(
-    () => formatAudioQualityBadge(tracks[0] || album),
-    [tracks, album]
-  );
-
   // 按多碟片分组
   const discGroups = useMemo(() => {
     const map = new Map<number, EmbyItem[]>();
@@ -205,15 +199,10 @@ export const MusicAlbumDetailPage: React.FC = () => {
                 {formatTrackArtists(album)}
               </button>
               {album.ProductionYear && <span className="text-slate-500">· {album.ProductionYear}</span>}
-              <span className="text-slate-500">· {tracks.length} 首曲目</span>
+              <span className="text-slate-500">· {tracks.length} 首歌曲</span>
               {totalDurationSec > 0 && (
                 <span className="text-slate-500 font-mono text-xs">
                   · {formatMusicDuration(totalDurationSec)}
-                </span>
-              )}
-              {qualityBadge && (
-                <span className="px-2 py-0.5 rounded bg-white/[0.08] border border-white/[0.1] text-[11px] font-mono text-purple-200">
-                  {qualityBadge.label}
                 </span>
               )}
             </div>
@@ -271,7 +260,7 @@ export const MusicAlbumDetailPage: React.FC = () => {
               <div key={discNo} className="space-y-2">
                 <div className="px-3 text-xs font-mono font-semibold text-slate-400 uppercase tracking-wider flex items-center gap-2">
                   <Disc3 className="w-3.5 h-3.5 text-purple-400" />
-                  <span>Disc {discNo}</span>
+                  <span>第 {discNo} 碟</span>
                 </div>
                 <MusicTrackTable tracks={discTracks} server={serverCtx} />
               </div>

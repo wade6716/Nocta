@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   X,
   Globe,
@@ -7,9 +7,6 @@ import {
   Settings,
   AlertTriangle,
   Wifi,
-  ShieldCheck,
-  Copy,
-  Check,
 } from 'lucide-react';
 import {
   PlayerTelemetry,
@@ -38,89 +35,31 @@ function formatMb(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-const RedirectHostChips: React.FC<{ hosts: string[] }> = ({ hosts }) => {
-  const [copiedHost, setCopiedHost] = useState<string | null>(null);
-
-  const handleCopy = async (host: string) => {
-    try {
-      await navigator.clipboard.writeText(host);
-      setCopiedHost(host);
-      window.setTimeout(() => {
-        setCopiedHost((prev) => (prev === host ? null : prev));
-      }, 1500);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
-
-  return (
-    <div className="p-2.5 rounded-lg bg-white/[0.04] border border-white/10 space-y-1.5">
-      <div className="text-[10px] text-slate-400 flex items-center justify-between">
-        <span>本次播放 302 / CDN 目标主机</span>
-        <span className="text-slate-500">点击复制</span>
-      </div>
-      <div className="flex flex-wrap gap-1.5">
-        {hosts.map((host) => {
-          const isCopied = copiedHost === host;
-          return (
-            <button
-              key={host}
-              type="button"
-              onClick={() => handleCopy(host)}
-              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-black/40 hover:bg-white/10 border border-white/10 text-[10px] font-mono text-sky-300 transition cursor-pointer"
-              title={`复制主机 ${host}`}
-            >
-              <span>{host}</span>
-              {isCopied ? (
-                <Check className="w-2.5 h-2.5 text-emerald-400" />
-              ) : (
-                <Copy className="w-2.5 h-2.5 text-slate-400" />
-              )}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-};
-
 function getProxyModeBadge(info: ResolvedStreamProxyInfo | null): {
   label: string;
   color: string;
 } {
   if (!info) {
-    return { label: '连接中 / 待解析', color: 'text-slate-300 bg-white/10 border-white/15' };
+    return { label: '连接中', color: 'text-slate-300 bg-white/10 border-white/15' };
   }
   switch (info.mode) {
     case 'system_http':
       return {
-        label: '系统 HTTP 代理',
+        label: '系统代理',
         color: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30',
       };
     case 'manual_http':
-      return {
-        label: '手动 HTTP 代理',
-        color: 'text-sky-300 bg-sky-500/15 border-sky-500/30',
-      };
     case 'socks5_bridge':
       return {
-        label: 'SOCKS5 隧道代理',
-        color: 'text-violet-300 bg-violet-500/15 border-violet-500/30',
+        label: '手动代理',
+        color: 'text-sky-300 bg-sky-500/15 border-sky-500/30',
       };
     case 'lan_bypass':
-      return {
-        label: '系统绕过直连',
-        color: 'text-teal-300 bg-teal-500/15 border-teal-500/30',
-      };
     case 'socks5_fallback_direct':
-      return {
-        label: 'SOCKS5 提示 (流直连)',
-        color: 'text-amber-300 bg-amber-500/15 border-amber-500/35',
-      };
     case 'direct':
     default:
       return {
-        label: '本地直连模式',
+        label: '直连',
         color: 'text-slate-300 bg-white/10 border-white/15',
       };
   }
@@ -134,7 +73,6 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
   telemetry,
   proxyInfo,
   proxyOverride,
-  redirectHosts,
   onChangeProxyOverride,
   onReloadStream,
   onOpenProxySettings,
@@ -173,7 +111,7 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
         <div className="flex items-center justify-between px-4 py-3 border-b border-black/[0.08] dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.02]">
           <div className="flex items-center space-x-2">
             <Globe className="w-4 h-4 text-[#1D1D1F] dark:text-white" />
-            <h3 className="text-sm font-semibold text-[#1D1D1F] dark:text-white">网络缓冲与代理路由</h3>
+            <h3 className="text-sm font-semibold text-[#1D1D1F] dark:text-white">网络与代理</h3>
           </div>
           <button
             onClick={onClose}
@@ -184,30 +122,21 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
         </div>
 
         <div className="p-4 space-y-4">
-          {/* 当前生效路线 */}
+          {/* 当前连接方式 */}
           <div className="p-3 rounded-xl bg-black/35 border border-white/10 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-slate-400 flex items-center space-x-1.5">
                 <Wifi className="w-3.5 h-3.5 text-sky-400" />
-                <span>当前流代理状态</span>
+                <span>当前连接方式</span>
               </span>
               <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${badge.color}`}>
                 {badge.label}
               </span>
             </div>
 
-            {proxyInfo?.configuredProxy || proxyInfo?.effectiveProxy ? (
+            {(proxyInfo?.configuredProxy || proxyInfo?.effectiveProxy) && (
               <div className="font-mono text-[11px] text-emerald-300 bg-emerald-500/10 px-2.5 py-1.5 rounded-lg border border-emerald-500/20 truncate">
-                出口节点: {proxyInfo.configuredProxy || proxyInfo.effectiveProxy}
-              </div>
-            ) : (
-              <div className="font-mono text-[11px] text-slate-400 bg-white/[0.04] px-2.5 py-1.5 rounded-lg border border-white/[0.06] flex items-center space-x-1.5">
-                <ShieldCheck className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span className="truncate">
-                  {proxyInfo?.mode === 'lan_bypass'
-                    ? '命中操作系统跳过代理列表，已自动旁路直连'
-                    : '未使用 HTTP 代理，直接连接媒体服务器'}
-                </span>
+                代理地址: {proxyInfo.configuredProxy || proxyInfo.effectiveProxy}
               </div>
             )}
 
@@ -216,10 +145,6 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
                 <span>{proxyInfo.notice}</span>
               </div>
-            )}
-
-            {redirectHosts && redirectHosts.length > 0 && (
-              <RedirectHostChips hosts={redirectHosts} />
             )}
           </div>
 
@@ -261,9 +186,9 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
               </svg>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 pt-1 text-[11px] font-mono">
+            <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] font-mono">
               <div className="bg-white/[0.03] rounded-lg px-2 py-1.5">
-                <span className="text-slate-500 block text-[10px]">前向缓冲</span>
+                <span className="text-slate-500 block text-[10px]">已缓冲时长</span>
                 <span className="text-white font-semibold tabular-nums">
                   {telemetry.cacheDuration !== undefined ? `${telemetry.cacheDuration.toFixed(1)}s` : '-'}
                 </span>
@@ -274,19 +199,13 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
                   {formatMb(telemetry.cacheForwardBytes)}
                 </span>
               </div>
-              <div className="bg-white/[0.03] rounded-lg px-2 py-1.5">
-                <span className="text-slate-500 block text-[10px]">帧率 / 丢帧</span>
-                <span className="text-white font-semibold tabular-nums">
-                  {telemetry.fps ? Math.round(telemetry.fps) : '-'} / {telemetry.droppedFrames ?? 0}
-                </span>
-              </div>
             </div>
           </div>
 
           {/* 播放流代理三段热切换 */}
           <div className="space-y-2">
             <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span className="font-semibold uppercase tracking-wider">本片网络策略 (原地热切重连)</span>
+              <span className="font-semibold uppercase tracking-wider">当前视频网络策略</span>
             </div>
             <div className="grid grid-cols-3 gap-1.5">
               {(
@@ -321,7 +240,7 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
               className="py-2 px-3 rounded-xl bg-black/[0.06] hover:bg-black/[0.12] text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/15 dark:text-white font-medium flex items-center justify-center space-x-1.5 transition cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5 text-[#1D1D1F] dark:text-white" />
-              <span>重载当前流</span>
+              <span>重新加载</span>
             </button>
             <button
               onClick={() => {
@@ -331,7 +250,7 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
               className="py-2 px-3 rounded-xl bg-[#1D1D1F] hover:bg-black text-white dark:bg-white dark:hover:bg-white/90 dark:text-[#1D1D1F] font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
             >
               <Settings className="w-3.5 h-3.5" />
-              <span>代理详细配置</span>
+              <span>代理设置</span>
             </button>
           </div>
         </div>

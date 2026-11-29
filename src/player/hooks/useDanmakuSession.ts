@@ -204,7 +204,7 @@ export function useDanmakuSession({
         if (dur && embyDurationSec > 0) {
           const diff = Math.round(Math.abs(dur - embyDurationSec));
           if (diff > 15) {
-            setDurationAlert(`片源与弹幕源时长相差 ${diff} 秒，可在弹幕抽屉「校准」中一键对齐。`);
+            setDurationAlert(`弹幕与视频时长相差 ${diff} 秒，可在弹幕「校准」中一键对齐`);
             return;
           }
         }
@@ -221,9 +221,6 @@ export function useDanmakuSession({
           if (isStale()) return;
           setRawComments(res.comments || []);
           if (res.videoDuration) setSourceDuration(res.videoDuration);
-          showToast(
-            `已加载绑定弹幕: 《${currentBinding.animeTitle}》${currentBinding.episodeTitle} (${res.comments?.length || 0}条)`
-          );
           updateDurationAlert(res.videoDuration || currentBinding.sourceDuration);
           return;
         } catch (err: any) {
@@ -254,11 +251,6 @@ export function useDanmakuSession({
             setMatchedTitle(`《${seriesBinding.animeTitle}》${matchedEp.episodeTitle}`);
             setSourceDuration(res.videoDuration);
             setRawComments(res.comments || []);
-            if (res.comments && res.comments.length > 0) {
-              showToast(
-                `同剧延续弹幕: 《${seriesBinding.animeTitle}》${matchedEp.episodeTitle} (${res.comments.length}条)`
-              );
-            }
             updateDurationAlert(res.videoDuration);
             return;
           } catch (err: any) {
@@ -297,15 +289,6 @@ export function useDanmakuSession({
             setMatchedTitle(`《${cachedSeries.animeTitle}》${matchedEp.episodeTitle}`);
             setSourceDuration(res.videoDuration);
             setRawComments(res.comments || []);
-            if (res.comments && res.comments.length > 0) {
-              const nodeTag =
-                cachedSeries.server.id !== activeDanmuServer.id
-                  ? ` [${cachedSeries.server.name}]`
-                  : '';
-              showToast(
-                `自动延续弹幕${nodeTag}: 《${cachedSeries.animeTitle}》${matchedEp.episodeTitle} (${res.comments.length}条)`
-              );
-            }
             updateDurationAlert(res.videoDuration);
             return;
           } catch (err: any) {
@@ -366,23 +349,6 @@ export function useDanmakuSession({
         setMatchedTitle(titleText);
         setRawComments(comments);
         setSourceDuration(sDur);
-
-        if (comments.length > 0) {
-          const nodeTag = result.switchedFromPrimary ? ` [${winningServer.name}]` : '';
-          if (result.fallbackReason === 'duration_mismatch' && match.matchedBy === 'keyword_search') {
-            showToast(
-              `已通过关键词二次匹配修正弹幕${nodeTag}: 《${match.animeTitle}》${match.episodeTitle || ''} (${comments.length}条)`
-            );
-          } else if (match.matchedBy === 'keyword_search') {
-            showToast(
-              `已自动搜索并匹配弹幕${nodeTag}: 《${match.animeTitle}》${match.episodeTitle || ''} (${comments.length}条)`
-            );
-          } else {
-            showToast(
-              `已自动匹配弹幕${nodeTag}: ${match.animeTitle ? `《${match.animeTitle}》` : ''} (${comments.length}条)`
-            );
-          }
-        }
         updateDurationAlert(sDur);
       } catch (err) {
         if (!isStale()) {
@@ -407,7 +373,6 @@ export function useDanmakuSession({
       seriesDanmakuBindings,
       activeDanmuServer,
       serverKey,
-      showToast,
     ]
   );
 
@@ -439,7 +404,7 @@ export function useDanmakuSession({
       if (meta) {
         setMatchedTitle(`《${meta.animeTitle}》${meta.episodeTitle}`);
         showToast(
-          `已切换并绑定弹幕: 《${meta.animeTitle}》${meta.episodeTitle} (${newComments.length}条)`
+          `已加载弹幕：《${meta.animeTitle}》${meta.episodeTitle}（${newComments.length} 条）`
         );
       }
       const embyDurationSec =
@@ -447,7 +412,7 @@ export function useDanmakuSession({
       if (sDur && embyDurationSec > 0) {
         const diff = Math.round(Math.abs(sDur - embyDurationSec));
         if (diff > 15) {
-          setDurationAlert(`弹幕源时长相差 ${diff} 秒，可在校准页面一键按时长差对齐。`);
+          setDurationAlert(`弹幕与视频时长相差 ${diff} 秒，可在弹幕「校准」中一键对齐`);
         } else {
           setDurationAlert(null);
         }

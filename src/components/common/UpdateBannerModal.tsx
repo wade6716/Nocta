@@ -289,7 +289,7 @@ export const UpdateBannerModal: React.FC = () => {
 
           {isReady && (
             <p className="mt-2 text-[11px] text-emerald-200/90 leading-relaxed">
-              新版本已校验并通过签名验证，重启 Nocta 后立即生效。
+              新版本已准备就绪，重启 Nocta 后立即生效。
             </p>
           )}
 
@@ -401,7 +401,7 @@ export const UpdateBannerModal: React.FC = () => {
                 <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-400/25 space-y-2">
                   <div className="flex items-center justify-between text-xs text-sky-200 font-medium">
                     <span>
-                      {status === 'installing' ? '正在校验签名并安装更新...' : '正在下载更新安装包...'}
+                      {status === 'installing' ? '正在安装更新...' : '正在下载更新安装包...'}
                     </span>
                     <span className="font-mono tabular-nums">
                       {percentValue !== undefined ? `${percentValue}%` : ''}

@@ -25,6 +25,7 @@ import {
 import { MediaCard } from '../components/media/MediaCard';
 import { HeroCarousel } from '../components/media/HeroCarousel';
 import { MediaRail } from '../components/media/MediaRail';
+import { InfoHint } from '../components/common/InfoHint';
 
 function scoreHeroCandidate(item: EmbyItem): number {
   let score = 0;
@@ -441,19 +442,23 @@ export const HomePage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) 
         <div
           className={`mx-8 lg:mx-12 ${
             spotlightItems.length > 0 ? 'mt-16' : 'mt-16'
-          } mb-2 p-3.5 bg-amber-500/10 border border-amber-500/25 rounded-xl flex items-start justify-between space-x-3`}
+          } mb-2 p-3.5 bg-amber-500/10 border border-amber-500/25 rounded-xl flex items-center justify-between space-x-3`}
         >
-          <div className="flex items-start space-x-2.5 text-xs text-amber-200/90 leading-relaxed">
-            <TriangleAlert className="w-4 h-4 flex-shrink-0 mt-0.5" />
-            <span>
-              当前服务器「{currentServer.name}」上次连接未成功
-              {currentServer.lastTestError ? `：${currentServer.lastTestError}` : ''}
-              ，媒体库可能无法正常加载，可检查地址、密码或网络后重试。
-            </span>
+          <div className="flex items-center space-x-2 text-xs text-amber-700 dark:text-amber-200/90 leading-relaxed">
+            <TriangleAlert className="w-4 h-4 flex-shrink-0" />
+            <span>无法连接到「{currentServer.name}」</span>
+            <InfoHint
+              align="left"
+              placement="bottom"
+              content={
+                currentServer.lastTestError ||
+                '请检查服务器地址、账号密码或网络连接后重试。'
+              }
+            />
           </div>
           <button
             onClick={() => setIsServerModalOpen(true)}
-            className="flex-shrink-0 px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 rounded-lg text-xs font-medium transition cursor-pointer"
+            className="flex-shrink-0 px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-800 dark:text-amber-100 rounded-lg text-xs font-medium transition cursor-pointer"
           >
             检查服务器
           </button>

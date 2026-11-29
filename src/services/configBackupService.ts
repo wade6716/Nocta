@@ -172,7 +172,7 @@ export async function parseBackupPayload(
     try {
       parsed = JSON.parse(rawInput);
     } catch {
-      throw new Error('无效的 JSON 配置文件格式');
+      throw new Error('无法识别该备份文件格式');
     }
   } else {
     parsed = rawInput;

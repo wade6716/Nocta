@@ -241,7 +241,7 @@ export async function fetchAndPreparePlaybackSession(
     ? sortedSources.find((s) => s.Id === preferredMediaSourceId) ?? sortedSources[0]
     : sortedSources[0];
   if (!mediaSource) {
-    throw new Error('未检测到可用的媒体源 (MediaSource)');
+    throw new Error('未找到可播放的视频资源');
   }
 
   const streamUrl = buildStreamUrlForEngine(

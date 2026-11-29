@@ -105,7 +105,9 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = ({
       : 0;
   const isResume = progressPercent > 0;
 
-  const qualityBadges = extractVideoQualityBadges(currentItem);
+  const qualityBadges = extractVideoQualityBadges(currentItem).filter(
+    (b) => b !== 'HEVC' && b !== 'AV1' && b !== 'H.264'
+  );
   const episodeBadge = formatSeriesEpisodeBadge(currentItem);
   const year = currentItem.ProductionYear || currentItem.PremiereDate?.slice(0, 4);
   const rating =

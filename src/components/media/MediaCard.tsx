@@ -71,6 +71,15 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
 
   const yearValue = item.ProductionYear || item.PremiereDate?.slice(0, 4);
   const genresText = item.Genres?.slice(0, 2).join(' / ');
+  const fallbackTypeLabel =
+    item.Type === 'Movie'
+      ? '电影'
+      : item.Type === 'Series' || item.Type === 'Episode'
+      ? '剧集'
+      : item.Type === 'BoxSet'
+      ? '合集'
+      : '';
+
   const posterMetaText =
     subtitle ||
     (item.SeriesName
@@ -87,7 +96,7 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
           ratingValue ? `★ ${ratingValue}` : null,
         ]
           .filter(Boolean)
-          .join(' · ') || item.Type);
+          .join(' · ') || fallbackTypeLabel);
 
   const backdropMetaText =
     subtitle ||
@@ -99,7 +108,7 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
         : item.Name
       : yearValue
       ? String(yearValue)
-      : item.Type);
+      : fallbackTypeLabel);
 
   return (
     <div

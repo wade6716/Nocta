@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 import {
-  formatAudioQualityBadge,
   formatMusicDuration,
   formatTrackArtists,
   resolveMusicCoverUrl,
@@ -60,7 +59,6 @@ export const MusicPlayerDock: React.FC = () => {
   const coverUrl = sourceServer
     ? resolveMusicCoverUrl(sourceServer.url, currentTrack, { maxWidth: 160, quality: 85 })
     : '';
-  const quality = formatAudioQualityBadge(currentTrack);
   const isFav = Boolean(currentTrack.UserData?.IsFavorite);
   const progressPercent =
     draggingPercent !== null
@@ -159,7 +157,7 @@ export const MusicPlayerDock: React.FC = () => {
           type="button"
           onClick={() => setNowPlayingOpen(true)}
           className="relative w-12 h-12 rounded-xl overflow-hidden bg-[#161D2F] border border-white/[0.1] flex-shrink-0 group cursor-pointer shadow-lg shadow-black/40"
-          title="展开沉浸式正在播放界面"
+          title="展开正在播放"
         >
           {coverUrl ? (
             <img
@@ -189,20 +187,6 @@ export const MusicPlayerDock: React.FC = () => {
               {currentTrack.Name}
             </button>
             {isPlaying && <MusicEqualizerBars playing className="flex-shrink-0" />}
-            {quality && (
-              <span
-                title={quality.detail}
-                className={`hidden xl:inline-flex px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold flex-shrink-0 border ${
-                  quality.isHiRes
-                    ? 'bg-amber-500/15 border-amber-400/35 text-amber-300'
-                    : quality.isLossless
-                    ? 'bg-purple-500/15 border-purple-400/30 text-purple-300'
-                    : 'bg-white/[0.06] border-white/[0.08] text-slate-400'
-                }`}
-              >
-                {quality.label}
-              </span>
-            )}
           </div>
           <div className="flex items-center gap-2 text-xs text-slate-400 truncate mt-0.5">
             {error ? (
@@ -282,7 +266,7 @@ export const MusicPlayerDock: React.FC = () => {
           type="button"
           onClick={() => setNowPlayingOpen(true)}
           className="px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.06] text-xs text-slate-300 hover:text-white transition cursor-pointer inline-flex items-center gap-1.5"
-          title="沉浸式播放与歌词"
+          title="查看歌词"
         >
           <Mic2 className="w-3.5 h-3.5 text-purple-300" />
           <span className="hidden lg:inline">歌词</span>

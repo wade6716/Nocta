@@ -116,7 +116,7 @@ export const EpisodeDrawer: React.FC<EpisodeDrawerProps> = ({
             <div className="space-y-2">
               <div className="flex items-center space-x-1.5 text-[11px] font-semibold text-[#6E6E73] dark:text-white/55 uppercase tracking-wider">
                 <Layers className="w-3.5 h-3.5 text-[#1D1D1F] dark:text-white/75" />
-                <span>原画片源版本 ({availableMediaSources.length})</span>
+                <span>选择版本 ({availableMediaSources.length})</span>
               </div>
               <div className="space-y-1.5">
                 {availableMediaSources.map((ms) => {
@@ -143,7 +143,6 @@ export const EpisodeDrawer: React.FC<EpisodeDrawerProps> = ({
                               : 'text-[#6E6E73] dark:text-white/55'
                           }`}
                         >
-                          <span>{meta.containerLabel}</span>
                           {meta.resolutionLabel && <span>{meta.resolutionLabel}</span>}
                           {meta.hdrLabel && <span className="font-semibold">{meta.hdrLabel}</span>}
                           {meta.sizeLabel && <span>{meta.sizeLabel}</span>}

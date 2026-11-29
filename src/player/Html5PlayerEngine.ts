@@ -117,13 +117,13 @@ export class Html5PlayerEngine implements IPlayerEngine {
 
     this.video.onerror = () => {
       const code = this.video?.error?.code;
-      let err = '当前视频格式或编码不受浏览器支持';
+      let err = '当前视频格式暂不支持兼容模式播放';
       if (code === 4) {
-        err = '浏览器内核不支持该片源格式或编码 (MEDIA_ERR_SRC_NOT_SUPPORTED)';
+        err = '当前视频格式暂不支持兼容模式播放';
       } else if (code === 3) {
-        err = '视频解码错误 (MEDIA_ERR_DECODE)';
+        err = '视频解码失败，请重试或切换播放引擎';
       } else if (code === 2) {
-        err = '网络传输错误 (MEDIA_ERR_NETWORK)';
+        err = '网络传输中断，请检查网络连接';
       }
       this.setState('idle');
       this.errorListeners.forEach((cb) => cb(err));

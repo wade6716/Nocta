@@ -325,7 +325,6 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = ({ isActive = true }
   // 统计信息
   const activeScopeServer = servers.find((s) => s.id === searchScope);
   const failedServers = stats.filter((s) => !s.ok);
-  const successfulServers = stats.filter((s) => s.ok);
 
   return (
     <div className="w-full min-h-full py-6 px-8 select-none">
@@ -360,8 +359,8 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = ({ isActive = true }
             }}
             placeholder={
               searchScope === 'ALL'
-                ? `跨全部 ${servers.length} 台服务器联合搜索电影、电视剧、动漫...`
-                : `在「${activeScopeServer?.name || '指定服务器'}」中检索影视资源...`
+                ? `搜索全部 ${servers.length} 台服务器的电影、剧集、动漫...`
+                : `在「${activeScopeServer?.name || '指定服务器'}」中搜索...`
             }
             className="w-full pl-11 pr-10 py-3 rounded-2xl bg-surface/90 border border-white/10 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary/50 transition text-sm font-medium"
           />
@@ -425,7 +424,7 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = ({ isActive = true }
               >
                 <div className="flex items-center space-x-2">
                   <Globe className="w-4 h-4 text-primary" />
-                  <span>全部服务器联合检索</span>
+                  <span>全部服务器</span>
                 </div>
                 {searchScope === 'ALL' && <Check className="w-3.5 h-3.5 text-primary stroke-[3]" />}
               </button>
@@ -641,10 +640,9 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = ({ isActive = true }
             <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-gray-400">
               <Sparkles className="w-6 h-6 text-primary/70" />
             </div>
-            <p className="text-sm font-medium text-gray-300">跨 Emby 服务器联合聚合搜索</p>
+            <p className="text-sm font-medium text-gray-300">搜索影视作品</p>
             <p className="text-xs text-gray-500 max-w-sm leading-relaxed">
-              并发穿透您配置的全部 {servers.length} 台 Emby
-              服务器与其媒体库分类，即时呈现电影、剧集、番剧资源。
+              输入片名、演员或关键词，在全部 {servers.length} 台服务器中查找内容。
             </p>
           </div>
         )}
@@ -655,15 +653,11 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = ({ isActive = true }
             {/* 结果状态统计行 */}
             <div className="flex flex-wrap items-center justify-between border-b border-white/5 pb-2.5 gap-2">
               <div className="text-xs text-gray-400 flex items-center space-x-1.5 flex-wrap">
-                <span>搜索「<span className="text-white font-medium">{keyword}</span>」的结果</span>
+                <span>搜索「<span className="text-white font-medium">{keyword}</span>」</span>
                 <span className="font-mono text-gray-500">
-                  (已联合聚合找到 {results.length} 部作品
-                  {searchScope === 'ALL'
-                    ? ` · 跨 ${successfulServers.length}/${servers.length} 台服务器`
-                    : ` · 来自「${activeScopeServer?.name || ''}」`}
-                  {filterServerId !== 'ALL' && ` · 已过滤显示 ${displayedResults.length} 部`}
-                  {loading && results.length > 0 && ' · 其余服务器并行检索中...'}
-                  )
+                  · 共 {results.length} 部
+                  {filterServerId !== 'ALL' && ` · 当前显示 ${displayedResults.length} 部`}
+                  {loading && results.length > 0 && ' · 搜索中...'}
                 </span>
               </div>
 

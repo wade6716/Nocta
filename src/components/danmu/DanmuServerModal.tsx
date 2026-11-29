@@ -9,9 +9,9 @@ import {
   AlertCircle,
   Edit2,
   ExternalLink,
-  ShieldAlert,
 } from 'lucide-react';
 import { useDanmuStore, DanmuServerEntry } from '../../stores/useDanmuStore';
+import { InfoHint } from '../common/InfoHint';
 
 interface DanmuServerModalProps {
   isOpen: boolean;
@@ -122,7 +122,7 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 bg-white/[0.02]">
           <div className="flex items-center space-x-2.5">
             <Server className="w-5 h-5 text-primary" />
-            <h2 className="text-base font-semibold text-white">弹幕 API 节点设置</h2>
+            <h2 className="text-base font-semibold text-white">弹幕服务管理</h2>
           </div>
           <button
             onClick={onClose}
@@ -134,13 +134,6 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          <div className="bg-primary/10 border border-primary/20 rounded-xl p-3.5 flex items-start space-x-3 text-xs text-gray-300">
-            <ShieldAlert className="w-4 h-4 text-primary flex-shrink-0 mt-0.5" />
-            <span>
-              客户端不捆绑任何服务端程序，仅作为纯 HTTP 消费者。若您的 <code>danmu_api</code> 开启了 Token 保护，请直接将 Token 包含在地址中（例如 <code>http://127.0.0.1:9321/87654321</code> 或 <code>http://vps:9321/your_token</code>），支持随时测速与切换主用。
-            </span>
-          </div>
-
           {!isEditing ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between">
@@ -222,7 +215,7 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
                               {s.errorMessage?.includes('401')
                                 ? 'Token 错误'
                                 : s.errorMessage?.includes('404')
-                                ? '路径 404'
+                                ? '地址无效'
                                 : '离线'}
                             </span>
                           </span>
@@ -232,7 +225,7 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
                         <button
                           onClick={(e) => handleTest(s.id, e)}
                           disabled={isTesting}
-                          title="测试连通性与延迟"
+                          title="测试连接"
                           className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white transition"
                         >
                           <Activity
@@ -302,8 +295,12 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs text-gray-300 font-medium">
-                  服务地址 (若服务端配置了 Token 请直接写在地址末尾)
+                <label className="text-xs text-gray-300 font-medium flex items-center gap-1.5">
+                  <span>服务地址</span>
+                  <InfoHint
+                    align="left"
+                    content="添加自建或第三方弹幕服务地址；如开启了 Token，请直接附在地址末尾（如 http://127.0.0.1:9321/token）。"
+                  />
                 </label>
                 <input
                   type="text"
@@ -312,9 +309,6 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
                   placeholder="如: http://127.0.0.1:9321/87654321 或 http://vps:9321/your_token"
                   className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-sm text-white font-mono focus:outline-none focus:border-primary"
                 />
-                <p className="text-[11px] text-gray-500">
-                  提示：无需单独填写 Token，直接作为 URL 路径的一部分填写即可（如 <code>http://127.0.0.1:9321/87654321</code>）。无 Token 则直接填主机与端口。
-                </p>
               </div>
 
               <div className="space-y-1.5">

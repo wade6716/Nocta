@@ -289,11 +289,11 @@ export const MusicSearchPage: React.FC = () => {
       {loading && results.length === 0 ? (
         <div className="py-24 flex flex-col items-center gap-3 text-slate-400 text-xs">
           <Loader2 className="w-6 h-6 animate-spin text-purple-400" />
-          <span>正在搜索音乐曲库...</span>
+          <span>搜索中...</span>
         </div>
       ) : hasSearched && results.length === 0 ? (
         <div className="py-24 text-center text-sm text-slate-400">
-          未找到与「{keyword}」相关的歌曲、专辑或歌手
+          未找到与「{keyword}」相关的歌曲、专辑、歌手或歌单
         </div>
       ) : (
         <div className="space-y-8">

@@ -13,6 +13,7 @@ import {
   Wifi,
   Copy,
   Check,
+  ChevronDown,
 } from 'lucide-react';
 import { useAuthStore } from '../stores/useAuthStore';
 import { usePlayerStore } from '../stores/usePlayerStore';
@@ -225,6 +226,7 @@ export const PlayerPage: React.FC = () => {
   const [stallNotice, setStallNotice] = useState<string | null>(null);
   const [stallReport, setStallReport] = useState<StreamDiagnosticReport | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [showErrorDiagnostics, setShowErrorDiagnostics] = useState(false);
   const [diagnosticReport, setDiagnosticReport] = useState<StreamDiagnosticReport | null>(null);
   const [diagnosingStream, setDiagnosingStream] = useState(false);
   const [diagnosticCopied, setDiagnosticCopied] = useState(false);
@@ -1171,7 +1173,7 @@ export const PlayerPage: React.FC = () => {
               showMiniHud({
                 icon: 'info',
                 label: '加载外挂字幕失败',
-                subLabel: e?.message || '请确认使用 MPV 硬解内核',
+                subLabel: e?.message || '当前播放模式不支持外挂字幕',
                 progressWarn: true,
               });
             }
@@ -1403,13 +1405,6 @@ export const PlayerPage: React.FC = () => {
             setReloadToken((t) => t + 1);
           }
           navigate(`/player/${preloaded.session.item.Id}`, { replace: true });
-          showMiniHud({
-            icon: 'info',
-            label: '已命中内存预加载',
-            subLabel: preloaded.skippedIntro
-              ? `已跳过片头 · 从 ${formatTime(preloaded.startSec)} 秒开`
-              : `已预载 ${Math.round(preloaded.status.cachedDurationSec)}s · 秒开就绪`,
-          });
           return;
         }
 
@@ -1507,8 +1502,8 @@ export const PlayerPage: React.FC = () => {
       setReloadToken((t) => t + 1);
       showMiniHud({
         icon: 'info',
-        label: '正在切换原画版本',
-        subLabel: ms.Name || ms.Container?.toUpperCase(),
+        label: '正在切换版本',
+        subLabel: ms.Name || '',
       });
     },
     [
@@ -1779,8 +1774,7 @@ export const PlayerPage: React.FC = () => {
       setPendingSeekSeq(0);
       showMiniHud({
         icon: clamped >= prevValidSec ? 'seek-forward' : 'seek-backward',
-        label: `正在通过快速切片定位至 ${formatTime(clamped)}`,
-        subLabel: '免从头扫流直跳',
+        label: `正在定位至 ${formatTime(clamped)}`,
       });
       void startRelayPlayback(undefined, {
         sliceTargetSec: clamped,
@@ -1960,7 +1954,7 @@ export const PlayerPage: React.FC = () => {
     if (engineType !== 'mpv' || !engineRef.current?.takeScreenshot) {
       showMiniHud({
         icon: 'screenshot',
-        label: '仅 MPV 硬解内核支持无损截图',
+        label: '当前播放模式不支持截图',
         progressWarn: true,
       });
       return;
@@ -1971,7 +1965,7 @@ export const PlayerPage: React.FC = () => {
       showMiniHud(
         {
           icon: 'screenshot',
-          label: '无损 PNG 截图已保存',
+          label: '截图已保存',
           subLabel: dir || undefined,
           actionLabel: dir ? '打开目录' : undefined,
           onAction: dir ? () => invoke('show_in_file_manager', { path: dir }).catch(() => {}) : undefined,
@@ -2502,7 +2496,7 @@ export const PlayerPage: React.FC = () => {
       setPaused(true);
 
       if (!currentServer || !item || !mediaSource || !playSessionId) {
-        const msg = '未获取到媒体播放会话信息';
+        const msg = '未获取到影片播放信息';
         videoErrorRef.current = msg;
         setVideoError(msg);
         syncBridgePlaybackState();
@@ -2510,18 +2504,14 @@ export const PlayerPage: React.FC = () => {
       }
 
       if (engineType === 'html5') {
-        const container = (mediaSource.Container || 'MKV').toUpperCase();
-        const videoCodec = (
-          mediaSource.MediaStreams?.find((s) => s.Type === 'Video')?.Codec || ''
-        ).toUpperCase();
-        const msg = `当前片源为 ${container}${videoCodec ? ` (${videoCodec})` : ''} 格式，HTML5 浏览器内核无法直接解码播放。客户端已严格禁止触发 Emby 服务端转码以保护服务器性能。请使用 MPV 原生硬解引擎播放原画。`;
+        const msg = '当前视频格式暂不支持兼容模式播放，请切换为原生播放器。';
         videoErrorRef.current = msg;
         setVideoError(msg);
         syncBridgePlaybackState();
         return;
       }
 
-      if (errMsg && (errMsg.includes('初始化 libmpv') || errMsg.includes('FFI error'))) {
+      if (errMsg && (errMsg.includes('播放器初始化失败') || errMsg.includes('初始化 libmpv') || errMsg.includes('FFI error'))) {
         videoErrorRef.current = errMsg;
         setVideoError(errMsg);
         syncBridgePlaybackState();
@@ -2529,8 +2519,8 @@ export const PlayerPage: React.FC = () => {
       }
 
       const msg = errMsg
-        ? `直连媒体流播放中断 (${errMsg})。请检查网络连接或代理配置。`
-        : '无法打开该媒体直连流，请检查网络连接、代理路由或重试。';
+        ? '视频播放中断，请检查网络连接或稍后重试。'
+        : '无法加载该视频，请检查网络连接或代理设置。';
       videoErrorRef.current = msg;
       setVideoError(msg);
       syncBridgePlaybackState();
@@ -2557,6 +2547,12 @@ export const PlayerPage: React.FC = () => {
     handleVideoErrorRef.current = handleVideoError;
   }, [handleVideoError]);
 
+  useEffect(() => {
+    if (!videoError) {
+      setShowErrorDiagnostics(false);
+    }
+  }, [videoError]);
+
   // 顶部标题旁画质微标（如 4K · HDR）与代理摘要
   const vStream = mediaSource?.MediaStreams?.find((s) => s.Type === 'Video');
   const specParts: string[] = [];
@@ -2566,12 +2562,8 @@ export const PlayerPage: React.FC = () => {
   const videoSpecLabel = specParts.join(' · ') || undefined;
 
   const proxySummaryLabel =
-    proxyInfo?.mode === 'system_http' || proxyInfo?.mode === 'manual_http'
-      ? 'HTTP 代理'
-      : proxyInfo?.mode === 'socks5_bridge'
-      ? 'SOCKS5 隧道代理'
-      : proxyInfo?.mode === 'lan_bypass'
-      ? '绕过直连'
+    proxyInfo?.mode === 'system_http' || proxyInfo?.mode === 'manual_http' || proxyInfo?.mode === 'socks5_bridge'
+      ? '代理'
       : '直连';
 
   const currentUserAgent = resolveEmbyUserAgent(currentServer?.userAgent, currentServer?.url);
@@ -2782,11 +2774,6 @@ export const PlayerPage: React.FC = () => {
           try {
             const ok = await startRelayPlayback(target);
             if (ok) {
-              showMiniHud({
-                icon: 'info',
-                label: '直连受限，已自动切换内置中转通道播放',
-                subLabel: '如仍失败请查看网络代理设置',
-              });
               return;
             }
             if (reqId !== diagReqIdRef.current) return;
@@ -2848,11 +2835,6 @@ export const PlayerPage: React.FC = () => {
               setCurrentStreamUrl(candidateUrl);
               setReloadToken((t) => t + 1);
               syncBridgePlaybackState();
-              showMiniHud({
-                icon: 'info',
-                label: '原直连地址异常，已自动切换备用直连链路',
-                subLabel: '已通过服务端重新解析有效直连节点',
-              });
               return;
             }
           }
@@ -3065,11 +3047,6 @@ export const PlayerPage: React.FC = () => {
             requireSlice: true,
           });
           if (ok) {
-            showMiniHud({
-              icon: 'info',
-              label: `已通过快速切片定位至 ${formatTime(initialTimeRef.current)}`,
-              subLabel: '无索引 MKV 免从头扫流',
-            });
             return;
           }
         } catch (sliceErr) {
@@ -3095,20 +3072,14 @@ export const PlayerPage: React.FC = () => {
       }
 
       if (action === 'show_non_range_prompt') {
-        setStallNotice('当前线路不支持分段续播，建议从 00:00 重新播放。');
+        setStallNotice('当前线路暂不支持续播跳转，建议从头播放。');
       } else if (action === 'show_seeking_prompt' || action === 'try_mkv_slice') {
-        const cueHint =
-          report?.hasMkvCues === false
-            ? '（该 MKV 缺少快速索引，需顺序扫描前段数据）'
-            : '（若片源缺少快速索引可能需等待片刻）';
-        setStallNotice(
-          `正在定位至 ${formatTime(initialTimeRef.current)}${cueHint}，也可从 00:00 重新播放。`
-        );
+        setStallNotice('定位耗时较长，可稍候或从头播放。');
       } else if (action === 'show_manual_prompt' || action === 'try_relay') {
         setStallNotice(
           initialTimeRef.current > 15
-            ? '加载耗时较长，可尝试从 00:00 重新播放或复制诊断日志。'
-            : '加载耗时较长，可尝试重新加载或复制诊断日志。'
+            ? '加载耗时较长，可尝试从头播放或重新加载。'
+            : '加载耗时较长，可尝试重新加载。'
         );
       }
     }, 8000);
@@ -3189,8 +3160,8 @@ export const PlayerPage: React.FC = () => {
       if (action === 'show_non_range_hint') {
         showMiniHud({
           icon: 'info',
-          label: '当前线路不支持分段跳转',
-          subLabel: '建议从头顺序播放或切换线路',
+          label: '当前视频暂不支持跳转进度',
+          subLabel: '建议从头播放或切换线路',
           progressWarn: true,
         });
         return;
@@ -3201,8 +3172,7 @@ export const PlayerPage: React.FC = () => {
         initialTimeRef.current = curPending.targetSec;
         showMiniHud({
           icon: 'info',
-          label: `定位耗时较长，正在快速切片至 ${formatTime(curPending.targetSec)}`,
-          subLabel: '绕过代理卡滞与缺失索引',
+          label: `正在定位至 ${formatTime(curPending.targetSec)}`,
         });
         try {
           const ok = await startRelayPlayback(undefined, {
@@ -3235,8 +3205,7 @@ export const PlayerPage: React.FC = () => {
         initialTimeRef.current = curPending.targetSec;
         showMiniHud({
           icon: 'info',
-          label: `正在切换内置中转定位至 ${formatTime(curPending.targetSec)}`,
-          subLabel: '绕过直连网络卡滞',
+          label: `正在定位至 ${formatTime(curPending.targetSec)}`,
         });
         try {
           await startRelayPlayback(undefined, {
@@ -3941,34 +3910,15 @@ export const PlayerPage: React.FC = () => {
             <div className="text-center space-y-1.5">
               <h2 className="text-base font-bold text-[#1D1D1F] dark:text-white tracking-wide">{item.Name}</h2>
               <p className="text-xs text-[#6E6E73] dark:text-white/65">
-                {engineType === 'mpv'
-                  ? '正在通过 MPV 硬解引擎直连原画 (0 转码)...'
-                  : '正在通过 HTML5 引擎直连原画 (0 转码)...'}
+                {telemetry.isSeeking && initialTimeRef.current > 15
+                  ? `正在定位至 ${formatTime(initialTimeRef.current)}...`
+                  : '正在加载...'}
               </p>
-              {proxyInfo && (
-                <p className="text-[11px] text-[#48484A] dark:text-white/75 font-mono">
-                  网络路线: {proxyInfo.configuredProxy || proxyInfo.effectiveProxy ? `代理 ${proxyInfo.configuredProxy || proxyInfo.effectiveProxy}` : proxySummaryLabel}
+              {networkSpeed > 0 && (
+                <p className="text-[11px] text-[#047857] dark:text-emerald-300/90 font-mono tabular-nums">
+                  {formatNetworkSpeed(networkSpeed)}
                 </p>
               )}
-              <p className="text-[11px] text-[#047857] dark:text-emerald-300/90 font-mono tabular-nums">
-                {(() => {
-                  const loadedBytes = Math.max(
-                    telemetry.streamPos ?? 0,
-                    transferStats?.bytesSent ?? 0
-                  );
-                  if (networkSpeed > 0) {
-                    return `实时网速: ${formatNetworkSpeed(networkSpeed)}${
-                      loadedBytes > 0 ? ` · 已读取 ${formatFileSize(loadedBytes)}` : ''
-                    }`;
-                  }
-                  if (telemetry.isSeeking && initialTimeRef.current > 15) {
-                    return `正在定位至 ${formatTime(initialTimeRef.current)}...${
-                      loadedBytes > 0 ? ` · 已读取 ${formatFileSize(loadedBytes)}` : ''
-                    }`;
-                  }
-                  return `实时网速: ${formatNetworkSpeed(networkSpeed)}`;
-                })()}
-              </p>
             </div>
 
             {stallNotice && (
@@ -3989,12 +3939,12 @@ export const PlayerPage: React.FC = () => {
                             allowAfterFirstFrame: true,
                             requireSlice: true,
                           }).then((ok) => {
-                            showMiniHud({
-                              icon: 'info',
-                              label: ok
-                                ? `已通过快速切片定位至 ${formatTime(initialTimeRef.current)}`
-                                : '未能定位有效切片，继续常规加载',
-                            });
+                            if (!ok) {
+                              showMiniHud({
+                                icon: 'info',
+                                label: '定位失败，继续常规加载',
+                              });
+                            }
                           });
                         }}
                         className="px-3 py-1.5 rounded-lg bg-emerald-500/[0.14] hover:bg-emerald-500/25 border border-emerald-600/25 dark:border-emerald-400/30 text-[#047857] dark:text-emerald-200 text-xs font-semibold transition cursor-pointer"
@@ -4046,177 +3996,196 @@ export const PlayerPage: React.FC = () => {
               <AlertTriangle className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-white">视频无法播放</h3>
-              <p className="text-xs text-gray-400 mt-1.5 leading-relaxed">{videoError}</p>
+              <h3 className="text-base font-bold text-[#1D1D1F] dark:text-white">视频无法播放</h3>
+              <p className="text-xs text-[#6E6E73] dark:text-gray-400 mt-1.5 leading-relaxed">{videoError}</p>
             </div>
 
             {(proxyInfo || engineType === 'mpv') && (
-              <div className="p-2.5 rounded-xl bg-black/30 border border-white/10 text-[11px] text-slate-300 font-mono space-y-1 text-left">
-                {proxyInfo && (
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center space-x-2 min-w-0">
-                      <Wifi className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                      <span className="truncate">
-                        当前路线: {proxyInfo.configuredProxy || proxyInfo.effectiveProxy || proxySummaryLabel}
-                      </span>
-                    </div>
-                    {usingRelayStream && (
-                      <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 text-[10px] shrink-0 font-sans">
-                        内置中转
-                      </span>
-                    )}
-                  </div>
-                )}
-                {engineType === 'mpv' && (
-                  <div className="truncate text-slate-400" title={currentUserAgent}>
-                    User-Agent: <span className="text-slate-200">{currentUserAgent}</span>
-                  </div>
-                )}
-              </div>
-            )}
+              <div className="text-left">
+                <button
+                  type="button"
+                  onClick={() => setShowErrorDiagnostics((prev) => !prev)}
+                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-black/[0.04] hover:bg-black/[0.08] dark:bg-white/[0.04] dark:hover:bg-white/[0.08] border border-black/[0.08] dark:border-white/10 text-xs font-medium text-[#48484A] dark:text-slate-300 transition cursor-pointer"
+                >
+                  <span>排查与诊断</span>
+                  <ChevronDown
+                    className={`w-4 h-4 transition-transform ${
+                      showErrorDiagnostics ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
 
-            {engineType === 'mpv' && isTauriEnvironment() && (diagnosingStream || diagnosticReport) && (
-              <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 space-y-2 text-left text-[11px]">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-200">
-                    {diagnosingStream ? '正在自动逐跳诊断媒体流链路...' : '链路逐跳诊断结果'}
-                  </span>
-                  <div className="flex items-center space-x-2 shrink-0">
-                    {!diagnosingStream && (
-                      <button
-                        type="button"
-                        onClick={() => runStreamDiagnostic(false)}
-                        className="text-sky-400 hover:text-sky-300 transition cursor-pointer"
-                      >
-                        重新诊断
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={handleCopyDiagnostic}
-                      className="flex items-center space-x-1 text-slate-300 hover:text-white transition cursor-pointer"
-                    >
-                      {diagnosticCopied ? (
-                        <>
-                          <Check className="w-3 h-3 text-emerald-400" />
-                          <span className="text-emerald-400">已复制</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3 h-3" />
-                          <span>复制日志</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                {diagnosingStream && !diagnosticReport && (
-                  <div className="flex items-center space-x-2 text-slate-400">
-                    <div className="w-3.5 h-3.5 border-2 border-sky-400 border-t-transparent rounded-full animate-spin shrink-0" />
-                    <span>正在探测 HTTP 状态码与 302 重定向目标...</span>
-                  </div>
-                )}
-
-                {diagnosticReport && (
-                  <>
-                    <p
-                      className={`leading-relaxed ${
-                        diagnosticReport.reachable ? 'text-emerald-300' : 'text-amber-300'
-                      }`}
-                    >
-                      {diagnosticReport.summary}
-                    </p>
-                    <div className="space-y-1.5 max-h-36 overflow-y-auto custom-scrollbar font-mono text-[10px]">
-                      {diagnosticReport.hops.map((hop) => (
-                        <div
-                          key={hop.hop}
-                          className="p-1.5 rounded-lg bg-white/[0.03] border border-white/[0.06] space-y-0.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span
-                              className={`font-semibold ${
-                                hop.status && hop.status >= 200 && hop.status < 300
-                                  ? 'text-emerald-400'
-                                  : hop.status && hop.status >= 300 && hop.status < 400
-                                  ? 'text-sky-400'
-                                  : 'text-red-400'
-                              }`}
-                            >
-                              Hop {hop.hop}: {hop.status ? `HTTP ${hop.status} ${hop.statusText || ''}` : '请求失败'}
+                {showErrorDiagnostics && (
+                  <div className="mt-2 space-y-2.5">
+                    <div className="p-2.5 rounded-xl bg-black/30 border border-white/10 text-[11px] text-slate-300 font-mono space-y-1 text-left">
+                      {proxyInfo && (
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center space-x-2 min-w-0">
+                            <Wifi className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                            <span className="truncate">
+                              当前路线: {proxyInfo.configuredProxy || proxyInfo.effectiveProxy || proxySummaryLabel}
                             </span>
-                            {(hop.cfMitigated || hop.cfRay || hop.server) && (
-                              <span className="text-slate-500 truncate">
-                                {[
-                                  hop.server,
-                                  hop.cfMitigated ? `cf-mitigated=${hop.cfMitigated}` : null,
-                                  hop.cfRay ? `ray=${hop.cfRay}` : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(' · ')}
-                              </span>
-                            )}
                           </div>
-                          <div className="text-slate-400 truncate" title={hop.url}>
-                            {hop.url}
-                          </div>
-                          {hop.location && (
-                            <div className="text-sky-300/90 truncate" title={hop.location}>
-                              → {hop.location}
-                            </div>
-                          )}
-                          {hop.contentType && (
-                            <div className="text-slate-400 truncate">
-                              Content-Type: {hop.contentType}
-                              {hop.contentRange ? ` · ${hop.contentRange}` : ''}
-                            </div>
-                          )}
-                          {hop.error && <div className="text-red-300 break-all">{hop.error}</div>}
-                          {hop.bodySnippet && (
-                            <div className="text-amber-200/80 break-all line-clamp-2">
-                              {hop.bodySnippet}
-                            </div>
+                          {usingRelayStream && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 text-[10px] shrink-0 font-sans">
+                              中转通道
+                            </span>
                           )}
                         </div>
-                      ))}
+                      )}
+                      {engineType === 'mpv' && (
+                        <div className="truncate text-slate-400" title={currentUserAgent}>
+                          User-Agent: <span className="text-slate-200">{currentUserAgent}</span>
+                        </div>
+                      )}
                     </div>
-                  </>
-                )}
-              </div>
-            )}
 
-            {engineType === 'mpv' && currentServer && (
-              <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-2 text-left">
-                <div className="flex items-center justify-between text-[11px] text-gray-400">
-                  <span>切换客户端 / User-Agent 重试</span>
-                  <button
-                    type="button"
-                    onClick={() => setIsServerUaModalOpen(true)}
-                    className="text-sky-400 hover:text-sky-300 transition cursor-pointer"
-                  >
-                    自定义
-                  </button>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {EMBY_USER_AGENT_PRESETS.map((preset) => {
-                    const isSelected = (currentServer.userAgent || '').trim() === preset.value;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => handleQuickSwitchUa(preset.value)}
-                        title={preset.value || DEFAULT_EMBY_USER_AGENT}
-                        className={`px-2 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
-                          isSelected
-                            ? 'bg-primary/20 border-primary/50 text-primary font-medium'
-                            : 'bg-white/5 border-white/10 text-gray-300 hover:text-white hover:bg-white/10'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                    {engineType === 'mpv' && isTauriEnvironment() && (diagnosingStream || diagnosticReport) && (
+                      <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 space-y-2 text-left text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-200">
+                            {diagnosingStream ? '正在诊断连接...' : '连接诊断结果'}
+                          </span>
+                          <div className="flex items-center space-x-2 shrink-0">
+                            {!diagnosingStream && (
+                              <button
+                                type="button"
+                                onClick={() => runStreamDiagnostic(false)}
+                                className="text-sky-400 hover:text-sky-300 transition cursor-pointer"
+                              >
+                                重新诊断
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleCopyDiagnostic}
+                              className="flex items-center space-x-1 text-slate-300 hover:text-white transition cursor-pointer"
+                            >
+                              {diagnosticCopied ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                  <span className="text-emerald-400">已复制</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>复制日志</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        {diagnosingStream && !diagnosticReport && (
+                          <div className="flex items-center space-x-2 text-slate-400">
+                            <div className="w-3.5 h-3.5 border-2 border-sky-400 border-t-transparent rounded-full animate-spin shrink-0" />
+                            <span>正在检查服务器连通性...</span>
+                          </div>
+                        )}
+
+                        {diagnosticReport && (
+                          <>
+                            <p
+                              className={`leading-relaxed ${
+                                diagnosticReport.reachable ? 'text-emerald-300' : 'text-amber-300'
+                              }`}
+                            >
+                              {diagnosticReport.summary}
+                            </p>
+                            <div className="space-y-1.5 max-h-36 overflow-y-auto custom-scrollbar font-mono text-[10px]">
+                              {diagnosticReport.hops.map((hop) => (
+                                <div
+                                  key={hop.hop}
+                                  className="p-1.5 rounded-lg bg-white/[0.03] border border-white/[0.06] space-y-0.5"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span
+                                      className={`font-semibold ${
+                                        hop.status && hop.status >= 200 && hop.status < 300
+                                          ? 'text-emerald-400'
+                                          : hop.status && hop.status >= 300 && hop.status < 400
+                                          ? 'text-sky-400'
+                                          : 'text-red-400'
+                                      }`}
+                                    >
+                                      Hop {hop.hop}: {hop.status ? `HTTP ${hop.status} ${hop.statusText || ''}` : '请求失败'}
+                                    </span>
+                                    {(hop.cfMitigated || hop.cfRay || hop.server) && (
+                                      <span className="text-slate-500 truncate">
+                                        {[
+                                          hop.server,
+                                          hop.cfMitigated ? `cf-mitigated=${hop.cfMitigated}` : null,
+                                          hop.cfRay ? `ray=${hop.cfRay}` : null,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ')}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-slate-400 truncate" title={hop.url}>
+                                    {hop.url}
+                                  </div>
+                                  {hop.location && (
+                                    <div className="text-sky-300/90 truncate" title={hop.location}>
+                                      → {hop.location}
+                                    </div>
+                                  )}
+                                  {hop.contentType && (
+                                    <div className="text-slate-400 truncate">
+                                      Content-Type: {hop.contentType}
+                                      {hop.contentRange ? ` · ${hop.contentRange}` : ''}
+                                    </div>
+                                  )}
+                                  {hop.error && <div className="text-red-300 break-all">{hop.error}</div>}
+                                  {hop.bodySnippet && (
+                                    <div className="text-amber-200/80 break-all line-clamp-2">
+                                      {hop.bodySnippet}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {engineType === 'mpv' && currentServer && (
+                      <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-2 text-left">
+                        <div className="flex items-center justify-between text-[11px] text-gray-400">
+                          <span>切换请求标识 (User-Agent) 重试</span>
+                          <button
+                            type="button"
+                            onClick={() => setIsServerUaModalOpen(true)}
+                            className="text-sky-400 hover:text-sky-300 transition cursor-pointer"
+                          >
+                            自定义
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {EMBY_USER_AGENT_PRESETS.map((preset) => {
+                            const isSelected = (currentServer.userAgent || '').trim() === preset.value;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => handleQuickSwitchUa(preset.value)}
+                                title={preset.value || DEFAULT_EMBY_USER_AGENT}
+                                className={`px-2 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-primary/20 border-primary/50 text-primary font-medium'
+                                    : 'bg-white/5 border-white/10 text-gray-300 hover:text-white hover:bg-white/10'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -4228,7 +4197,7 @@ export const PlayerPage: React.FC = () => {
                     className="flex-1 py-2.5 bg-[#1D1D1F] hover:bg-black text-white dark:bg-white dark:hover:bg-white/90 dark:text-[#1D1D1F] rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
                   >
                     <Zap className="w-3.5 h-3.5" />
-                    <span>一键切换至 MPV 硬解</span>
+                    <span>切换为原生播放器</span>
                   </button>
                   <button
                     onClick={() => handleRetryDirect()}
@@ -4246,14 +4215,14 @@ export const PlayerPage: React.FC = () => {
                       className="py-2.5 bg-[#1D1D1F] hover:bg-black text-white dark:bg-white dark:hover:bg-white/90 dark:text-[#1D1D1F] rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>重试原画直连</span>
+                      <span>重试</span>
                     </button>
                     <button
                       onClick={() => handleRetryDirect('direct')}
-                      className="py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
+                      className="py-2.5 bg-black/[0.06] hover:bg-black/[0.12] text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/20 dark:text-white rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
                     >
-                      <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>强制直连重试</span>
+                      <Wifi className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
+                      <span>直连重试</span>
                     </button>
                   </div>
 
@@ -4263,20 +4232,20 @@ export const PlayerPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => startRelayPlayback()}
-                          className="flex-1 py-2 px-3 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
+                          className="flex-1 py-2 px-3 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
                         >
                           <Zap className="w-3.5 h-3.5" />
-                          <span>使用内置中转播放</span>
+                          <span>尝试中转播放</span>
                         </button>
                       )}
                       {canRetryDirectStreamCandidate && directStreamCandidate && (
                         <button
                           type="button"
                           onClick={() => handleRetryWithUrl(directStreamCandidate)}
-                          className="flex-1 py-2 px-3 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
+                          className="flex-1 py-2 px-3 bg-sky-500/15 hover:bg-sky-500/25 text-sky-700 dark:text-sky-300 border border-sky-500/30 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
-                          <span>改用备用直连链路重试</span>
+                          <span>切换备用线路</span>
                         </button>
                       )}
                     </div>
@@ -4287,17 +4256,17 @@ export const PlayerPage: React.FC = () => {
               <div className="grid grid-cols-2 gap-2">
                 <button
                   onClick={() => setIsProxyModalOpen(true)}
-                  className="py-2 bg-white/5 hover:bg-white/15 text-sky-300 rounded-xl text-xs font-medium flex items-center justify-center space-x-1.5 transition cursor-pointer border border-white/10"
+                  className="py-2 bg-black/[0.04] hover:bg-black/[0.08] text-[#1D1D1F] dark:bg-white/5 dark:hover:bg-white/15 dark:text-sky-300 rounded-xl text-xs font-medium flex items-center justify-center space-x-1.5 transition cursor-pointer border border-black/[0.08] dark:border-white/10"
                 >
                   <Globe className="w-3.5 h-3.5" />
-                  <span>代理设置与测速</span>
+                  <span>网络与代理</span>
                 </button>
                 <button
                   onClick={handleBack}
-                  className="py-2 bg-white/5 hover:bg-white/15 text-gray-300 hover:text-white rounded-xl text-xs font-medium flex items-center justify-center space-x-1.5 transition cursor-pointer border border-white/10"
+                  className="py-2 bg-black/[0.04] hover:bg-black/[0.08] text-[#48484A] hover:text-[#1D1D1F] dark:bg-white/5 dark:hover:bg-white/15 dark:text-gray-300 dark:hover:text-white rounded-xl text-xs font-medium flex items-center justify-center space-x-1.5 transition cursor-pointer border border-black/[0.08] dark:border-white/10"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>返回详情页</span>
+                  <span>返回</span>
                 </button>
               </div>
             </div>

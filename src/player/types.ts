@@ -10,6 +10,7 @@ export type StreamProxyOverride = 'follow' | 'direct' | 'proxy';
 export interface ResolvedStreamProxyInfo {
   mode:
     | 'lan_bypass'
+    | 'server_direct'
     | 'direct'
     | 'system_http'
     | 'manual_http'
@@ -74,6 +75,7 @@ export interface PlayerLoadOptions {
   headers?: Record<string, string>;
   isLive?: boolean;
   proxyOverride?: StreamProxyOverride;
+  directPlayback?: boolean;
   bufferConfig?: BufferConfigOptions;
   preserveStreamTimestamps?: boolean;
 }

@@ -638,6 +638,17 @@ pub fn sync_runtime_proxy_config(config: RuntimeProxySyncPayload) -> Result<(), 
     Ok(())
 }
 
+fn matches_server_prefix(target: &str, prefix: &str) -> bool {
+    if let Some(rest) = target.strip_prefix(prefix) {
+        rest.is_empty()
+            || rest.starts_with('/')
+            || rest.starts_with('?')
+            || rest.starts_with('#')
+    } else {
+        false
+    }
+}
+
 /// 解析运行时图片/后端请求的真实代理与 User-Agent
 pub fn resolve_runtime_proxy_and_ua(target_url: &str) -> (Option<String>, String) {
     let normalized_target = target_url.trim().to_ascii_lowercase();
@@ -649,14 +660,14 @@ pub fn resolve_runtime_proxy_and_ua(target_url: &str) -> (Option<String>, String
     let ua = state
         .server_user_agents
         .iter()
-        .find(|(prefix, _)| normalized_target.starts_with(prefix))
+        .find(|(prefix, _)| matches_server_prefix(&normalized_target, prefix))
         .map(|(_, ua)| ua.clone())
         .unwrap_or_else(|| state.default_user_agent.clone());
 
     let (mode, manual_url) = state
         .server_proxies
         .iter()
-        .find(|(prefix, _)| normalized_target.starts_with(prefix))
+        .find(|(prefix, _)| matches_server_prefix(&normalized_target, prefix))
         .map(|(_, entry)| (entry.mode.as_str(), entry.manual_url.clone()))
         .unwrap_or((state.mode.as_str(), state.manual_url.clone()));
 

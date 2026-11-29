@@ -952,6 +952,7 @@ export const PlayerPage: React.FC = () => {
           userAgent: effectiveUserAgent,
           headers: streamHeaders,
           proxyOverride: proxyOverrideRef.current,
+          directPlayback: Boolean(liveServer?.directPlayback),
           preserveStreamTimestamps: preserveTimestamps,
           bufferConfig: {
             bufferDurationSeconds: prefs.bufferDurationSeconds,
@@ -1045,7 +1046,11 @@ export const PlayerPage: React.FC = () => {
         });
         const resolvedProxy = await resolveMpvProxyDetailed(
           targetStreamUrl,
-          proxyOverrideRef.current
+          proxyOverrideRef.current,
+          {
+            directPlayback: Boolean(liveServer?.directPlayback),
+            serverProxyConfig: liveServer?.proxyConfig,
+          }
         );
         const report = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
           request: {
@@ -2146,7 +2151,7 @@ export const PlayerPage: React.FC = () => {
             ? '正在切换直连模式重连...'
             : nextOverride === 'proxy'
             ? '正在切换代理通道重连...'
-            : '正按全局代理配置重连...',
+            : '正按默认网络配置重连...',
       });
     },
     [
@@ -2615,7 +2620,10 @@ export const PlayerPage: React.FC = () => {
         userAgent: liveServer.userAgent,
         serverUrl: liveServer.url,
       });
-      const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current);
+      const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current, {
+        directPlayback: Boolean(liveServer?.directPlayback),
+        serverProxyConfig: liveServer?.proxyConfig,
+      });
       const started = await invoke<{
         token: string;
         localUrl: string;
@@ -2760,7 +2768,10 @@ export const PlayerPage: React.FC = () => {
           userAgent: liveServer.userAgent,
           serverUrl: liveServer.url,
         });
-        const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current);
+        const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current, {
+          directPlayback: Boolean(liveServer?.directPlayback),
+          serverProxyConfig: liveServer?.proxyConfig,
+        });
         const report = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
           request: {
             url: target,
@@ -2817,7 +2828,11 @@ export const PlayerPage: React.FC = () => {
           for (const candidateUrl of candidates) {
             const candidateProxy = await resolveMpvProxyDetailed(
               candidateUrl,
-              proxyOverrideRef.current
+              proxyOverrideRef.current,
+              {
+                directPlayback: Boolean(liveServer?.directPlayback),
+                serverProxyConfig: liveServer?.proxyConfig,
+              }
             );
             const altReport = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
               request: {
@@ -2973,7 +2988,10 @@ export const PlayerPage: React.FC = () => {
             userAgent: liveServer.userAgent,
             serverUrl: liveServer.url,
           });
-          const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current);
+          const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current, {
+            directPlayback: Boolean(liveServer?.directPlayback),
+            serverProxyConfig: liveServer?.proxyConfig,
+          });
           const probed = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
             request: {
               url: target,

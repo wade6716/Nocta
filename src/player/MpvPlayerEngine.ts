@@ -33,8 +33,11 @@ import {
 } from './subtitleStyleUtils';
 import { DEFAULT_EMBY_USER_AGENT, MappedTrack } from '../api/embyClient';
 import {
+  getCurrentPlaybackProxyPolicy,
+  getGlobalProxyConfig,
   isLoopbackUrl,
   isTauriEnvironment,
+  ProxyConfig,
   resolveEffectiveProxyDetailed,
   shouldBypassProxy,
 } from '../api/http';
@@ -76,16 +79,30 @@ const OBSERVED_PROPERTIES = [
   ['demuxer-via-network', 'flag', 'none'],
 ] as const satisfies readonly MpvObservableProperty[];
 
+export interface ResolveMpvProxyOptions {
+  directPlayback?: boolean;
+  serverProxyConfig?: ProxyConfig;
+}
+
 export async function resolveMpvProxyDetailed(
   targetUrl?: string,
-  override: StreamProxyOverride = 'follow'
+  override: StreamProxyOverride = 'follow',
+  options?: ResolveMpvProxyOptions
 ): Promise<ResolvedStreamProxyInfo> {
   if (override === 'direct') {
     return { mode: 'direct', effectiveProxy: '', overrideMode: 'direct' };
   }
 
   try {
-    const detail = await resolveEffectiveProxyDetailed();
+    const policy = getCurrentPlaybackProxyPolicy();
+    const serverDirectPlayback = options?.directPlayback ?? Boolean(policy?.directPlayback);
+    if (override === 'follow' && serverDirectPlayback) {
+      return { mode: 'server_direct', effectiveProxy: '', overrideMode: 'follow' };
+    }
+
+    const baseProxyConfig =
+      options?.serverProxyConfig ?? policy?.proxyConfig ?? getGlobalProxyConfig();
+    const detail = await resolveEffectiveProxyDetailed(baseProxyConfig);
 
     if (override === 'follow' && Boolean(detail.url) && targetUrl && shouldBypassProxy(targetUrl, detail.bypass)) {
       return { mode: 'lan_bypass', effectiveProxy: '', overrideMode: 'follow' };
@@ -1040,7 +1057,8 @@ export class MpvPlayerEngine implements IPlayerEngine {
       const proxyTargetUrl = options.upstreamUrl || options.url;
       resolvedProxyInfo = await resolveMpvProxyDetailed(
         proxyTargetUrl,
-        options.proxyOverride ?? 'follow'
+        options.proxyOverride ?? 'follow',
+        { directPlayback: options.directPlayback }
       );
       const isInternalLocalRelay = Boolean(options.upstreamUrl && isLoopbackUrl(options.url));
       mpvEffectiveProxy = isInternalLocalRelay ? '' : resolvedProxyInfo.effectiveProxy;

@@ -228,6 +228,8 @@ export function mergeConfigData(local: NoctaConfigData, remote: NoctaConfigData)
         password: r.password || existing.password,
         accessToken: r.accessToken || existing.accessToken,
         userAgent: r.userAgent !== undefined ? r.userAgent : existing.userAgent,
+        directLibrary: r.directLibrary !== undefined ? r.directLibrary : existing.directLibrary,
+        directPlayback: r.directPlayback !== undefined ? r.directPlayback : existing.directPlayback,
         lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
       });
     } else {

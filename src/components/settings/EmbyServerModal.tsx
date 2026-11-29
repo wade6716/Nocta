@@ -17,9 +17,9 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import { InfoHint } from '../common/InfoHint';
-import { useAuthStore, SavedServer } from '../../stores/useAuthStore';
+import { useAuthStore, SavedServer, getServerLibraryProxyConfig } from '../../stores/useAuthStore';
 import { useMediaStore } from '../../stores/useMediaStore';
-import { ProxyConfig, ProxyType } from '../../api/http';
+import { ProxyConfig } from '../../api/http';
 import {
   testServerConnection,
   authenticateByName,
@@ -160,6 +160,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [userAgent, setUserAgent] = useState('');
+  const [directLibrary, setDirectLibrary] = useState(false);
+  const [directPlayback, setDirectPlayback] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -184,6 +186,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     setUsername('');
     setPassword('');
     setUserAgent('');
+    setDirectLibrary(false);
+    setDirectPlayback(false);
     setShowPassword(false);
     resetFormFeedback();
     setEditingId(null);
@@ -196,6 +200,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     setUsername(server.username);
     setPassword(server.password ?? '');
     setUserAgent(server.userAgent ?? '');
+    setDirectLibrary(Boolean(server.directLibrary));
+    setDirectPlayback(Boolean(server.directPlayback));
     setShowPassword(false);
     resetFormFeedback();
     setEditingId(server.id);
@@ -234,6 +240,11 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       return;
     }
 
+    const original = editingId ? servers.find((s) => s.id === editingId) : undefined;
+    const formProxy: ProxyConfig | undefined = directLibrary
+      ? { type: 'direct' }
+      : original?.proxyConfig;
+
     try {
       setTesting(true);
       setTestResult(null);
@@ -242,6 +253,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
         username,
         password,
         attemptAuth: !!username.trim(),
+        proxy: formProxy,
         userAgent: userAgent.trim() || undefined,
       });
       setTestResult(describeResult(result));
@@ -280,17 +292,26 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     const needReauth = !original || passwordChanged || cleanUser !== original.username || urlChanged;
 
     const cleanUserAgent = userAgent.trim() || undefined;
+    const formProxy: ProxyConfig | undefined = directLibrary
+      ? { type: 'direct' }
+      : original?.proxyConfig;
 
     try {
       setSaving(true);
       setNotice(null);
 
-      // 仅修改显示名称或自定义 UA：无需重新登录，直接原地落库
+      // 仅修改显示名称、自定义 UA 或直连选项：无需重新登录，直接原地落库
       if (original && !needReauth) {
+        const directLibChanged = Boolean(original.directLibrary) !== directLibrary;
         updateServer(original.id, {
           name: cleanName || original.name,
           userAgent: cleanUserAgent,
+          directLibrary,
+          directPlayback,
         });
+        if (directLibChanged && currentServerId === original.id) {
+          clearMediaCache();
+        }
         setIsEditing(false);
         setEditingId(null);
         setNotice({ tone: 'ok', text: `已保存「${cleanName || original.name}」配置。` });
@@ -303,6 +324,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
         username: cleanUser,
         password,
         attemptAuth: true,
+        proxy: formProxy,
         userAgent: cleanUserAgent,
       });
       const ok = isResultOk(result);
@@ -325,6 +347,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
             url: cleanUrl,
             password,
             userAgent: cleanUserAgent,
+            directLibrary,
+            directPlayback,
             userId: auth.User.Id,
             username: auth.User.Name,
             accessToken: auth.AccessToken,
@@ -342,6 +366,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
             url: cleanUrl,
             password,
             userAgent: cleanUserAgent,
+            directLibrary,
+            directPlayback,
             userId: auth.User.Id,
             username: auth.User.Name,
             accessToken: auth.AccessToken,
@@ -365,6 +391,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
           username: cleanUser,
           password,
           userAgent: cleanUserAgent,
+          directLibrary,
+          directPlayback,
           ...testMeta,
           // 地址变更后旧令牌已不可信，清空以便重新登录
           ...(urlChanged ? { userId: '', accessToken: '' } : {}),
@@ -382,6 +410,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
             username: cleanUser,
             password,
             userAgent: cleanUserAgent,
+            directLibrary,
+            directPlayback,
             userId: '',
             accessToken: '',
             ...testMeta,
@@ -414,6 +444,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
         password: server.password ?? '',
         // 未记住密码时只做连通性探测，避免用空密码误判为登录失败
         attemptAuth: server.password !== undefined,
+        proxy: getServerLibraryProxyConfig(server),
         userAgent: server.userAgent,
       });
       const ok = isResultOk(result);
@@ -543,7 +574,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                       >
                         <div className="flex items-center justify-between">
                           <div className="flex-1 min-w-0 pr-3">
-                            <div className="flex items-center space-x-2">
+                            <div className="flex items-center flex-wrap gap-1.5">
                               <span className="text-sm font-semibold text-white truncate">
                                 {s.name}
                               </span>
@@ -561,6 +592,16 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                               >
                                 {isTesting ? '正在测试' : status.label}
                               </span>
+                              {s.directLibrary && (
+                                <span className="px-2 py-0.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 text-emerald-400 text-[10px] font-medium flex-shrink-0">
+                                  媒体库直连
+                                </span>
+                              )}
+                              {s.directPlayback && (
+                                <span className="px-2 py-0.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 text-emerald-400 text-[10px] font-medium flex-shrink-0">
+                                  播放直连
+                                </span>
+                              )}
                             </div>
                             <div className="text-xs text-gray-400 truncate mt-0.5">
                               {s.username || '（未填写用户名）'} @ {s.url}
@@ -760,6 +801,69 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                       </button>
                     );
                   })}
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-0.5">
+                <label className="text-xs text-gray-300 font-medium flex items-center gap-1.5">
+                  <span>强制直连（不走代理）</span>
+                  <InfoHint
+                    align="left"
+                    content="开启后对应连接将跳过全局或系统代理，适合局域网或无需代理的服务器。"
+                  />
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-black/30 border border-white/10">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-medium text-gray-200 truncate">媒体库直连</span>
+                      <InfoHint
+                        align="left"
+                        content="浏览媒体库、搜索、加载海报封面与测试连接时不使用代理。"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={directLibrary}
+                      onClick={() => setDirectLibrary((v) => !v)}
+                      className={`relative w-10 h-5 flex-shrink-0 rounded-full transition cursor-pointer ${
+                        directLibrary ? 'bg-primary' : 'bg-white/15'
+                      }`}
+                      title="媒体库强制直连"
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                          directLibrary ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-black/30 border border-white/10">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-medium text-gray-200 truncate">视频播放直连</span>
+                      <InfoHint
+                        align="left"
+                        content="播放视频与预加载下一集时不使用代理。"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={directPlayback}
+                      onClick={() => setDirectPlayback((v) => !v)}
+                      className={`relative w-10 h-5 flex-shrink-0 rounded-full transition cursor-pointer ${
+                        directPlayback ? 'bg-primary' : 'bg-white/15'
+                      }`}
+                      title="视频播放强制直连"
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                          directPlayback ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
                 </div>
               </div>
 

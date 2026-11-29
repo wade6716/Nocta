@@ -84,6 +84,8 @@ function formatProxyLabel(info?: ResolvedStreamProxyInfo | null): string {
       return `SOCKS5 本地隧道代理 (${info.configuredProxy || info.effectiveProxy})`;
     case 'lan_bypass':
       return '系统跳过代理列表旁路直连';
+    case 'server_direct':
+      return '直连（服务器播放直连）';
     case 'socks5_fallback_direct':
       return `SOCKS5 已配置 (${info.configuredProxy}) · 视频流直连`;
     case 'direct':

@@ -54,6 +54,11 @@ function getProxyModeBadge(info: ResolvedStreamProxyInfo | null): {
         label: '手动代理',
         color: 'text-sky-300 bg-sky-500/15 border-sky-500/30',
       };
+    case 'server_direct':
+      return {
+        label: '服务器直连',
+        color: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30',
+      };
     case 'lan_bypass':
     case 'socks5_fallback_direct':
     case 'direct':
@@ -210,7 +215,7 @@ export const NetworkProxyPopover: React.FC<NetworkProxyPopoverProps> = ({
             <div className="grid grid-cols-3 gap-1.5">
               {(
                 [
-                  { id: 'follow', label: '跟随全局配置' },
+                  { id: 'follow', label: '跟随默认配置' },
                   { id: 'direct', label: '强制直连' },
                   { id: 'proxy', label: '强制走代理' },
                 ] as { id: StreamProxyOverride; label: string }[]

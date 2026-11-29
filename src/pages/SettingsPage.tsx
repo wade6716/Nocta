@@ -48,7 +48,7 @@ import {
   Moon,
   Monitor,
 } from 'lucide-react';
-import { useAuthStore, SavedServer } from '../stores/useAuthStore';
+import { useAuthStore, SavedServer, getServerLibraryProxyConfig } from '../stores/useAuthStore';
 import { useDanmuStore, DanmuServerEntry } from '../stores/useDanmuStore';
 import { usePlayerStore, DanmakuColorMode } from '../stores/usePlayerStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
@@ -167,6 +167,8 @@ export const SettingsPage: React.FC = () => {
   const [embyFormUser, setEmbyFormUser] = useState('');
   const [embyFormPass, setEmbyFormPass] = useState('');
   const [embyFormUserAgent, setEmbyFormUserAgent] = useState('');
+  const [embyFormDirectLibrary, setEmbyFormDirectLibrary] = useState(false);
+  const [embyFormDirectPlayback, setEmbyFormDirectPlayback] = useState(false);
   const [embyFormError, setEmbyFormError] = useState<string | null>(null);
   const [embyTesting, setEmbyTesting] = useState(false);
   const [showEmbyFormPass, setShowEmbyFormPass] = useState(false);
@@ -215,6 +217,9 @@ export const SettingsPage: React.FC = () => {
     const cleanUrl = normalizeServerUrl(embyFormUrl);
     const cleanUser = embyFormUser.trim();
     const cleanUa = embyFormUserAgent.trim() || undefined;
+    const formProxy = embyFormDirectLibrary
+      ? { type: 'direct' as const }
+      : editingEmbyServer?.proxyConfig;
 
     if (editingEmbyServer) {
       const urlChanged = normalizeServerUrl(editingEmbyServer.url) !== cleanUrl;
@@ -226,12 +231,18 @@ export const SettingsPage: React.FC = () => {
       const needReauth =
         !editingEmbyServer.accessToken || urlChanged || userChanged || passwordChanged;
 
-      // 仅修改显示名称或 User-Agent 时直接就地更新，不强制重新登录
+      // 仅修改显示名称、User-Agent 或直连选项时直接就地更新，不强制重新登录
       if (!needReauth) {
+        const directLibChanged = Boolean(editingEmbyServer.directLibrary) !== embyFormDirectLibrary;
         updateEmbyServer(editingEmbyServer.id, {
           name: embyFormName.trim() || editingEmbyServer.name || 'Emby Server',
           userAgent: cleanUa,
+          directLibrary: embyFormDirectLibrary,
+          directPlayback: embyFormDirectPlayback,
         });
+        if (directLibChanged && editingEmbyServer.id === currentServerId) {
+          clearMediaCache();
+        }
         setEmbyTesting(false);
         setIsAddingEmby(false);
         setEditingEmbyServer(null);
@@ -245,6 +256,7 @@ export const SettingsPage: React.FC = () => {
     try {
       authRes = await authenticateByName(cleanUrl, cleanUser, embyFormPass, {
         userAgent: cleanUa,
+        proxy: formProxy,
       });
     } catch (err: any) {
       console.warn('保存服务器时连通验证失败，但仍然记录', err);
@@ -258,6 +270,8 @@ export const SettingsPage: React.FC = () => {
         username: cleanUser,
         password: embyFormPass || editingEmbyServer.password,
         userAgent: cleanUa,
+        directLibrary: embyFormDirectLibrary,
+        directPlayback: embyFormDirectPlayback,
         userId: authRes?.User?.Id || editingEmbyServer.userId,
         accessToken: authRes?.AccessToken || editingEmbyServer.accessToken,
         lastTestOk: !!authRes,
@@ -278,6 +292,8 @@ export const SettingsPage: React.FC = () => {
         accessToken: authRes?.AccessToken || '',
         password: embyFormPass,
         userAgent: cleanUa,
+        directLibrary: embyFormDirectLibrary,
+        directPlayback: embyFormDirectPlayback,
         lastTestOk: !!authRes,
         lastLatencyMs: saveLatencyMs,
         lastTestError: authRes ? undefined : '连接或登录校验未通过',
@@ -300,7 +316,7 @@ export const SettingsPage: React.FC = () => {
     try {
       await testServerConnection(normalizeServerUrl(server.url), {
         userAgent: server.userAgent,
-        proxy: server.proxyConfig,
+        proxy: getServerLibraryProxyConfig(server),
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - startTime));
       updateEmbyServer(server.id, {
@@ -347,7 +363,9 @@ export const SettingsPage: React.FC = () => {
     const cleanUrl = normalizeServerUrl(rawUrl);
     const cleanUser = embyFormUser.trim();
     const cleanUa = embyFormUserAgent.trim() || undefined;
-    const proxyCfg = editingEmbyServer?.proxyConfig;
+    const proxyCfg = embyFormDirectLibrary
+      ? { type: 'direct' as const }
+      : editingEmbyServer?.proxyConfig;
 
     setEmbyTesting(true);
     setEmbyFormTestResult(null);
@@ -890,6 +908,8 @@ export const SettingsPage: React.FC = () => {
                         setEmbyFormUser('');
                         setEmbyFormPass('');
                         setEmbyFormUserAgent('');
+                        setEmbyFormDirectLibrary(false);
+                        setEmbyFormDirectPlayback(false);
                         setEmbyFormError(null);
                         setShowEmbyFormPass(false);
                         setEmbyFormTestResult(null);
@@ -1011,6 +1031,69 @@ export const SettingsPage: React.FC = () => {
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center gap-1.5 text-[11px] text-gray-400">
+                      <span>强制直连（不走代理）</span>
+                      <InfoHint
+                        align="left"
+                        content="开启后对应连接将跳过全局或系统代理，适合局域网或无需代理的服务器。"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/10">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-medium text-gray-200 truncate">媒体库直连</span>
+                          <InfoHint
+                            align="left"
+                            content="浏览媒体库、搜索、加载海报封面与测试连接时不使用代理。"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={embyFormDirectLibrary}
+                          onClick={() => setEmbyFormDirectLibrary((v) => !v)}
+                          className={`relative w-10 h-5 flex-shrink-0 rounded-full transition cursor-pointer ${
+                            embyFormDirectLibrary ? 'bg-primary' : 'bg-black/20 dark:bg-white/15'
+                          }`}
+                          title="媒体库强制直连"
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                              embyFormDirectLibrary ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/10">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-medium text-gray-200 truncate">视频播放直连</span>
+                          <InfoHint
+                            align="left"
+                            content="播放视频与预加载下一集时不使用代理。"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={embyFormDirectPlayback}
+                          onClick={() => setEmbyFormDirectPlayback((v) => !v)}
+                          className={`relative w-10 h-5 flex-shrink-0 rounded-full transition cursor-pointer ${
+                            embyFormDirectPlayback ? 'bg-primary' : 'bg-black/20 dark:bg-white/15'
+                          }`}
+                          title="视频播放强制直连"
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                              embyFormDirectPlayback ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -1222,6 +1305,8 @@ export const SettingsPage: React.FC = () => {
                               setEmbyFormUser(server.username);
                               setEmbyFormPass(server.password || '');
                               setEmbyFormUserAgent(server.userAgent || '');
+                              setEmbyFormDirectLibrary(Boolean(server.directLibrary));
+                              setEmbyFormDirectPlayback(Boolean(server.directPlayback));
                               setEmbyFormError(null);
                               setShowEmbyFormPass(false);
                               setEmbyFormTestResult(null);
@@ -1248,6 +1333,55 @@ export const SettingsPage: React.FC = () => {
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           )}
+                        </div>
+                      </div>
+
+                      <div className="mt-3 pt-2.5 border-t border-white/5 flex flex-wrap items-center gap-x-5 gap-y-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-gray-400">媒体库直连</span>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={Boolean(server.directLibrary)}
+                            onClick={() => {
+                              updateEmbyServer(server.id, { directLibrary: !server.directLibrary });
+                              if (isCurrent) {
+                                clearMediaCache();
+                              }
+                            }}
+                            className={`relative w-9 h-5 flex-shrink-0 rounded-full transition cursor-pointer ${
+                              server.directLibrary ? 'bg-primary' : 'bg-black/20 dark:bg-white/15'
+                            }`}
+                            title="切换该服务器媒体库强制直连（不走代理）"
+                          >
+                            <span
+                              className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                                server.directLibrary ? 'translate-x-4' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-gray-400">视频播放直连</span>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={Boolean(server.directPlayback)}
+                            onClick={() =>
+                              updateEmbyServer(server.id, { directPlayback: !server.directPlayback })
+                            }
+                            className={`relative w-9 h-5 flex-shrink-0 rounded-full transition cursor-pointer ${
+                              server.directPlayback ? 'bg-primary' : 'bg-black/20 dark:bg-white/15'
+                            }`}
+                            title="切换该服务器视频播放强制直连（不走代理）"
+                          >
+                            <span
+                              className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                                server.directPlayback ? 'translate-x-4' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
                         </div>
                       </div>
                     </div>

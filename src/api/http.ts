@@ -48,15 +48,25 @@ export function isTauriEnvironment(): boolean {
 }
 
 // 代理配置外部注入解耦机制，避免与 store 产生循环依赖
-let activeProxyGetter: (() => ProxyConfig | undefined) | null = null;
-let globalProxyGetter: (() => ProxyConfig | undefined) | null = null;
+export interface PlaybackProxyPolicy {
+  directPlayback?: boolean;
+  proxyConfig?: ProxyConfig;
+}
 
-export function registerProxyGetter(fn: () => ProxyConfig | undefined) {
+let activeProxyGetter: ((targetUrl?: string) => ProxyConfig | undefined) | null = null;
+let globalProxyGetter: (() => ProxyConfig | undefined) | null = null;
+let playbackProxyGetter: (() => PlaybackProxyPolicy | undefined) | null = null;
+
+export function registerProxyGetter(fn: (targetUrl?: string) => ProxyConfig | undefined) {
   activeProxyGetter = fn;
 }
 
 export function registerGlobalProxyGetter(fn: () => ProxyConfig | undefined) {
   globalProxyGetter = fn;
+}
+
+export function registerPlaybackProxyGetter(fn: () => PlaybackProxyPolicy | undefined) {
+  playbackProxyGetter = fn;
 }
 
 export function getGlobalProxyConfig(): ProxyConfig | undefined {
@@ -65,6 +75,10 @@ export function getGlobalProxyConfig(): ProxyConfig | undefined {
     : activeProxyGetter
     ? activeProxyGetter()
     : undefined;
+}
+
+export function getCurrentPlaybackProxyPolicy(): PlaybackProxyPolicy | undefined {
+  return playbackProxyGetter ? playbackProxyGetter() : undefined;
 }
 
 /**
@@ -376,12 +390,15 @@ export async function syncRuntimeProxyToRust(payload: RuntimeProxySyncPayload): 
   }
 }
 
-export async function resolveEffectiveProxyDetailed(config?: ProxyConfig): Promise<{
+export async function resolveEffectiveProxyDetailed(
+  config?: ProxyConfig,
+  targetUrl?: string
+): Promise<{
   url?: string;
   source: 'direct' | 'system' | 'manual';
   bypass?: string[];
 }> {
-  const targetConfig = config || (activeProxyGetter ? activeProxyGetter() : undefined);
+  const targetConfig = config || (activeProxyGetter ? activeProxyGetter(targetUrl) : undefined);
   if (!targetConfig) {
     return { source: 'direct' };
   }
@@ -410,8 +427,11 @@ export async function resolveEffectiveProxyDetailed(config?: ProxyConfig): Promi
  * 计算当前应该生效的代理 URL 字符串
  * @param config 若传入特定配置则优先解析，否则解析全局/当前活动配置
  */
-export async function resolveEffectiveProxy(config?: ProxyConfig): Promise<string | undefined> {
-  const detail = await resolveEffectiveProxyDetailed(config);
+export async function resolveEffectiveProxy(
+  config?: ProxyConfig,
+  targetUrl?: string
+): Promise<string | undefined> {
+  const detail = await resolveEffectiveProxyDetailed(config, targetUrl);
   return detail.url;
 }
 
@@ -435,13 +455,13 @@ export async function httpClient(
   init?: HttpRequestOptions
 ): Promise<Response> {
   if (isTauriEnvironment()) {
-    const proxyDetail = await resolveEffectiveProxyDetailed(init?.proxy);
     const targetUrlStr =
       typeof input === 'string'
         ? input
         : input instanceof URL
         ? input.toString()
         : input.url;
+    const proxyDetail = await resolveEffectiveProxyDetailed(init?.proxy, targetUrlStr);
     const bypassed =
       Boolean(proxyDetail.url) &&
       init?.respectSystemBypass !== false &&

@@ -14,6 +14,7 @@ import {
   formatProxyUrl,
   httpClient,
   registerGlobalProxyGetter,
+  registerPlaybackProxyGetter,
   registerProxyGetter,
   syncRuntimeProxyToRust,
 } from '../api/http';
@@ -31,6 +32,10 @@ export interface SavedServer {
   userAgent?: string;
   /** 服务器代理配置（若未设置则跟随全局代理） */
   proxyConfig?: ProxyConfig;
+  /** 媒体库强制直连（不走代理，作用于媒体库浏览、搜索、封面图片与连接测试） */
+  directLibrary?: boolean;
+  /** 视频播放强制直连（不走代理，作用于视频播放、中转、预加载与线路诊断） */
+  directPlayback?: boolean;
   /** 最近一次连接测试是否通过；undefined 表示尚未验证过 */
   lastTestOk?: boolean;
   /** 最近一次连接测试的延迟（ms） */
@@ -118,23 +123,92 @@ function loadInitialGlobalProxy(): ProxyConfig {
   }
 }
 
+export function getServerLibraryProxyConfig(
+  server?: Pick<SavedServer, 'directLibrary' | 'proxyConfig'> | null
+): ProxyConfig | undefined {
+  if (server?.directLibrary) {
+    return { type: 'direct' };
+  }
+  return server?.proxyConfig;
+}
+
+function matchesServerUrlPrefix(targetLower: string, serverPrefixLower: string): boolean {
+  if (!serverPrefixLower || !targetLower.startsWith(serverPrefixLower)) {
+    return false;
+  }
+  const nextChar = targetLower.charAt(serverPrefixLower.length);
+  return nextChar === '' || nextChar === '/' || nextChar === '?' || nextChar === '#';
+}
+
+function findMatchingServerByUrl(
+  servers: SavedServer[],
+  currentServerId: string | null,
+  targetUrl?: string
+): SavedServer | null {
+  if (!targetUrl) return null;
+  const targetLower = targetUrl.trim().toLowerCase();
+  if (!targetLower) return null;
+
+  const matches = servers
+    .map((server) => ({
+      server,
+      prefixLen: normalizeServerUrl(server.url).toLowerCase().length,
+    }))
+    .filter(({ server }) =>
+      matchesServerUrlPrefix(targetLower, normalizeServerUrl(server.url).toLowerCase())
+    );
+
+  if (matches.length === 0) return null;
+
+  matches.sort((a, b) => {
+    if (b.prefixLen !== a.prefixLen) return b.prefixLen - a.prefixLen;
+    const aCurrent = a.server.id === currentServerId ? 1 : 0;
+    const bCurrent = b.server.id === currentServerId ? 1 : 0;
+    if (bCurrent !== aCurrent) return bCurrent - aCurrent;
+    return (b.server.lastActive || 0) - (a.server.lastActive || 0);
+  });
+
+  return matches[0].server;
+}
+
 function buildAndSyncRuntimeProxy(
   globalProxyConfig: ProxyConfig,
-  servers: SavedServer[]
+  servers: SavedServer[],
+  currentServerId: string | null
 ) {
   const serverUserAgents: Record<string, string> = {};
   const serverProxies: Record<string, RuntimeServerProxyEntry> = {};
 
-  for (const s of servers) {
+  const orderedServers = [...servers].sort((a, b) => {
+    const aCurrent = a.id === currentServerId ? 1 : 0;
+    const bCurrent = b.id === currentServerId ? 1 : 0;
+    if (bCurrent !== aCurrent) return bCurrent - aCurrent;
+    return (b.lastActive || 0) - (a.lastActive || 0);
+  });
+
+  const seenUaKeys = new Set<string>();
+  const seenProxyKeys = new Set<string>();
+
+  for (const s of orderedServers) {
     const key = normalizeServerUrl(s.url);
     if (!key) continue;
-    const ua = s.userAgent?.trim();
-    if (ua) serverUserAgents[key] = ua;
-    if (s.proxyConfig) {
-      serverProxies[key] = {
-        mode: s.proxyConfig.type || 'system',
-        manualUrl: formatProxyUrl(s.proxyConfig),
-      };
+
+    if (!seenUaKeys.has(key)) {
+      seenUaKeys.add(key);
+      const ua = s.userAgent?.trim();
+      if (ua) serverUserAgents[key] = ua;
+    }
+
+    if (!seenProxyKeys.has(key)) {
+      seenProxyKeys.add(key);
+      if (s.directLibrary) {
+        serverProxies[key] = { mode: 'direct' };
+      } else if (s.proxyConfig) {
+        serverProxies[key] = {
+          mode: s.proxyConfig.type || 'system',
+          manualUrl: formatProxyUrl(s.proxyConfig),
+        };
+      }
     }
   }
 
@@ -155,7 +229,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
   const syncWithOptionalRevision = (bumpImage: boolean) => {
     const state = get();
-    buildAndSyncRuntimeProxy(state.globalProxyConfig, state.servers);
+    buildAndSyncRuntimeProxy(state.globalProxyConfig, state.servers, state.currentServerId);
     if (bumpImage) {
       const nextRev = bumpImageProxyRevision();
       set({ imageProxyRevision: nextRev });
@@ -373,6 +447,10 @@ export const useAuthStore = create<AuthState>((set, get) => {
                 password: imp.password || existing.password,
                 accessToken: imp.accessToken || existing.accessToken,
                 userAgent: imp.userAgent !== undefined ? imp.userAgent : existing.userAgent,
+                directLibrary:
+                  imp.directLibrary !== undefined ? imp.directLibrary : existing.directLibrary,
+                directPlayback:
+                  imp.directPlayback !== undefined ? imp.directPlayback : existing.directPlayback,
                 lastActive: Math.max(existing.lastActive || 0, imp.lastActive || 0),
               });
             } else {
@@ -418,18 +496,36 @@ export const useAuthStore = create<AuthState>((set, get) => {
 // 初始化后立即把当前全局代理与各服务器 UA 同步到 Rust（供 nocta-img 图片协议直接使用）
 {
   const initialState = useAuthStore.getState();
-  buildAndSyncRuntimeProxy(initialState.globalProxyConfig, initialState.servers);
+  buildAndSyncRuntimeProxy(
+    initialState.globalProxyConfig,
+    initialState.servers,
+    initialState.currentServerId
+  );
 }
 
-// 全局注册活动代理配置解析器，供 httpClient 和视频播放引擎自动提取
-registerProxyGetter(() => {
+// 全局注册活动代理配置解析器，供 httpClient 按目标服务器 URL 匹配媒体库代理策略
+registerProxyGetter((targetUrl?: string) => {
   const state = useAuthStore.getState();
-  const current = state.getCurrentServer();
-  return current?.proxyConfig || state.globalProxyConfig;
+  if (targetUrl) {
+    const matched = findMatchingServerByUrl(state.servers, state.currentServerId, targetUrl);
+    if (matched) {
+      return getServerLibraryProxyConfig(matched) || state.globalProxyConfig;
+    }
+  }
+  return state.globalProxyConfig;
 });
 
 // 全局注册纯全局代理配置解析器（供 WebDAV 等不隶属特定 Emby 服务器的同步服务使用）
 registerGlobalProxyGetter(() => useAuthStore.getState().globalProxyConfig);
+
+// 全局注册视频播放代理策略解析器（与媒体库强制直连完全解耦）
+registerPlaybackProxyGetter(() => {
+  const current = useAuthStore.getState().getCurrentServer();
+  return {
+    directPlayback: Boolean(current?.directPlayback),
+    proxyConfig: current?.proxyConfig,
+  };
+});
 
 // 全局注册自定义 User-Agent 解析器，按服务器 URL 精确匹配对应配置
 registerEmbyUserAgentGetter((serverUrl?: string) => {

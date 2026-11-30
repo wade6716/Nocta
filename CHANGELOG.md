@@ -2,6 +2,15 @@
 
 本文件记录 **Nocta · 诺塔** 各正式版本与里程碑的主要功能变更，并在发版时由 [generate-release-notes.mjs](scripts/generate-release-notes.mjs) 自动同步至 GitHub Release 说明与客户端内「检查更新」弹窗。
 
+## [v0.3.13] - 2026-11-30
+
+### ⚡ 性能优化
+- **消除 Windows 全局点击延迟与合成卡顿**：Windows 端默认关闭原生窗口毛玻璃（macOS 仍默认开启），手动开启时由高延迟 `Acrylic` 升级为硬件级 `Mica` 并对相同状态调用去重，彻底消除点击与拖动慢半拍的体感。
+- **消除滚动全树重渲染与强制回流**：将首页/详情页滚动进度从根组件状态剥离至独立 `rAF` 节流容器（仅顶栏订阅且改用固定轻模糊层 + GPU `opacity` 过渡）；为侧边栏、顶栏、保活主标签页补充 `React.memo` 与细粒度 Store 选择器；修复 `MediaRail` 反复重建 `ResizeObserver`、点击卡片同步写入 `homeScrollY`、详情页首载双倍 `setState` 及后台 `HeroCarousel` 空转问题。
+- **CSS 合成层瘦身与图片代理 IPC 节流**：移除亮色主题批量 `backdrop-filter` 与海报小徽章模糊，环境柔光过渡带改用 `160px` 低清采样图并补充 `decoding="async"` 与 `content-visibility: auto`；Rust `emby-hosts-observed` 事件增加 60 秒内存去重节流、前端域名收集增加 30 秒去重与空闲防抖写盘；收敛 `SettingsPage` 全部 Store 订阅并隔离域名计数徽章。
+
+---
+
 ## [v0.3.12] - 2026-11-29
 
 ### 🚀 新功能

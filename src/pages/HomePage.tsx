@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useShallow } from 'zustand/react/shallow';
 import { TriangleAlert } from 'lucide-react';
 import { useAuthStore, SavedServer } from '../stores/useAuthStore';
 import { useMediaStore } from '../stores/useMediaStore';
@@ -95,7 +96,7 @@ function getHomeScrollContainer(): HTMLElement | null {
   );
 }
 
-export const HomePage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
+export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive = true }) => {
   const navigate = useNavigate();
   const currentServer = useAuthStore((s) => s.getCurrentServer());
   // 订阅代理/UA 修订号，确保站内弹层修改代理后首页海报立即按新策略刷新
@@ -111,18 +112,34 @@ export const HomePage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) 
     playbackDirtyRevision,
     isLoaded,
     isRefreshing,
-    homeScrollY,
     cacheVersion,
     setMediaData,
     updateResumeAndRecent,
     setViewCounts,
     setRefreshing,
-    setHomeScrollY,
-  } = useMediaStore();
+  } = useMediaStore(
+    useShallow((s) => ({
+      serverId: s.serverId,
+      resumeItems: s.resumeItems,
+      nextUpItems: s.nextUpItems,
+      recentlyPlayedItems: s.recentlyPlayedItems,
+      views: s.views,
+      latestMap: s.latestMap,
+      playbackDirtyRevision: s.playbackDirtyRevision,
+      isLoaded: s.isLoaded,
+      isRefreshing: s.isRefreshing,
+      cacheVersion: s.cacheVersion,
+      setMediaData: s.setMediaData,
+      updateResumeAndRecent: s.updateResumeAndRecent,
+      setViewCounts: s.setViewCounts,
+      setRefreshing: s.setRefreshing,
+    }))
+  );
 
   const isCached = isLoaded && serverId === currentServer?.id;
   const [loading, setLoading] = useState(!isCached);
   const [startingPlayItemId, setStartingPlayItemId] = useState<string | null>(null);
+  const startingPlayRef = useRef(false);
   const startingSpotlightPlay = startingPlayItemId !== null;
   const [isDanmuModalOpen, setIsDanmuModalOpen] = useState(false);
   const [isServerModalOpen, setIsServerModalOpen] = useState(false);
@@ -304,83 +321,86 @@ export const HomePage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) 
     loadData(false);
   }, [isActive, playbackDirtyRevision, currentServer, loadData]);
 
-  // Restore scroll position when returning from video/detail pages
+  // Restore scroll position when returning from unmount
   useLayoutEffect(() => {
-    if (isCached && homeScrollY > 0) {
+    const savedY = useMediaStore.getState().homeScrollY;
+    if (isCached && savedY > 0) {
       const container = getHomeScrollContainer();
       if (container) {
-        container.scrollTop = homeScrollY;
+        container.scrollTop = savedY;
       }
       const frameId = requestAnimationFrame(() => {
         const el = getHomeScrollContainer();
-        if (el && Math.abs(el.scrollTop - homeScrollY) > 5) {
-          el.scrollTop = homeScrollY;
+        if (el && Math.abs(el.scrollTop - savedY) > 5) {
+          el.scrollTop = savedY;
         }
       });
       return () => cancelAnimationFrame(frameId);
     }
-  }, [isCached, homeScrollY]);
+  }, [isCached]);
 
-  // Save scroll position when navigating away or unmounting
+  // Save scroll position only when unmounting (KeepAliveTabPane handles tab switching via ref)
   useEffect(() => {
-    const saveCurrentScroll = () => {
-      if (!useMediaStore.getState().isLoaded) return;
+    return () => {
+      const mediaState = useMediaStore.getState();
+      if (!mediaState.isLoaded) return;
       const container = getHomeScrollContainer();
       if (container) {
-        setHomeScrollY(container.scrollTop);
+        mediaState.setHomeScrollY(container.scrollTop);
       }
     };
+  }, []);
 
-    return () => {
-      saveCurrentScroll();
-    };
-  }, [setHomeScrollY]);
-
-  const saveHomeScroll = useCallback(() => {
-    const container = getHomeScrollContainer();
-    if (container) {
-      setHomeScrollY(container.scrollTop);
-    }
-  }, [setHomeScrollY]);
-
-  const handleCardClick = (item: EmbyItem) => {
-    saveHomeScroll();
-    navigate(`/detail/${item.Id}`, { state: { previewItem: item } });
-  };
-
-  const handleSpotlightDetail = (item: EmbyItem) => {
-    saveHomeScroll();
-    const targetId = item.Type === 'Episode' && item.SeriesId ? item.SeriesId : item.Id;
-    navigate(
-      `/detail/${targetId}`,
-      targetId === item.Id ? { state: { previewItem: item } } : undefined
-    );
-  };
-
-  const handleSpotlightPlay = async (item: EmbyItem) => {
-    if (!currentServer || startingSpotlightPlay) return;
-    saveHomeScroll();
-    if (item.Type !== 'Movie' && item.Type !== 'Episode') {
+  const handleCardClick = useCallback(
+    (item: EmbyItem) => {
       navigate(`/detail/${item.Id}`, { state: { previewItem: item } });
-      return;
-    }
-    try {
-      setStartingPlayItemId(item.Id);
-      const engineType = usePlayerStore.getState().engineType;
-      const session = await fetchAndPreparePlaybackSession(
-        currentServer,
-        item.Id,
-        engineType,
-        item
+    },
+    [navigate]
+  );
+
+  const handleSpotlightDetail = useCallback(
+    (item: EmbyItem) => {
+      const targetId = item.Type === 'Episode' && item.SeriesId ? item.SeriesId : item.Id;
+      navigate(
+        `/detail/${targetId}`,
+        targetId === item.Id ? { state: { previewItem: item } } : undefined
       );
-      setPlaybackContext(session);
-      navigate(`/player/${item.Id}`);
-    } catch (err: any) {
-      alert(`无法起播: ${err?.message || '请检查服务器连接'}`);
-    } finally {
-      setStartingPlayItemId(null);
-    }
-  };
+    },
+    [navigate]
+  );
+
+  const handleSpotlightPlay = useCallback(
+    async (item: EmbyItem) => {
+      if (!currentServer || startingPlayRef.current) return;
+      if (item.Type !== 'Movie' && item.Type !== 'Episode') {
+        navigate(`/detail/${item.Id}`, { state: { previewItem: item } });
+        return;
+      }
+      startingPlayRef.current = true;
+      try {
+        setStartingPlayItemId(item.Id);
+        const engineType = usePlayerStore.getState().engineType;
+        const session = await fetchAndPreparePlaybackSession(
+          currentServer,
+          item.Id,
+          engineType,
+          item
+        );
+        setPlaybackContext(session);
+        navigate(`/player/${item.Id}`);
+      } catch (err: any) {
+        alert(`无法起播: ${err?.message || '请检查服务器连接'}`);
+      } finally {
+        startingPlayRef.current = false;
+        setStartingPlayItemId(null);
+      }
+    },
+    [currentServer, navigate, setPlaybackContext]
+  );
+
+  const handleManualRefresh = useCallback(() => {
+    loadData(true);
+  }, [loadData]);
 
   // 用于 Hero Spotlight 的精选候选计算
   const continueWatchingItems = useMemo(() => {
@@ -476,9 +496,10 @@ export const HomePage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) 
               serverUrl={currentServer.url}
               startingPlay={startingSpotlightPlay}
               isRefreshing={isRefreshing}
+              isActive={isActive}
               onPlay={handleSpotlightPlay}
               onDetail={handleSpotlightDetail}
-              onRefresh={() => loadData(true)}
+              onRefresh={handleManualRefresh}
             />
           )}
 
@@ -542,11 +563,11 @@ export const HomePage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) 
                   <div
                     key={v.Id}
                     id={`view-${v.Id}`}
-                    className={
+                    className={`cv-auto-rail ${
                       showDivider
                         ? 'pt-9 border-t border-black/[0.06] dark:border-white/[0.07]'
                         : ''
-                    }
+                    }`}
                   >
                     <MediaRail
                       title={v.Name}
@@ -593,6 +614,6 @@ export const HomePage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) 
       />
     </div>
   );
-};
+});
 
 export default HomePage;

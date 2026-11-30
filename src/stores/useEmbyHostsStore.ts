@@ -4,6 +4,7 @@ import {
   DEFAULT_EMBY_HOST_COLLECTOR_SETTINGS,
   type EmbyHostCategory,
   type EmbyHostCollectorSettings,
+  extractHostFromUrl,
   extractRootDomain,
   mergeCollectedHostLists,
   normalizeEmbyServerSyncKey,
@@ -81,7 +82,19 @@ function loadPersistedState(): PersistedEmbyHostsPayload {
 }
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingIdleHandle: number | null = null;
 let pendingPayload: PersistedEmbyHostsPayload | null = null;
+
+const RECORD_THROTTLE_MS = 30_000;
+const RECORD_THROTTLE_MAX_ENTRIES = 512;
+const recentRecordTimestamps = new Map<string, number>();
+
+function flushPendingPersist() {
+  if (pendingPayload) {
+    writeNow(pendingPayload);
+    pendingPayload = null;
+  }
+}
 
 function writeNow(payload: PersistedEmbyHostsPayload) {
   try {
@@ -94,19 +107,55 @@ function writeNow(payload: PersistedEmbyHostsPayload) {
 function schedulePersist(payload: PersistedEmbyHostsPayload) {
   pendingPayload = payload;
   if (persistTimer) clearTimeout(persistTimer);
+  if (
+    pendingIdleHandle !== null &&
+    typeof window !== 'undefined' &&
+    typeof (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback ===
+      'function'
+  ) {
+    (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(
+      pendingIdleHandle
+    );
+    pendingIdleHandle = null;
+  }
+
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    if (pendingPayload) {
-      writeNow(pendingPayload);
-      pendingPayload = null;
+    const win =
+      typeof window !== 'undefined'
+        ? (window as Window & {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+          })
+        : null;
+    if (win && typeof win.requestIdleCallback === 'function') {
+      pendingIdleHandle = win.requestIdleCallback(
+        () => {
+          pendingIdleHandle = null;
+          flushPendingPersist();
+        },
+        { timeout: 2000 }
+      );
+    } else {
+      flushPendingPersist();
     }
-  }, 500);
+  }, 1500);
 }
 
 function persistImmediate(payload: PersistedEmbyHostsPayload) {
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
+  }
+  if (
+    pendingIdleHandle !== null &&
+    typeof window !== 'undefined' &&
+    typeof (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback ===
+      'function'
+  ) {
+    (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(
+      pendingIdleHandle
+    );
+    pendingIdleHandle = null;
   }
   pendingPayload = null;
   writeNow(payload);
@@ -132,7 +181,29 @@ export const useEmbyHostsStore = create<EmbyHostsState>((set, get) => ({
     if (!state.settings.enabled) return;
 
     const current = state.hostsByServerId[serverId] || [];
-    const updated = upsertCollectedHost(current, rawUrl, category);
+    const info = extractHostFromUrl(rawUrl);
+    if (!info) return;
+
+    const throttleKey = `${serverId}::${info.host}::${info.port}::${category}`;
+    const now = Date.now();
+    const lastRecorded = recentRecordTimestamps.get(throttleKey);
+    if (lastRecorded !== undefined && now - lastRecorded < RECORD_THROTTLE_MS) {
+      const existing = current.find((item) => item.host === info.host);
+      if (
+        existing &&
+        existing.categories.includes(category) &&
+        existing.ports.includes(info.port)
+      ) {
+        return;
+      }
+    }
+
+    if (recentRecordTimestamps.size >= RECORD_THROTTLE_MAX_ENTRIES) {
+      recentRecordTimestamps.clear();
+    }
+    recentRecordTimestamps.set(throttleKey, now);
+
+    const updated = upsertCollectedHost(current, rawUrl, category, now);
     if (updated === current) return;
 
     const nextHosts = { ...state.hostsByServerId, [serverId]: updated };

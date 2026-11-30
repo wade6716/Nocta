@@ -22,6 +22,7 @@ interface HeroCarouselProps {
   serverUrl: string;
   startingPlay: boolean;
   isRefreshing: boolean;
+  isActive?: boolean;
   onPlay: (item: EmbyItem) => void;
   onDetail: (item: EmbyItem) => void;
   onRefresh: () => void;
@@ -37,11 +38,12 @@ function formatRuntimeLabel(ticks?: number): string | null {
   return m > 0 ? `${h}小时${m}分` : `${h}小时`;
 }
 
-export const HeroCarousel: React.FC<HeroCarouselProps> = ({
+export const HeroCarousel: React.FC<HeroCarouselProps> = React.memo(({
   items,
   serverUrl,
   startingPlay,
   isRefreshing,
+  isActive = true,
   onPlay,
   onDetail,
   onRefresh,
@@ -56,14 +58,14 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = ({
     }
   }, [items.length, activeIndex]);
 
-  // 自动轮播（鼠标悬停时暂停）
+  // 自动轮播（鼠标悬停或页面切入后台时暂停）
   useEffect(() => {
-    if (items.length <= 1 || isPaused) return;
+    if (!isActive || items.length <= 1 || isPaused) return;
     const timer = window.setInterval(() => {
       setActiveIndex((prev) => (prev + 1) % items.length);
     }, 8000);
     return () => window.clearInterval(timer);
-  }, [items.length, isPaused]);
+  }, [isActive, items.length, isPaused]);
 
   const currentItem = items[activeIndex] || items[0];
 
@@ -73,6 +75,16 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = ({
       maxWidth: 1920,
       quality: 90,
       mode: 'hero',
+      allowPrimaryFallback: true,
+    });
+  }, [currentItem, serverUrl]);
+
+  const ambientGlowUrl = useMemo(() => {
+    if (!currentItem || !serverUrl) return '';
+    return resolveItemBackdropUrl(serverUrl, currentItem, {
+      maxWidth: 160,
+      quality: 50,
+      mode: 'card',
       allowPrimaryFallback: true,
     });
   }, [currentItem, serverUrl]);
@@ -159,8 +171,8 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = ({
 
   return (
     <div className="relative w-full">
-      {/* 动态剧照环境色柔光过渡带：将银幕光影自然羽化进纯白/影院黑画廊 */}
-      {backdropUrl && (
+      {/* 动态剧照环境色柔光过渡带：使用 160px 低清采样图减少 99% 模糊像素开销 */}
+      {ambientGlowUrl && (
         <div
           aria-hidden="true"
           className="pointer-events-none absolute -bottom-20 inset-x-0 h-32 overflow-hidden z-0"
@@ -170,9 +182,10 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = ({
           }}
         >
           <img
-            src={backdropUrl}
+            src={ambientGlowUrl}
             alt=""
-            className="w-full h-full object-cover object-bottom scale-110 blur-[48px] saturate-150 opacity-[0.22] dark:opacity-[0.35]"
+            decoding="async"
+            className="w-full h-full object-cover object-bottom scale-110 blur-2xl saturate-150 opacity-[0.22] dark:opacity-[0.35]"
           />
         </div>
       )}
@@ -189,6 +202,7 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = ({
             key={backdropUrl}
             src={backdropUrl}
             alt={displayTitle}
+            decoding="async"
             onError={(e) => {
               const target = e.currentTarget;
               const step = target.dataset.fallbackStep;
@@ -397,7 +411,7 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = ({
                   {active && (
                     <span
                       key={`${activeIndex}-${items.length}`}
-                      style={{ animationPlayState: isPaused ? 'paused' : 'running' }}
+                      style={{ animationPlayState: isPaused || !isActive ? 'paused' : 'running' }}
                       className="absolute inset-0 rounded-full bg-white animate-hero-pill-progress"
                     />
                   )}
@@ -409,6 +423,6 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = ({
       </section>
     </div>
   );
-};
+});
 
 export default HeroCarousel;

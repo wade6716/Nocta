@@ -113,14 +113,14 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
   return (
     <div
       onClick={() => onClick(item)}
-      className="group relative flex flex-col cursor-pointer transition-transform duration-300 ease-out hover:-translate-y-0.5 select-none"
+      className="group relative flex flex-col cursor-pointer transition-transform duration-150 ease-out hover:-translate-y-0.5 active:scale-[0.98] select-none"
     >
-      {/* Poster Image Container (Apple TV+ 双层物理投影 + Specular Sheen + 内嵌浮起进度轨) */}
+      {/* Poster Image Container */}
       <div
-        className={`preserve-dark relative w-full overflow-hidden rounded-[14px] bg-[#E5E5EA] dark:bg-[#1C1C1E] ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.09] transition-all duration-300 ${
+        className={`preserve-dark relative w-full overflow-hidden rounded-[14px] bg-[#E5E5EA] dark:bg-[#1C1C1E] ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.09] transition-shadow duration-200 ${
           isBackdrop
-            ? 'aspect-video shadow-[0_2px_8px_rgba(0,0,0,0.06),0_12px_28px_-8px_rgba(0,0,0,0.14)] group-hover:shadow-[0_4px_12px_rgba(0,0,0,0.08),0_20px_38px_-10px_rgba(0,0,0,0.24)] dark:shadow-[0_8px_24px_rgba(0,0,0,0.45)] dark:group-hover:shadow-[0_16px_38px_rgba(0,0,0,0.68)]'
-            : 'aspect-[2/3] shadow-[0_2px_8px_rgba(0,0,0,0.06),0_12px_28px_-8px_rgba(0,0,0,0.15)] group-hover:shadow-[0_4px_12px_rgba(0,0,0,0.08),0_20px_38px_-10px_rgba(0,0,0,0.24)] dark:shadow-[0_8px_24px_rgba(0,0,0,0.45)] dark:group-hover:shadow-[0_16px_38px_rgba(0,0,0,0.68)]'
+            ? 'aspect-video shadow-[0_4px_16px_rgba(0,0,0,0.08)] group-hover:shadow-[0_12px_28px_rgba(0,0,0,0.16)] dark:shadow-[0_8px_20px_rgba(0,0,0,0.45)] dark:group-hover:shadow-[0_14px_30px_rgba(0,0,0,0.65)]'
+            : 'aspect-[2/3] shadow-[0_4px_16px_rgba(0,0,0,0.08)] group-hover:shadow-[0_12px_28px_rgba(0,0,0,0.16)] dark:shadow-[0_8px_20px_rgba(0,0,0,0.45)] dark:group-hover:shadow-[0_14px_30px_rgba(0,0,0,0.65)]'
         }`}
       >
         {/* Loading skeleton */}
@@ -134,8 +134,9 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
             src={imageUrl}
             alt={item.Name}
             loading="lazy"
+            decoding="async"
             onLoad={() => setIsImageLoaded(true)}
-            className={`w-full h-full object-cover transition-all duration-300 ease-out group-hover:scale-[1.03] ${
+            className={`w-full h-full object-cover transition-[transform,opacity] duration-200 ease-out group-hover:scale-[1.03] ${
               isImageLoaded ? 'opacity-100' : 'opacity-0'
             }`}
             onError={(e) => {
@@ -248,7 +249,7 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
 
         {/* 跨服搜索来源微标（极简黑白半透） */}
         {(serverBadge || item.ServerName) && (
-          <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/90 flex items-center space-x-1 max-w-[110px] z-10">
+          <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-black/70 text-[10px] font-medium text-white/90 flex items-center space-x-1 max-w-[110px] z-10">
             <Server className="w-2.5 h-2.5 flex-shrink-0 text-white/80" />
             <span className="truncate">{serverBadge || item.ServerName}</span>
           </div>
@@ -256,12 +257,12 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
 
         {/* 右上角仅保留显式来源标签或低调已看小勾 */}
         {badge ? (
-          <div className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/90 z-10">
+          <div className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-black/70 text-[10px] font-medium text-white/90 z-10">
             {badge}
           </div>
         ) : isPlayed ? (
           <div
-            className="absolute top-2 right-2 w-5 h-5 rounded-full bg-black/55 backdrop-blur-md text-white flex items-center justify-center z-10"
+            className="absolute top-2 right-2 w-5 h-5 rounded-full bg-black/70 text-white flex items-center justify-center z-10"
             title="已观看"
           >
             <Check className="w-3 h-3 stroke-[2.5]" />

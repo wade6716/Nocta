@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Routes, Route, useLocation, useNavigate } from 'react-router-dom';
 import { TitleBar } from './components/layout/TitleBar';
 import { Sidebar } from './components/layout/Sidebar';
@@ -29,6 +29,10 @@ import { useUpdaterStore } from './stores/useUpdaterStore';
 import { useMusicPlayerStore } from './stores/useMusicPlayerStore';
 import { useEmbyHostsStore } from './stores/useEmbyHostsStore';
 import { useThemeStore } from './stores/useThemeStore';
+import {
+  scheduleHeroScrollProgress,
+  setHeroScrollProgressImmediate,
+} from './stores/useShellScrollStore';
 import { isTauriEnvironment, registerHttpResponseObserver } from './api/http';
 import { type EmbyHostCategory } from './services/embyHostCollector';
 import { listen } from '@tauri-apps/api/event';
@@ -40,7 +44,7 @@ const KeepAliveTabPane: React.FC<{
   className?: string;
   onScrollTopChange?: (scrollTop: number) => void;
   children: React.ReactNode;
-}> = ({ id, active, className = '', onScrollTopChange, children }) => {
+}> = React.memo(({ id, active, className = '', onScrollTopChange, children }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef(0);
 
@@ -71,7 +75,7 @@ const KeepAliveTabPane: React.FC<{
       {children}
     </div>
   );
-};
+});
 
 export const App: React.FC = () => {
   const location = useLocation();
@@ -99,7 +103,7 @@ export const App: React.FC = () => {
     }
   });
 
-  const handleToggleSidebar = () => {
+  const handleToggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
       try {
@@ -109,7 +113,7 @@ export const App: React.FC = () => {
       }
       return next;
     });
-  };
+  }, []);
 
   const isHomeTab = location.pathname === '/';
   const isContinueTab = location.pathname === '/continue-watching';
@@ -337,16 +341,9 @@ export const App: React.FC = () => {
 
   const showMusicDock = hasMusicTrack && !isPlayerPage && !isLoginPage;
   const isDetailPage = location.pathname.startsWith('/detail/');
-  const [homeScrollTop, setHomeScrollTop] = useState(0);
-  const [detailScrollTop, setDetailScrollTop] = useState(0);
+  const homeScrollTopRef = useRef(0);
+  const detailScrollTopRef = useRef(0);
   const detailScrollRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    setDetailScrollTop(0);
-    if (detailScrollRef.current) {
-      detailScrollRef.current.scrollTop = 0;
-    }
-  }, [location.pathname]);
 
   const hasHomeSpotlight = useMediaStore((s) => {
     if (s.resumeItems.length > 0 || s.nextUpItems.length > 0 || s.recentlyPlayedItems.length > 0) {
@@ -356,10 +353,29 @@ export const App: React.FC = () => {
   });
 
   const isHeroRoute = (isHomeTab && serversCount > 0 && hasHomeSpotlight) || isDetailPage;
-  const activeHeroScrollTop = isHomeTab ? homeScrollTop : detailScrollTop;
-  const heroScrollProgress = isHeroRoute
-    ? Math.min(1, Math.max(0, activeHeroScrollTop / 200))
-    : 1;
+  const isHeroRouteRef = useRef(isHeroRoute);
+  const isHomeTabRef = useRef(isHomeTab);
+  isHeroRouteRef.current = isHeroRoute;
+  isHomeTabRef.current = isHomeTab;
+
+  useEffect(() => {
+    detailScrollTopRef.current = 0;
+    if (detailScrollRef.current) {
+      detailScrollRef.current.scrollTop = 0;
+    }
+  }, [location.pathname]);
+
+  useEffect(() => {
+    const activeTop = isHomeTab ? homeScrollTopRef.current : detailScrollTopRef.current;
+    setHeroScrollProgressImmediate(activeTop, isHeroRoute);
+  }, [isHeroRoute, isHomeTab, isDetailPage, location.pathname]);
+
+  const handleHomeScrollTopChange = useCallback((top: number) => {
+    homeScrollTopRef.current = top;
+    if (isHomeTabRef.current) {
+      scheduleHeroScrollProgress(top, isHeroRouteRef.current);
+    }
+  }, []);
 
   return (
     <ErrorBoundary fallbackTitle="应用发生意外错误">
@@ -377,7 +393,6 @@ export const App: React.FC = () => {
             title="Nocta · 诺塔"
             sidebarCollapsed={sidebarCollapsed}
             onToggleSidebar={handleToggleSidebar}
-            scrollProgress={heroScrollProgress}
           />
         )}
 
@@ -402,7 +417,7 @@ export const App: React.FC = () => {
                     <KeepAliveTabPane
                       id="home-scroll-container"
                       active={isHomeTab}
-                      onScrollTopChange={setHomeScrollTop}
+                      onScrollTopChange={handleHomeScrollTopChange}
                     >
                       <HomePage isActive={isHomeTab} />
                     </KeepAliveTabPane>
@@ -441,7 +456,9 @@ export const App: React.FC = () => {
                 ref={detailScrollRef}
                 onScroll={(e) => {
                   if (isDetailPage) {
-                    setDetailScrollTop(e.currentTarget.scrollTop);
+                    const top = e.currentTarget.scrollTop;
+                    detailScrollTopRef.current = top;
+                    scheduleHeroScrollProgress(top, true);
                   }
                 }}
                 className={

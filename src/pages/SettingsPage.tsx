@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowLeft,
   Server,
@@ -97,6 +98,11 @@ import { ReleaseNotesContent } from '../components/common/UpdateBannerModal';
 
 type TabKey = 'appearance' | 'servers' | 'danmu' | 'danmaku_pref' | 'playback' | 'network' | 'sync' | 'about';
 
+const ServerHostsCount: React.FC<{ serverId: string }> = React.memo(({ serverId }) => {
+  const count = useEmbyHostsStore((s) => (s.hostsByServerId[serverId] || []).length);
+  return <span>{count}</span>;
+});
+
 export const SettingsPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -125,12 +131,42 @@ export const SettingsPage: React.FC = () => {
     globalProxyConfig,
     updateGlobalProxyConfig,
     testProxyConnection,
-  } = useAuthStore();
+  } = useAuthStore(
+    useShallow((s) => ({
+      servers: s.servers,
+      currentServerId: s.currentServerId,
+      addOrUpdateServer: s.addOrUpdateServer,
+      updateServer: s.updateServer,
+      removeServer: s.removeServer,
+      globalProxyConfig: s.globalProxyConfig,
+      updateGlobalProxyConfig: s.updateGlobalProxyConfig,
+      testProxyConnection: s.testProxyConnection,
+    }))
+  );
 
   const clearMediaCache = useMediaStore((s) => s.clearMediaCache);
-  const hostsByServerId = useEmbyHostsStore((s) => s.hostsByServerId);
   const [hostsModalServer, setHostsModalServer] = useState<SavedServer | null>(null);
-  const updater = useUpdaterStore();
+  const updater = useUpdaterStore(
+    useShallow((s) => ({
+      autoCheckOnStartup: s.autoCheckOnStartup,
+      channel: s.channel,
+      checkForUpdates: s.checkForUpdates,
+      clearIgnoredVersion: s.clearIgnoredVersion,
+      error: s.error,
+      ignoredVersion: s.ignoredVersion,
+      installUpdate: s.installUpdate,
+      lastCheckedAt: s.lastCheckedAt,
+      mirrorPrefix: s.mirrorPrefix,
+      platformTarget: s.platformTarget,
+      progress: s.progress,
+      relaunchToApply: s.relaunchToApply,
+      runtimeVersion: s.runtimeVersion,
+      setDetailsModalOpen: s.setDetailsModalOpen,
+      status: s.status,
+      updateInfo: s.updateInfo,
+      updatePreferences: s.updatePreferences,
+    }))
+  );
   const hasPendingUpdateBadge = useUpdaterStore(hasUnignoredUpdate);
   const themeMode = useThemeStore((s) => s.mode);
   const resolvedTheme = useThemeStore((s) => s.resolvedTheme);
@@ -146,7 +182,17 @@ export const SettingsPage: React.FC = () => {
     removeServer: removeDanmuServer,
     setActiveServer: setActiveDanmuServer,
     testServerConnection: testDanmuServer,
-  } = useDanmuStore();
+  } = useDanmuStore(
+    useShallow((s) => ({
+      servers: s.servers,
+      activeServerId: s.activeServerId,
+      addServer: s.addServer,
+      updateServer: s.updateServer,
+      removeServer: s.removeServer,
+      setActiveServer: s.setActiveServer,
+      testServerConnection: s.testServerConnection,
+    }))
+  );
 
   const {
     danmakuSettings,
@@ -157,7 +203,18 @@ export const SettingsPage: React.FC = () => {
     updateSkipSettings,
     playerPreferences,
     updatePlayerPreferences,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      danmakuSettings: s.danmakuSettings,
+      updateDanmakuSettings: s.updateDanmakuSettings,
+      engineType: s.engineType,
+      setEngineType: s.setEngineType,
+      skipSettings: s.skipSettings,
+      updateSkipSettings: s.updateSkipSettings,
+      playerPreferences: s.playerPreferences,
+      updatePlayerPreferences: s.updatePlayerPreferences,
+    }))
+  );
 
   // Emby 编辑/新增状态
   const [editingEmbyServer, setEditingEmbyServer] = useState<SavedServer | null>(null);
@@ -521,7 +578,27 @@ export const SettingsPage: React.FC = () => {
   };
 
   // 导出导入与多端同步状态
-  const syncStore = useSyncStore();
+  const syncStore = useSyncStore(
+    useShallow((s) => ({
+      autoSyncOnStartup: s.autoSyncOnStartup,
+      enabled: s.enabled,
+      encryptionPassphrase: s.encryptionPassphrase,
+      isSyncing: s.isSyncing,
+      lastSyncMessage: s.lastSyncMessage,
+      lastSyncStatus: s.lastSyncStatus,
+      lastSyncTime: s.lastSyncTime,
+      provider: s.provider,
+      s3: s.s3,
+      smb: s.smb,
+      syncNow: s.syncNow,
+      testConnection: s.testConnection,
+      updateS3Config: s.updateS3Config,
+      updateSmbConfig: s.updateSmbConfig,
+      updateSyncConfig: s.updateSyncConfig,
+      updateWebDavConfig: s.updateWebDavConfig,
+      webdav: s.webdav,
+    }))
+  );
   const [exportIncludeSecrets, setExportIncludeSecrets] = useState(true);
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [exporting, setExporting] = useState(false);
@@ -849,7 +926,7 @@ export const SettingsPage: React.FC = () => {
                     <span>窗口透明毛玻璃</span>
                   </div>
                   <p className="text-xs text-gray-400 leading-relaxed">
-                    让侧边栏与顶栏柔和透出桌面背景（播放视频时自动关闭）
+                    macOS 透出桌面背景，Windows 11 使用云母材质；关闭可获得最高界面响应速度，播放视频时自动关闭
                   </p>
                 </div>
 
@@ -1280,7 +1357,7 @@ export const SettingsPage: React.FC = () => {
                             title="查看已收集域名与生成代理分流规则"
                           >
                             <Globe className="w-3.5 h-3.5" />
-                            <span>{(hostsByServerId[server.id] || []).length}</span>
+                            <ServerHostsCount serverId={server.id} />
                           </button>
 
                           <button

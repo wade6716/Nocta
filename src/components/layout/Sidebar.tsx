@@ -24,13 +24,15 @@ interface SidebarProps {
   onToggleCollapse?: () => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed }) => {
+export const Sidebar: React.FC<SidebarProps> = React.memo(({ collapsed: controlledCollapsed }) => {
   const location = useLocation();
   const navigate = useNavigate();
 
   const isCollapsed = Boolean(controlledCollapsed);
 
-  const { views, musicViews, viewCounts } = useMediaStore();
+  const views = useMediaStore((s) => s.views);
+  const musicViews = useMediaStore((s) => s.musicViews);
+  const viewCounts = useMediaStore((s) => s.viewCounts);
   const currentServer = useAuthStore((s) => s.getCurrentServer());
   const hasUpdate = useUpdaterStore(hasUnignoredUpdate);
   const activeSpace = useMusicPlayerStore((s) => s.activeSpace);
@@ -103,7 +105,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed
                 <div className="space-y-0.5">
                   <button
                     onClick={() => handleNavClick('/')}
-                    className={`w-full h-9 px-3 gap-3 rounded-xl flex items-center text-sm transition-all cursor-pointer relative group ${
+                    className={`w-full h-9 px-3 gap-3 rounded-xl flex items-center text-sm transition-colors duration-100 active:scale-[0.98] cursor-pointer relative group ${
                       currentPath === '/'
                         ? 'glass-sidebar-active text-[#1D1D1F] dark:text-white font-semibold'
                         : 'text-[#515154] dark:text-white/65 hover:text-[#1D1D1F] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
@@ -116,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed
 
                   <button
                     onClick={() => handleNavClick('/continue-watching')}
-                    className={`w-full h-9 px-3 gap-3 rounded-xl flex items-center text-sm transition-all cursor-pointer relative group ${
+                    className={`w-full h-9 px-3 gap-3 rounded-xl flex items-center text-sm transition-colors duration-100 active:scale-[0.98] cursor-pointer relative group ${
                       currentPath === '/continue-watching'
                         ? 'glass-sidebar-active text-[#1D1D1F] dark:text-white font-semibold'
                         : 'text-[#515154] dark:text-white/65 hover:text-[#1D1D1F] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
@@ -145,7 +147,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed
                         <button
                           key={v.Id}
                           onClick={() => navigate(targetPath)}
-                          className={`w-full h-9 px-3 rounded-xl flex items-center justify-between text-sm transition-all cursor-pointer relative group ${
+                          className={`w-full h-9 px-3 rounded-xl flex items-center justify-between text-sm transition-colors duration-100 active:scale-[0.98] cursor-pointer relative group ${
                             isSelected
                               ? 'glass-sidebar-active text-[#1D1D1F] dark:text-white font-semibold'
                               : 'text-[#515154] dark:text-white/65 hover:text-[#1D1D1F] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
@@ -185,7 +187,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed
                       <button
                         key={nav.path}
                         onClick={() => navigate(nav.path)}
-                        className={`w-full h-9 px-3 gap-3 rounded-xl flex items-center text-sm transition-all cursor-pointer relative group ${
+                        className={`w-full h-9 px-3 gap-3 rounded-xl flex items-center text-sm transition-colors duration-100 active:scale-[0.98] cursor-pointer relative group ${
                           active
                             ? 'glass-sidebar-active-music text-[#1D1D1F] dark:text-white font-semibold'
                             : 'text-[#515154] dark:text-white/65 hover:text-[#1D1D1F] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
@@ -200,7 +202,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed
 
                   <button
                     onClick={() => navigate('/music/search')}
-                    className={`w-full h-9 px-3 rounded-xl flex items-center justify-between text-sm transition-all cursor-pointer relative group ${
+                    className={`w-full h-9 px-3 rounded-xl flex items-center justify-between text-sm transition-colors duration-100 active:scale-[0.98] cursor-pointer relative group ${
                       currentPath === '/music/search'
                         ? 'glass-sidebar-active-music text-[#1D1D1F] dark:text-white font-semibold'
                         : 'text-[#515154] dark:text-white/65 hover:text-[#1D1D1F] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
@@ -234,7 +236,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed
                         <button
                           key={v.Id}
                           onClick={() => navigate(targetPath)}
-                          className={`w-full h-9 px-3 rounded-xl flex items-center justify-between text-sm transition-all cursor-pointer relative group ${
+                          className={`w-full h-9 px-3 rounded-xl flex items-center justify-between text-sm transition-colors duration-100 active:scale-[0.98] cursor-pointer relative group ${
                             isSelected
                               ? 'glass-sidebar-active-music text-[#1D1D1F] dark:text-white font-semibold'
                               : 'text-[#515154] dark:text-white/65 hover:text-[#1D1D1F] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
@@ -266,7 +268,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed
           {/* 系统设置 */}
           <button
             onClick={() => handleNavClick('/settings', hasUpdate ? 'about' : undefined)}
-            className={`w-full h-9 px-3 rounded-xl flex items-center justify-between text-sm transition-all cursor-pointer relative ${
+            className={`w-full h-9 px-3 rounded-xl flex items-center justify-between text-sm transition-colors duration-100 active:scale-[0.98] cursor-pointer relative ${
               currentPath === '/settings'
                 ? 'glass-sidebar-active text-[#1D1D1F] dark:text-white font-semibold'
                 : 'text-[#515154] dark:text-white/65 hover:text-[#1D1D1F] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
@@ -303,6 +305,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed: controlledCollapsed
       </aside>
     </div>
   );
-};
+});
 
 export default Sidebar;

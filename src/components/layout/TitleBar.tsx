@@ -21,6 +21,7 @@ import { useAuthStore } from '../../stores/useAuthStore';
 import { hasUnignoredUpdate, useUpdaterStore } from '../../stores/useUpdaterStore';
 import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 import { useThemeStore } from '../../stores/useThemeStore';
+import { useShellScrollStore } from '../../stores/useShellScrollStore';
 
 interface TitleBarProps {
   title?: string;
@@ -30,13 +31,15 @@ interface TitleBarProps {
   scrollProgress?: number;
 }
 
-export const TitleBar: React.FC<TitleBarProps> = ({
+export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   title = 'Nocta · 诺塔',
   onOpenAddServerModal,
   sidebarCollapsed = false,
   onToggleSidebar,
-  scrollProgress = 1,
+  scrollProgress,
 }) => {
+  const storeScrollProgress = useShellScrollStore((s) => s.heroScrollProgress);
+  const effectiveScrollProgress = scrollProgress !== undefined ? scrollProgress : storeScrollProgress;
   const navigate = useNavigate();
   const location = useLocation();
   const activeSpace = useMusicPlayerStore((s) => s.activeSpace);
@@ -116,7 +119,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     }
   };
 
-  const p = Math.min(1, Math.max(0, scrollProgress));
+  const p = Math.min(1, Math.max(0, effectiveScrollProgress));
   const isHeroOverlay = p < 0.45;
   const isLightTheme = resolvedTheme === 'light';
   const leftOnDarkHero = isHeroOverlay && (sidebarCollapsed || isMac);
@@ -124,26 +127,22 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   return (
     <header
       data-tauri-drag-region
-      style={{
-        backgroundColor: isLightTheme
-          ? `rgba(255, 255, 255, ${(p * 0.88).toFixed(3)})`
-          : `rgba(10, 10, 12, ${(p * 0.84).toFixed(3)})`,
-        backdropFilter:
-          p > 0.02
-            ? `blur(${Math.round(p * 28)}px) saturate(${100 + Math.round(p * 80)}%)`
-            : 'none',
-        WebkitBackdropFilter:
-          p > 0.02
-            ? `blur(${Math.round(p * 28)}px) saturate(${100 + Math.round(p * 80)}%)`
-            : 'none',
-        borderBottom: isLightTheme
-          ? `1px solid rgba(0, 0, 0, ${(p * 0.06).toFixed(3)})`
-          : `1px solid rgba(255, 255, 255, ${(p * 0.08).toFixed(3)})`,
-      }}
-      className={`absolute top-0 inset-x-0 h-12 flex items-center justify-between px-4 select-none z-40 transition-colors duration-200 ${
+      className={`absolute top-0 inset-x-0 h-12 flex items-center justify-between px-4 select-none z-40 ${
         isMac ? 'pl-20' : ''
       }`}
     >
+      {/* 独立背景合成层：固定轻模糊核，滚动时仅通过 GPU opacity 渐变，零模糊核重建开销 */}
+      <div
+        aria-hidden="true"
+        style={{ opacity: p }}
+        className={`pointer-events-none absolute inset-0 -z-10 ${
+          p > 0.02 ? 'backdrop-blur-md' : ''
+        } ${
+          isLightTheme
+            ? 'bg-white/[0.88] border-b border-black/[0.06]'
+            : 'bg-[#0A0A0C]/[0.84] border-b border-white/[0.08]'
+        }`}
+      />
       {/* 左侧：侧边栏折叠 + Logo 与应用标题 + 历史后退/前进导航 */}
       <div className="flex items-center space-x-2">
         {!isLoginPage && onToggleSidebar && (
@@ -402,7 +401,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </div>
     </header>
   );
-};
+});
 
 export default TitleBar;
 

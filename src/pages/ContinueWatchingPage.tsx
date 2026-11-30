@@ -90,7 +90,7 @@ function isItemInProgress(item: EmbyItem): boolean {
   return pos > 0 && !item.UserData?.Played;
 }
 
-export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = ({
+export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo(({
   isActive = true,
 }) => {
   const navigate = useNavigate();
@@ -662,6 +662,6 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = ({
       )}
     </div>
   );
-};
+});
 
 export default ContinueWatchingPage;

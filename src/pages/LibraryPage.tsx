@@ -306,6 +306,13 @@ export const LibraryPage: React.FC = () => {
     return <Folder className="w-5 h-5 text-[#38BDF8]" />;
   };
 
+  const handleCardClick = useCallback(
+    (it: EmbyItem) => {
+      navigate(`/detail/${it.Id}`, { state: { previewItem: it } });
+    },
+    [navigate]
+  );
+
   return (
     <div className="w-full min-h-full select-none pb-12">
       {/* 顶部吸顶筛选与排序工具栏 */}
@@ -484,9 +491,7 @@ export const LibraryPage: React.FC = () => {
                   key={item.Id}
                   item={item}
                   serverUrl={currentServer?.url || ''}
-                  onClick={(it) =>
-                    navigate(`/detail/${it.Id}`, { state: { previewItem: it } })
-                  }
+                  onClick={handleCardClick}
                   aspectRatio="poster"
                 />
               ))}

@@ -50,7 +50,7 @@ function saveSearchHistory(history: string[]) {
   } catch {}
 }
 
-export const SearchPage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
+export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive = true }) => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const servers = useAuthStore((s) => s.servers);
@@ -713,6 +713,6 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = ({ isActive = true }
       </div>
     </div>
   );
-};
+});
 
 export default SearchPage;

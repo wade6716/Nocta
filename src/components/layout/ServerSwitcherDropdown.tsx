@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ChevronDown,
   Server,
@@ -17,14 +18,20 @@ interface ServerSwitcherDropdownProps {
   overlayMode?: boolean;
 }
 
-export const ServerSwitcherDropdown: React.FC<ServerSwitcherDropdownProps> = ({
+export const ServerSwitcherDropdown: React.FC<ServerSwitcherDropdownProps> = React.memo(({
   onOpenManageModal,
   onOpenAddModal,
   targetHomePath = '/',
   overlayMode = false,
 }) => {
   const navigate = useNavigate();
-  const { servers, currentServerId, setCurrentServer } = useAuthStore();
+  const { servers, currentServerId, setCurrentServer } = useAuthStore(
+    useShallow((s) => ({
+      servers: s.servers,
+      currentServerId: s.currentServerId,
+      setCurrentServer: s.setCurrentServer,
+    }))
+  );
   const clearMediaCache = useMediaStore((s) => s.clearMediaCache);
 
   const [isOpen, setIsOpen] = useState(false);
@@ -215,4 +222,4 @@ export const ServerSwitcherDropdown: React.FC<ServerSwitcherDropdownProps> = ({
       )}
     </div>
   );
-};
+});

@@ -33,7 +33,7 @@ import { MusicEqualizerBars } from '../../components/music/MusicEqualizerBars';
 import { MusicHomeSkeleton } from '../../components/common/Skeletons';
 import { buildServerScopedKey, musicHomeCache } from '../../services/pageCache';
 
-export const MusicHomePage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
+export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive = true }) => {
   const navigate = useNavigate();
   const currentServer = useAuthStore((s) => s.getCurrentServer());
   const cacheVersion = useMediaStore((s) => s.cacheVersion);
@@ -580,6 +580,6 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = ({ isActive = tru
       )}
     </div>
   );
-};
+});
 
 export default MusicHomePage;

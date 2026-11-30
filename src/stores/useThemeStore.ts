@@ -4,7 +4,12 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 export type ResolvedTheme = 'light' | 'dark';
 
 const THEME_STORAGE_KEY = 'nocta_theme_mode';
-const NATIVE_GLASS_STORAGE_KEY = 'nocta_native_glass';
+const NATIVE_GLASS_STORAGE_KEY = 'nocta_native_glass_v2';
+const LEGACY_NATIVE_GLASS_STORAGE_KEY = 'nocta_native_glass';
+
+function isMacPlatform(): boolean {
+  return typeof navigator !== 'undefined' && /macintosh|mac os x/i.test(navigator.userAgent);
+}
 
 export function resolveThemeMode(mode: ThemeMode): ResolvedTheme {
   if (mode === 'system') {
@@ -38,13 +43,21 @@ function readInitialMode(): ThemeMode {
 }
 
 function readInitialNativeGlass(): boolean {
+  const isMac = isMacPlatform();
   try {
-    const raw = localStorage.getItem(NATIVE_GLASS_STORAGE_KEY);
-    if (raw === '0') return false;
+    const rawV2 = localStorage.getItem(NATIVE_GLASS_STORAGE_KEY);
+    if (rawV2 === '1') return true;
+    if (rawV2 === '0') return false;
+
+    if (isMac) {
+      const legacy = localStorage.getItem(LEGACY_NATIVE_GLASS_STORAGE_KEY);
+      if (legacy === '0') return false;
+      return true;
+    }
   } catch {
     // ignore storage errors
   }
-  return true;
+  return isMac;
 }
 
 const initialMode = readInitialMode();
@@ -83,7 +96,9 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
 
   setNativeGlass: (enabled) => {
     try {
-      localStorage.setItem(NATIVE_GLASS_STORAGE_KEY, enabled ? '1' : '0');
+      const value = enabled ? '1' : '0';
+      localStorage.setItem(NATIVE_GLASS_STORAGE_KEY, value);
+      localStorage.setItem(LEGACY_NATIVE_GLASS_STORAGE_KEY, value);
     } catch {
       // ignore storage errors
     }

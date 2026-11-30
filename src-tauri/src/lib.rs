@@ -56,8 +56,24 @@ fn detach_mpv_window(window: tauri::WebviewWindow) {
 
 #[tauri::command]
 fn set_window_glass_effect(window: tauri::WebviewWindow, mode: String) -> Result<(), String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static LAST_GLASS_MODE_BY_WINDOW: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = LAST_GLASS_MODE_BY_WINDOW.get_or_init(|| Mutex::new(HashMap::new()));
+    let window_label = window.label().to_string();
+
+    if let Ok(guard) = cache.lock() {
+        if guard.get(&window_label).is_some_and(|prev| prev == &mode) {
+            return Ok(());
+        }
+    }
+
     if mode == "off" {
         let _ = window.set_effects(None);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(window_label, mode);
+        }
         return Ok(());
     }
 
@@ -80,17 +96,15 @@ fn set_window_glass_effect(window: tauri::WebviewWindow, mode: String) -> Result
 
     #[cfg(target_os = "windows")]
     {
-        use tauri::window::{Color, Effect, EffectsBuilder};
-        let tint = if is_dark {
-            Color(10, 10, 12, 205)
-        } else {
-            Color(250, 250, 252, 215)
-        };
+        use tauri::window::{Effect, EffectsBuilder};
         let effects = EffectsBuilder::new()
-            .effect(Effect::Acrylic)
-            .color(tint)
+            .effect(Effect::Mica)
             .build();
         let _ = window.set_effects(Some(effects));
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(window_label, mode);
     }
 
     Ok(())

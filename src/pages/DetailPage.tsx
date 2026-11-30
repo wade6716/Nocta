@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -188,7 +188,10 @@ export const DetailPage: React.FC = () => {
   const loadReqIdRef = useRef(0);
   const episodeDetailReqIdRef = useRef(0);
   const prevVersionItemIdRef = useRef<string | undefined>(undefined);
-  const prevRouteKeyRef = useRef<string | null>(null);
+  const prevRouteKeyRef = useRef<string | null>(
+    currentServer?.id && itemId ? `${currentServer.id}::${itemId}` : null
+  );
+  const didInitialFetchRef = useRef(false);
   const heroRef = useRef<HTMLElement | null>(null);
 
   const hasSeriesContext =
@@ -227,7 +230,11 @@ export const DetailPage: React.FC = () => {
     const routeChanged = prevRouteKeyRef.current !== routeKey;
     prevRouteKeyRef.current = routeKey;
 
-    if (routeChanged) {
+    if (!didInitialFetchRef.current && !routeChanged) {
+      didInitialFetchRef.current = true;
+      loadItemDetail(bootSnap.item, bootSnap.fromCache);
+    } else if (routeChanged) {
+      didInitialFetchRef.current = true;
       setOverviewExpanded(false);
       setOverviewMode('episode');
       setLoadingEpisodeDetail(false);
@@ -731,6 +738,15 @@ export const DetailPage: React.FC = () => {
     ? '继续播放'
     : '立即播放';
 
+  const handleSimilarCardClick = useCallback(
+    (clicked: EmbyItem) => {
+      navigate(`/detail/${clicked.Id}`, {
+        state: { previewItem: clicked },
+      });
+    },
+    [navigate]
+  );
+
   const posterUrl = resolveItemPosterUrl(currentServer!.url, item, {
     maxWidth: 500,
     quality: 90,
@@ -743,6 +759,13 @@ export const DetailPage: React.FC = () => {
     seriesItem,
     mode: 'hero',
     allowPrimaryFallback: false,
+  });
+  const ambientGlowUrl = resolveItemBackdropUrl(currentServer!.url, item, {
+    maxWidth: 160,
+    quality: 50,
+    seriesItem,
+    mode: 'card',
+    allowPrimaryFallback: true,
   });
   const backdropCandidates = [
     rawBackdropUrl,
@@ -781,8 +804,8 @@ export const DetailPage: React.FC = () => {
     <div className="w-full text-[#1D1D1F] dark:text-[#F5F5F7] select-none relative min-h-full flex flex-col">
       {/* 1. 全出血 Apple TV+ / Infuse 一体化沉浸 Hero */}
       <div className="relative w-full">
-        {/* 动态剧照环境色柔光过渡带 */}
-        {effectiveBackdropUrl && (
+        {/* 动态剧照环境色柔光过渡带（160px 低清采样图减少模糊渲染开销） */}
+        {ambientGlowUrl && (
           <div
             aria-hidden="true"
             className="pointer-events-none absolute -bottom-20 inset-x-0 h-32 overflow-hidden z-0"
@@ -793,9 +816,10 @@ export const DetailPage: React.FC = () => {
             }}
           >
             <img
-              src={effectiveBackdropUrl}
+              src={ambientGlowUrl}
               alt=""
-              className="w-full h-full object-cover object-bottom scale-110 blur-[48px] saturate-150 opacity-[0.20] dark:opacity-[0.32]"
+              decoding="async"
+              className="w-full h-full object-cover object-bottom scale-110 blur-2xl saturate-150 opacity-[0.20] dark:opacity-[0.32]"
             />
           </div>
         )}
@@ -813,6 +837,7 @@ export const DetailPage: React.FC = () => {
               src={effectiveBackdropUrl}
               alt=""
               aria-hidden="true"
+              decoding="async"
               onError={() => setBackdropStage((prev) => prev + 1)}
               className={`absolute inset-0 w-full h-full object-cover object-center pointer-events-none transition-opacity duration-500 ${
                 isPosterBackdropFallback
@@ -1164,11 +1189,7 @@ export const DetailPage: React.FC = () => {
                     <MediaCard
                       item={sim}
                       serverUrl={currentServer.url}
-                      onClick={(clicked) =>
-                        navigate(`/detail/${clicked.Id}`, {
-                          state: { previewItem: clicked },
-                        })
-                      }
+                      onClick={handleSimilarCardClick}
                       aspectRatio="poster"
                     />
                   </div>

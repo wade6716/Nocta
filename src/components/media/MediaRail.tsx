@@ -10,7 +10,7 @@ interface MediaRailProps {
   children: React.ReactNode;
 }
 
-export const MediaRail: React.FC<MediaRailProps> = ({
+export const MediaRail: React.FC<MediaRailProps> = React.memo(({
   title,
   icon,
   badge,
@@ -19,15 +19,28 @@ export const MediaRail: React.FC<MediaRailProps> = ({
   children,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rafIdRef = useRef<number | null>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
 
   const updateScrollButtons = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    setCanScrollLeft(el.scrollLeft > 8);
-    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 8);
+    const nextLeft = el.scrollLeft > 8;
+    const nextRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 8;
+    setCanScrollLeft((prev) => (prev === nextLeft ? prev : nextLeft));
+    setCanScrollRight((prev) => (prev === nextRight ? prev : nextRight));
   }, []);
+
+  const handleRailScroll = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = window.requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      updateScrollButtons();
+    });
+  }, [updateScrollButtons]);
+
+  const childCount = React.Children.count(children);
 
   useEffect(() => {
     updateScrollButtons();
@@ -35,8 +48,14 @@ export const MediaRail: React.FC<MediaRailProps> = ({
     if (!el) return;
     const observer = new ResizeObserver(() => updateScrollButtons());
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [updateScrollButtons, children]);
+    return () => {
+      observer.disconnect();
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+  }, [updateScrollButtons, childCount]);
 
   const scrollByPage = (direction: 'left' | 'right') => {
     const el = scrollRef.current;
@@ -81,7 +100,7 @@ export const MediaRail: React.FC<MediaRailProps> = ({
       <div className="relative">
         <div
           ref={scrollRef}
-          onScroll={updateScrollButtons}
+          onScroll={handleRailScroll}
           className="flex items-stretch overflow-x-auto scroll-smooth gap-4 lg:gap-5 pb-3 no-scrollbar"
         >
           {children}
@@ -113,6 +132,6 @@ export const MediaRail: React.FC<MediaRailProps> = ({
       </div>
     </section>
   );
-};
+});
 
 export default MediaRail;

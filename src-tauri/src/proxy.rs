@@ -65,6 +65,11 @@ impl Default for RuntimeProxyState {
 static RUNTIME_PROXY_STATE: OnceLock<RwLock<RuntimeProxyState>> = OnceLock::new();
 static SYSTEM_PROXY_CACHE: OnceLock<RwLock<Option<(Instant, SystemProxyInfo)>>> = OnceLock::new();
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static OBSERVED_HOST_EMIT_CACHE: OnceLock<RwLock<HashMap<(String, String, String), Instant>>> =
+    OnceLock::new();
+
+const OBSERVED_HOST_EMIT_TTL: Duration = Duration::from_secs(60);
+const OBSERVED_HOST_EMIT_MAX_ENTRIES: usize = 512;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,8 +83,67 @@ pub fn init_app_handle(app_handle: &AppHandle) {
     let _ = APP_HANDLE.set(app_handle.clone());
 }
 
+fn observed_host_emit_cache() -> &'static RwLock<HashMap<(String, String, String), Instant>> {
+    OBSERVED_HOST_EMIT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn extract_host_port_key(raw_url: &str) -> String {
+    if let Ok(parsed) = Url::parse(raw_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let port = parsed.port_or_known_default().unwrap_or(0);
+            return format!("{}:{}", host.to_ascii_lowercase(), port);
+        }
+    }
+    raw_url.trim().chars().take(80).collect()
+}
+
+fn should_emit_observed_host_key(
+    cache: &RwLock<HashMap<(String, String, String), Instant>>,
+    key: (String, String, String),
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    if let Ok(guard) = cache.read() {
+        if let Some(last_emit) = guard.get(&key) {
+            if now.saturating_duration_since(*last_emit) < ttl {
+                return false;
+            }
+        }
+    }
+
+    if let Ok(mut guard) = cache.write() {
+        if let Some(last_emit) = guard.get(&key) {
+            if now.saturating_duration_since(*last_emit) < ttl {
+                return false;
+            }
+        }
+        if guard.len() >= OBSERVED_HOST_EMIT_MAX_ENTRIES {
+            guard.retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
+            if guard.len() >= OBSERVED_HOST_EMIT_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(key, now);
+    }
+
+    true
+}
+
 pub fn emit_observed_emby_host(origin_url: &str, observed_url: &str, category: &str) {
     if !observed_url.starts_with("http://") && !observed_url.starts_with("https://") {
+        return;
+    }
+    let key = (
+        extract_host_port_key(origin_url),
+        extract_host_port_key(observed_url),
+        category.to_string(),
+    );
+    if !should_emit_observed_host_key(
+        observed_host_emit_cache(),
+        key,
+        Instant::now(),
+        OBSERVED_HOST_EMIT_TTL,
+    ) {
         return;
     }
     if let Some(app) = APP_HANDLE.get() {
@@ -1335,5 +1399,53 @@ mod tests {
         plain_conn.read_to_string(&mut plain_resp).await.unwrap();
         assert!(plain_resp.contains("200 OK"));
         assert!(plain_resp.ends_with("OK"));
+    }
+
+    #[test]
+    fn test_observed_host_emit_throttle_and_dedupe() {
+        let cache = RwLock::new(HashMap::new());
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let key1 = (
+            extract_host_port_key("https://emby.example.com/emby/Items/1/Images/Primary"),
+            extract_host_port_key("https://cdn.example.com:8443/img1.jpg"),
+            "image".to_string(),
+        );
+        let key1_other_path = (
+            extract_host_port_key("https://emby.example.com/emby/Items/2/Images/Primary"),
+            extract_host_port_key("https://cdn.example.com:8443/img2.jpg"),
+            "image".to_string(),
+        );
+        let key_other_cat = (
+            extract_host_port_key("https://emby.example.com/emby/Items/1/Images/Primary"),
+            extract_host_port_key("https://cdn.example.com:8443/video.mkv"),
+            "stream".to_string(),
+        );
+
+        assert!(should_emit_observed_host_key(&cache, key1.clone(), t0, ttl));
+        assert!(!should_emit_observed_host_key(
+            &cache,
+            key1.clone(),
+            t0 + Duration::from_secs(10),
+            ttl
+        ));
+        assert!(!should_emit_observed_host_key(
+            &cache,
+            key1_other_path,
+            t0 + Duration::from_secs(15),
+            ttl
+        ));
+        assert!(should_emit_observed_host_key(
+            &cache,
+            key_other_cat,
+            t0 + Duration::from_secs(15),
+            ttl
+        ));
+        assert!(should_emit_observed_host_key(
+            &cache,
+            key1,
+            t0 + Duration::from_secs(61),
+            ttl
+        ));
     }
 }

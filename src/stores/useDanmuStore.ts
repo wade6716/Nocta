@@ -199,9 +199,11 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
 
     removeServer: (id) => {
       let removedTarget: DanmuServerEntry | undefined;
+      let fellBackToDefault = false;
       set((state) => {
         removedTarget = state.servers.find((s) => s.id === id);
         const next = state.servers.filter((s) => s.id !== id);
+        fellBackToDefault = next.length === 0;
         const resolvedList = next.length > 0 ? next : [DEFAULT_SERVER];
         let nextActive = state.activeServerId;
         if (nextActive === id || !resolvedList.some((s) => s.id === nextActive)) {
@@ -211,10 +213,22 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
         return { servers: resolvedList, activeServerId: nextActive };
       });
       if (removedTarget) {
-        recordDeletedTombstone('danmuServers', {
-          id: removedTarget.id,
-          key: normalizeDanmuKey(removedTarget.baseUrl),
-        });
+        // 若删完后立刻回填 DEFAULT_SERVER：
+        // - 当被删项自身就是 DEFAULT_SERVER 时，不写入自相矛盾的墓碑；
+        // - 当被删项是其他自定义节点时，清理 DEFAULT_SERVER 历史墓碑以免下次同步将其再次删除。
+        const deletingSelfFallback = fellBackToDefault && removedTarget.id === DEFAULT_SERVER.id;
+        if (!deletingSelfFallback) {
+          recordDeletedTombstone('danmuServers', {
+            id: removedTarget.id,
+            key: normalizeDanmuKey(removedTarget.baseUrl),
+          });
+        }
+        if (fellBackToDefault && removedTarget.id !== DEFAULT_SERVER.id) {
+          clearDeletedTombstone('danmuServers', {
+            id: DEFAULT_SERVER.id,
+            key: normalizeDanmuKey(DEFAULT_SERVER.baseUrl),
+          });
+        }
         notifyLocalConfigMutated('danmu_server_remove');
       }
     },
@@ -349,14 +363,58 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
     },
 
     syncServersFromRemote: (nextServers, nextActiveId, shouldPersist = false) => {
-      const resolvedList = nextServers.length > 0 ? nextServers : [DEFAULT_SERVER];
+      const prevServers = get().servers;
+      let resolvedList = nextServers.length > 0 ? nextServers : [DEFAULT_SERVER];
       const resolvedActive = resolvedList.some((s) => s.id === nextActiveId)
         ? nextActiveId
         : resolvedList[0].id;
+
+      let configMutated = false;
+      if (shouldPersist && !isApplyingSyncedConfig()) {
+        const now = Date.now();
+        const prevById = new Map(prevServers.map((s) => [s.id, s]));
+        const nextIds = new Set(resolvedList.map((s) => s.id));
+
+        // 为从 OSD 浮层传回主窗口落盘的新增/编辑节点补齐 updatedAt 并清理墓碑
+        resolvedList = resolvedList.map((s) => {
+          const prev = prevById.get(s.id);
+          const changed =
+            !prev ||
+            prev.name !== s.name ||
+            prev.baseUrl !== s.baseUrl ||
+            prev.token !== s.token ||
+            prev.preferredPlatform !== s.preferredPlatform;
+          if (!changed) return s;
+          configMutated = true;
+          clearDeletedTombstone('danmuServers', {
+            id: s.id,
+            key: normalizeDanmuKey(s.baseUrl),
+          });
+          return {
+            ...s,
+            updatedAt: Math.max(now, (prev?.updatedAt || 0) + 1),
+          };
+        });
+
+        // 为从 OSD 浮层删除的节点在主窗口记录墓碑
+        for (const prev of prevServers) {
+          if (!nextIds.has(prev.id)) {
+            configMutated = true;
+            recordDeletedTombstone('danmuServers', {
+              id: prev.id,
+              key: normalizeDanmuKey(prev.baseUrl),
+            });
+          }
+        }
+      }
+
       if (shouldPersist) {
         persist(resolvedList, resolvedActive);
       }
       set({ servers: resolvedList, activeServerId: resolvedActive });
+      if (shouldPersist && configMutated) {
+        notifyLocalConfigMutated('osd_overlay_danmu_sync');
+      }
     },
   };
 });

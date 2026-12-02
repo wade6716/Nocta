@@ -12,11 +12,19 @@ export type ConfigSectionKey =
 
 export type ConfigSectionTimestamps = Partial<Record<ConfigSectionKey, number>>;
 
-export type ConfigMapName = 'videoLayouts' | 'itemOffsets';
+export type ConfigMapName =
+  | 'videoLayouts'
+  | 'itemOffsets'
+  | 'danmakuBindings'
+  | 'skipSegments';
 
 export interface ConfigMapEntryTimestamps {
   videoLayouts?: Record<string, number>;
   itemOffsets?: Record<string, number>;
+  /** 解绑弹幕（unbindDanmaku）的删除时间戳，防止多端合并复活 */
+  danmakuBindings?: Record<string, number>;
+  /** 清空片头片尾（clearSkipSegment）的删除时间戳，防止多端合并复活 */
+  skipSegments?: Record<string, number>;
 }
 
 export interface DeletedItemTombstone {
@@ -42,10 +50,30 @@ const TOMBSTONES_STORAGE_KEY = 'nocta_config_tombstones_v1';
 /** 删除墓碑保留时长（90 天），防止同步文件无限膨胀 */
 export const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
+const ALL_MAP_NAMES: ConfigMapName[] = [
+  'videoLayouts',
+  'itemOffsets',
+  'danmakuBindings',
+  'skipSegments',
+];
+
 type MutationListener = (reason: string) => void;
 
 const mutationListeners = new Set<MutationListener>();
 let syncApplySuppressionDepth = 0;
+
+/**
+ * 判断当前是否处于 macOS 原生全屏 OSD 独立浮层窗口（?osd=1）。
+ * 浮层窗口严禁直接写盘或发起配置同步请求，所有持久化均由主窗口统一处理。
+ */
+export function isOsdOverlayWindow(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.location) return false;
+    return new URLSearchParams(window.location.search).get('osd') === '1';
+  } catch {
+    return false;
+  }
+}
 
 function hasLocalStorage(): boolean {
   try {
@@ -68,7 +96,7 @@ function readJsonStorage<T>(key: string, fallback: T): T {
 }
 
 function writeJsonStorage(key: string, value: unknown): void {
-  if (!hasLocalStorage()) return;
+  if (!hasLocalStorage() || isOsdOverlayWindow()) return;
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch (e) {
@@ -106,19 +134,22 @@ export function sanitizeSectionTimestamps(
 }
 
 export function sanitizeMapEntryTimestamps(
-  raw?: ConfigMapEntryTimestamps | null
+  raw?: ConfigMapEntryTimestamps | null,
+  now: number = Date.now()
 ): ConfigMapEntryTimestamps {
   if (!raw || typeof raw !== 'object') return {};
+  const cutoff = now - TOMBSTONE_TTL_MS;
   const result: ConfigMapEntryTimestamps = {};
-  for (const mapName of ['videoLayouts', 'itemOffsets'] as const) {
+  for (const mapName of ALL_MAP_NAMES) {
     const source = raw[mapName];
     if (!source || typeof source !== 'object') continue;
+    const isDeleteOnlyMap = mapName === 'danmakuBindings' || mapName === 'skipSegments';
     const cleanMap: Record<string, number> = {};
     for (const [entryKey, tsRaw] of Object.entries(source)) {
       const ts = sanitizeTimestamp(tsRaw);
-      if (entryKey && ts !== undefined) {
-        cleanMap[entryKey] = ts;
-      }
+      if (!entryKey || ts === undefined) continue;
+      if (isDeleteOnlyMap && ts < cutoff) continue;
+      cleanMap[entryKey] = ts;
     }
     if (Object.keys(cleanMap).length > 0) {
       result[mapName] = cleanMap;
@@ -205,7 +236,7 @@ export function registerLocalConfigMutationListener(listener: MutationListener):
 }
 
 export function notifyLocalConfigMutated(reason: string): void {
-  if (isApplyingSyncedConfig()) return;
+  if (isApplyingSyncedConfig() || isOsdOverlayWindow()) return;
   mutationListeners.forEach((listener) => {
     try {
       listener(reason);
@@ -216,7 +247,7 @@ export function notifyLocalConfigMutated(reason: string): void {
 }
 
 export function touchConfigSection(section: ConfigSectionKey, ts: number = Date.now()): number {
-  if (isApplyingSyncedConfig()) {
+  if (isApplyingSyncedConfig() || isOsdOverlayWindow()) {
     return cachedSectionTs[section] || 0;
   }
   const nextTs = Math.max(ts, (cachedSectionTs[section] || 0) + 1);
@@ -233,7 +264,7 @@ export function touchConfigMapEntry(
   entryKey: string,
   ts: number = Date.now()
 ): number {
-  if (!entryKey || isApplyingSyncedConfig()) {
+  if (!entryKey || isApplyingSyncedConfig() || isOsdOverlayWindow()) {
     return cachedMapEntryTs[mapName]?.[entryKey] || 0;
   }
   const prevMap = cachedMapEntryTs[mapName] || {};
@@ -249,11 +280,26 @@ export function touchConfigMapEntry(
   return nextTs;
 }
 
+export function clearConfigMapEntry(mapName: ConfigMapName, entryKey: string): void {
+  if (!entryKey || isApplyingSyncedConfig() || isOsdOverlayWindow()) return;
+  const prevMap = cachedMapEntryTs[mapName];
+  if (!prevMap || !(entryKey in prevMap)) return;
+  const nextMap = { ...prevMap };
+  delete nextMap[entryKey];
+  cachedMapEntryTs = { ...cachedMapEntryTs };
+  if (Object.keys(nextMap).length > 0) {
+    cachedMapEntryTs[mapName] = nextMap;
+  } else {
+    delete cachedMapEntryTs[mapName];
+  }
+  writeJsonStorage(MAP_ENTRY_TS_STORAGE_KEY, cachedMapEntryTs);
+}
+
 export function recordDeletedTombstone(
   kind: TombstoneKind,
   entry: { id?: string; key?: string; deletedAt?: number }
 ): void {
-  if (isApplyingSyncedConfig()) return;
+  if (isApplyingSyncedConfig() || isOsdOverlayWindow()) return;
   const id = (entry.id || '').trim();
   const key = (entry.key || '').trim().toLowerCase();
   if (!id && !key) return;
@@ -276,7 +322,7 @@ export function clearDeletedTombstone(
   kind: TombstoneKind,
   match: { id?: string; key?: string }
 ): void {
-  if (isApplyingSyncedConfig()) return;
+  if (isApplyingSyncedConfig() || isOsdOverlayWindow()) return;
   const prevList = cachedTombstones[kind];
   if (!prevList || prevList.length === 0) return;
 
@@ -304,13 +350,13 @@ export function getSectionTimestampsSnapshot(): ConfigSectionTimestamps {
   return { ...cachedSectionTs };
 }
 
-export function getMapEntryTimestampsSnapshot(): ConfigMapEntryTimestamps {
+export function getMapEntryTimestampsSnapshot(now: number = Date.now()): ConfigMapEntryTimestamps {
+  const clean = sanitizeMapEntryTimestamps(cachedMapEntryTs, now);
   const result: ConfigMapEntryTimestamps = {};
-  if (cachedMapEntryTs.videoLayouts) {
-    result.videoLayouts = { ...cachedMapEntryTs.videoLayouts };
-  }
-  if (cachedMapEntryTs.itemOffsets) {
-    result.itemOffsets = { ...cachedMapEntryTs.itemOffsets };
+  for (const mapName of ALL_MAP_NAMES) {
+    if (clean[mapName]) {
+      result[mapName] = { ...clean[mapName] };
+    }
   }
   return result;
 }
@@ -324,6 +370,7 @@ export function replaceSyncMetaSnapshots(meta: {
   mapEntryUpdatedAt?: ConfigMapEntryTimestamps;
   tombstones?: ConfigTombstones;
 }): void {
+  if (isOsdOverlayWindow()) return;
   if (meta.sectionUpdatedAt !== undefined) {
     cachedSectionTs = sanitizeSectionTimestamps(meta.sectionUpdatedAt);
     writeJsonStorage(SECTION_TS_STORAGE_KEY, cachedSectionTs);

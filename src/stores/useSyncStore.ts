@@ -11,7 +11,10 @@ import {
   mergeConfigDataWithReport,
   applyConfigToStores,
 } from '../services/configBackupService';
-import { registerLocalConfigMutationListener } from '../services/configSyncMeta';
+import {
+  isOsdOverlayWindow,
+  registerLocalConfigMutationListener,
+} from '../services/configSyncMeta';
 
 export type SyncProviderType = 'webdav' | 's3' | 'smb';
 
@@ -160,7 +163,7 @@ function getSyncDriver(
 }
 
 function scheduleDebouncedAutoSync(delayMs: number = AUTO_SYNC_DEBOUNCE_MS) {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || isOsdOverlayWindow()) return;
   const state = useSyncStore.getState();
   if (!state.enabled || !state.autoSyncOnChange) return;
 
@@ -239,6 +242,9 @@ export const useSyncStore = create<SyncState>((set, get) => {
     },
 
     syncNow: async (mode = 'smart_merge') => {
+      if (isOsdOverlayWindow()) {
+        return { success: false, message: '浮层窗口不执行配置同步' };
+      }
       const state = get();
       if (state.isSyncing) {
         return { success: false, message: '同步任务正在进行中，请勿重复操作' };
@@ -278,11 +284,14 @@ export const useSyncStore = create<SyncState>((set, get) => {
         if (mode === 'download_only') {
           // 单向强制从远端拉取覆盖本机
           const raw = await driver.download();
-          const { data: remoteData } = await parseBackupPayload(raw, passphrase);
+          const { payload: remotePayload, data: remoteData } = await parseBackupPayload(
+            raw,
+            passphrase
+          );
           const stats = applyConfigToStores(remoteData, 'replace');
 
           const msg = `已从远端拉取并全量还原配置 (${stats.serverCount} 个服务器, ${stats.danmuServerCount} 个弹幕节点, ${stats.bindingCount} 个弹幕绑定)`;
-          const now = Date.now();
+          const now = Math.max(Date.now(), remotePayload.exportedAt || 0);
           set({
             isSyncing: false,
             lastSyncTime: now,
@@ -355,12 +364,14 @@ export const useSyncStore = create<SyncState>((set, get) => {
             };
 
         // 仅在合并结果与远端存在差异时回写远端（无论明文还是加密均写入同一份权威合并快照）
+        let uploadedExportedAt = 0;
         if (report.remoteChanged) {
           const mergedPayload = await exportLocalConfig({
             includeSecrets: true,
             passphrase,
             snapshotOverride: report.merged,
           });
+          uploadedExportedAt = mergedPayload.exportedAt;
           await driver.upload(JSON.stringify(mergedPayload, null, 2));
         }
 
@@ -373,7 +384,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
           ? `已从远端同步最新配置到本地 ${summary}`
           : `智能同步完成：已双向合并并写回远端 ${summary}`;
 
-        const now = Date.now();
+        const now = Math.max(Date.now(), remotePayload.exportedAt || 0, uploadedExportedAt);
         set({
           isSyncing: false,
           lastSyncTime: now,
@@ -404,8 +415,10 @@ export const useSyncStore = create<SyncState>((set, get) => {
   };
 });
 
-// 订阅本地配置变更，按防抖间隔自动触发智能合并推送
-registerLocalConfigMutationListener(() => {
-  scheduleDebouncedAutoSync(AUTO_SYNC_DEBOUNCE_MS);
-});
+// 仅在主窗口订阅本地配置变更，按防抖间隔自动触发智能合并推送（严禁在 macOS OSD 浮层窗口触发）
+if (!isOsdOverlayWindow()) {
+  registerLocalConfigMutationListener(() => {
+    scheduleDebouncedAutoSync(AUTO_SYNC_DEBOUNCE_MS);
+  });
+}
 

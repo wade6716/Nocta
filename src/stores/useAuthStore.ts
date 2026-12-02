@@ -169,7 +169,11 @@ interface AuthState {
     proxy: ProxyConfig,
     targetUrl: string
   ) => Promise<{ ok: boolean; latency?: number; error?: string }>;
-  importServers: (servers: SavedServer[], mode?: 'merge' | 'replace') => void;
+  importServers: (
+    servers: SavedServer[],
+    mode?: 'merge' | 'replace',
+    preferredCurrentId?: string | null
+  ) => void;
 }
 
 const STORAGE_KEY = 'emby_auth_store';
@@ -437,8 +441,18 @@ export const useAuthStore = create<AuthState>((set, get) => {
         const prev = existingIdx >= 0 ? state.servers[existingIdx] : undefined;
 
         const baseReconciled = reconcileServerLines<SavedServer>({
+          ...(prev || {}),
           ...serverData,
           primaryUrl: serverData.primaryUrl || serverData.url,
+          primaryLineName:
+            'primaryLineName' in serverData ? serverData.primaryLineName : prev?.primaryLineName,
+          primaryProxyMode: serverData.primaryProxyMode ?? prev?.primaryProxyMode,
+          backupLines: serverData.backupLines ?? prev?.backupLines,
+          activeLineId: serverData.activeLineId ?? prev?.activeLineId,
+          userAgent: 'userAgent' in serverData ? serverData.userAgent : prev?.userAgent,
+          proxyConfig: 'proxyConfig' in serverData ? serverData.proxyConfig : prev?.proxyConfig,
+          directLibrary: serverData.directLibrary ?? prev?.directLibrary,
+          directPlayback: serverData.directPlayback ?? prev?.directPlayback,
           lastActive: now,
         });
 
@@ -571,8 +585,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
             const cfgChanged =
               (updates.name !== undefined && updates.name !== s.name) ||
               getServerPrimaryUrl(merged) !== getServerPrimaryUrl(s) ||
-              (updates.primaryLineName !== undefined &&
-                updates.primaryLineName !== s.primaryLineName) ||
+              ('primaryLineName' in updates && updates.primaryLineName !== s.primaryLineName) ||
               (updates.primaryProxyMode !== undefined &&
                 merged.primaryProxyMode !== s.primaryProxyMode) ||
               ('userAgent' in updates && updates.userAgent !== s.userAgent) ||
@@ -941,7 +954,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       }
     },
 
-    importServers: (importedServers, mode = 'merge') => {
+    importServers: (importedServers, mode = 'merge', preferredCurrentId) => {
       const normalizedImported = importedServers.map((s) => reconcileServerLines(s));
       set((state) => {
         let newServers: SavedServer[];
@@ -953,7 +966,10 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
         newServers.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
 
-        let nextCurrentId = state.currentServerId;
+        let nextCurrentId =
+          preferredCurrentId && newServers.some((s) => s.id === preferredCurrentId)
+            ? preferredCurrentId
+            : state.currentServerId;
         if (!nextCurrentId || !newServers.some((s) => s.id === nextCurrentId)) {
           nextCurrentId = newServers[0]?.id || null;
         }

@@ -219,7 +219,7 @@ function applyResolvedSnapshotToStores(
   runWithSyncApplySuppression(() => {
     // 1. 恢复 Emby 服务器（已通过 mergeConfigData 或 replace 模式得到权威列表，单次写入避免二次合并复活）
     if (Array.isArray(resolved.servers)) {
-      authStore.importServers(resolved.servers, 'replace');
+      authStore.importServers(resolved.servers, 'replace', resolved.currentServerId);
     }
 
     // 1.5 恢复 Emby 域名收集器设置与已收集域名列表
@@ -241,8 +241,8 @@ function applyResolvedSnapshotToStores(
       authStore.updateStreamSpeedTestConfig(resolved.streamSpeedTestConfig);
     }
 
-    // 3. 恢复弹幕节点
-    if (Array.isArray(resolved.danmuServers) && resolved.danmuServers.length > 0) {
+    // 3. 恢复弹幕节点（允许空数组传入，由 useDanmuStore 统一安全兜底）
+    if (Array.isArray(resolved.danmuServers)) {
       danmuStore.importServers(resolved.danmuServers, resolved.activeDanmuServerId, 'replace');
     }
 

@@ -34,6 +34,7 @@ import {
   type EmbyHostCollectorSettings,
 } from './embyHostCollector';
 import {
+  TOMBSTONE_TTL_MS,
   sanitizeMapEntryTimestamps,
   sanitizeSectionTimestamps,
   sanitizeTombstoneList,
@@ -65,7 +66,7 @@ export interface NoctaConfigData {
   secretsRedacted?: boolean;
   /** 各全局配置分节的最后修改时间戳（ms） */
   sectionUpdatedAt?: ConfigSectionTimestamps;
-  /** 字典类配置（画面布局、时间偏移）的逐条目修改时间戳（ms） */
+  /** 字典类配置（画面布局、时间偏移、弹幕绑定/跳过段删除记录）的逐条目时间戳（ms） */
   mapEntryUpdatedAt?: ConfigMapEntryTimestamps;
   /** 删除墓碑（防止多端合并时已删除的服务器或弹幕节点复活） */
   tombstones?: ConfigTombstones;
@@ -103,14 +104,37 @@ export function getDanmuServerSemanticKey(
   return (server.baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
 }
 
+function pickCanonicalId(
+  localId: string,
+  remoteId: string,
+  defaultPlaceholderId?: string
+): string {
+  const l = (localId || '').trim();
+  const r = (remoteId || '').trim();
+  if (!l) return r;
+  if (!r) return l;
+  if (l === r) return l;
+  if (defaultPlaceholderId) {
+    if (l === defaultPlaceholderId && r !== defaultPlaceholderId) return r;
+    if (r === defaultPlaceholderId && l !== defaultPlaceholderId) return l;
+  }
+  // 确定性字典序收敛，确保双端合并后得到完全一致的规范 ID，消除乒乓上传
+  return l < r ? l : r;
+}
+
 function resolveLegacyPreferRemote(context?: MergeConfigContext): boolean {
   if (context?.source === 'file_import') {
     return true;
   }
   const remoteExportedAt = context?.remoteExportedAt || 0;
   const lastSyncTime = context?.lastSyncTime || 0;
-  if (lastSyncTime > 0 && remoteExportedAt > 0) {
-    return remoteExportedAt > lastSyncTime;
+  if (remoteExportedAt > 0) {
+    if (lastSyncTime > 0) {
+      return remoteExportedAt > lastSyncTime;
+    }
+    // 首次同步（lastSyncTime <= 0）：远端已有存量备份时，未在本机显式修改过的无时间戳分节优先采用远端；
+    // 若本机在首次同步前修改过任何分节/服务器，其时间戳 > 0，在 l !== r 分支中本机仍优先胜出。
+    return true;
   }
   return false;
 }
@@ -201,6 +225,7 @@ export function mergeSingleEmbyServer(
     legacyPreferRemote?: boolean;
     localRedacted?: boolean;
     remoteRedacted?: boolean;
+    canonicalId?: string;
   }
 ): SavedServer {
   const existing = reconcileServerLines(rawLocal);
@@ -213,12 +238,15 @@ export function mergeSingleEmbyServer(
   const localCredAt = existing.credentialsUpdatedAt || 0;
   const remoteCredAt = r.credentialsUpdatedAt || 0;
   let useRemoteCred = shouldUseRemote(localCredAt, remoteCredAt, legacyPreferRemote);
+  let redactedOverride = false;
 
   // 脱敏备份防护：绝不用脱敏空凭据覆盖有效凭据；若本地缺凭据而远端有效则自动补齐
   if (useRemoteCred && remoteRedacted && !localRedacted) {
     useRemoteCred = false;
+    redactedOverride = true;
   } else if (!useRemoteCred && localRedacted && !remoteRedacted) {
     useRemoteCred = true;
+    redactedOverride = true;
   } else if (
     localCredAt === 0 &&
     remoteCredAt === 0 &&
@@ -232,21 +260,31 @@ export function mergeSingleEmbyServer(
 
   const credWinner = useRemoteCred ? r : existing;
   const credLoser = useRemoteCred ? existing : r;
-  const credMaxTs = Math.max(localCredAt, remoteCredAt);
+  // 因脱敏防护改判胜出方时，必须保持胜出方自身原始时间戳，避免将脱敏备份的高时间戳污染到本地旧凭据
+  const credEffectiveTs = redactedOverride
+    ? credWinner.credentialsUpdatedAt || 0
+    : Math.max(localCredAt, remoteCredAt);
 
   const winnerRedacted = useRemoteCred ? remoteRedacted : localRedacted;
-  // 若胜出方显式具备时间戳且未脱敏，则忠实保留其凭据（支持显式清空密码为 '' 或换址离线清空旧令牌）；
-  // 若双方均为无时间戳旧数据，则对空字符串做安全回退，避免旧数据丢失密码。
+  const sameUsername =
+    (credWinner.username || '').trim().toLowerCase() ===
+    (credLoser.username || '').trim().toLowerCase();
+
+  // 区分显式空密码 ('') 与遗留未记密码 (undefined)：
+  // - 胜出方显式具备时间戳且未脱敏时：若 password 为 '' 则尊重清空；若为 undefined 且同账号则回退保留败方已记住密码
+  // - 双方均无时间戳时：空串安全回退，避免旧数据丢失密码
   const resolvedPassword =
-    credMaxTs > 0 && !winnerRedacted
-      ? credWinner.password
+    credEffectiveTs > 0 && !winnerRedacted
+      ? credWinner.password === undefined && sameUsername && credLoser.password !== undefined
+        ? credLoser.password
+        : credWinner.password
       : credWinner.password || credLoser.password;
   const resolvedAccessToken =
-    credMaxTs > 0 && !winnerRedacted
+    credEffectiveTs > 0 && !winnerRedacted
       ? credWinner.accessToken
       : credWinner.accessToken || credLoser.accessToken;
   const resolvedUserId =
-    credMaxTs > 0 && !winnerRedacted && credWinner.accessToken === ''
+    credEffectiveTs > 0 && !winnerRedacted && credWinner.accessToken === ''
       ? credWinner.userId
       : credWinner.userId || credLoser.userId;
   const resolvedUsername = credWinner.username || credLoser.username;
@@ -286,18 +324,27 @@ export function mergeSingleEmbyServer(
   const useRemotePrimarySpeed =
     (r.primaryLastSpeedTestAt || 0) >= (existing.primaryLastSpeedTestAt || 0);
 
+  const canonicalId = options?.canonicalId || pickCanonicalId(existing.id, r.id);
+
   const merged = reconcileServerLines<SavedServer>({
     ...cfgLoser,
     ...cfgWinner,
-    // 保留本地 ID 以维持 currentServerId 与 embyHostsStore 映射稳定
-    id: existing.id || r.id,
+    id: canonicalId,
     name: cfgWinner.name || cfgLoser.name,
     primaryUrl: getServerPrimaryUrl(cfgWinner) || getServerPrimaryUrl(cfgLoser),
     primaryLineName:
-      cfgMaxTs > 0 ? cfgWinner.primaryLineName : cfgWinner.primaryLineName ?? cfgLoser.primaryLineName,
+      cfgMaxTs > 0
+        ? cfgWinner.primaryLineName
+        : cfgWinner.primaryLineName ?? cfgLoser.primaryLineName,
     primaryProxyMode: cfgWinner.primaryProxyMode ?? cfgLoser.primaryProxyMode,
-    userAgent: cfgMaxTs > 0 ? cfgWinner.userAgent : cfgWinner.userAgent !== undefined ? cfgWinner.userAgent : cfgLoser.userAgent,
-    proxyConfig: cfgMaxTs > 0 ? cfgWinner.proxyConfig : cfgWinner.proxyConfig ?? cfgLoser.proxyConfig,
+    userAgent:
+      cfgMaxTs > 0
+        ? cfgWinner.userAgent
+        : cfgWinner.userAgent !== undefined
+        ? cfgWinner.userAgent
+        : cfgLoser.userAgent,
+    proxyConfig:
+      cfgMaxTs > 0 ? cfgWinner.proxyConfig : cfgWinner.proxyConfig ?? cfgLoser.proxyConfig,
     directLibrary:
       cfgMaxTs > 0
         ? cfgWinner.directLibrary
@@ -340,7 +387,7 @@ export function mergeSingleEmbyServer(
       ? r.primaryLastSpeedTestError
       : existing.primaryLastSpeedTestError,
     lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
-    credentialsUpdatedAt: credMaxTs > 0 ? credMaxTs : undefined,
+    credentialsUpdatedAt: credEffectiveTs > 0 ? credEffectiveTs : undefined,
     configUpdatedAt: cfgMaxTs > 0 ? cfgMaxTs : undefined,
     linesUpdatedAt,
     activeLineUpdatedAt: activeLineMaxTs > 0 ? activeLineMaxTs : undefined,
@@ -392,6 +439,7 @@ export function mergeEmbyServerLists(
 ): {
   servers: SavedServer[];
   tombstones: DeletedItemTombstone[];
+  idRemap: Map<string, string>;
 } {
   const now = options?.now ?? Date.now();
   const legacyPreferRemote = options?.legacyPreferRemote ?? false;
@@ -399,6 +447,7 @@ export function mergeEmbyServerLists(
   const mergedList: SavedServer[] = [];
   const indexById = new Map<string, number>();
   const indexByKey = new Map<string, number>();
+  const idRemap = new Map<string, string>();
 
   for (const raw of localServers || []) {
     const s = reconcileServerLines(raw);
@@ -420,14 +469,36 @@ export function mergeEmbyServerLists(
     }
 
     if (matchedIdx !== undefined) {
-      const merged = mergeSingleEmbyServer(mergedList[matchedIdx], r, {
+      const prev = mergedList[matchedIdx];
+      const prevId = prev.id;
+      const prevKey = getEmbyServerSemanticKey(prev);
+      const canonicalId = pickCanonicalId(prev.id, r.id);
+
+      const merged = mergeSingleEmbyServer(prev, r, {
         legacyPreferRemote,
         localRedacted: options?.localRedacted,
         remoteRedacted: options?.remoteRedacted,
+        canonicalId,
       });
+
+      if (prevId && prevId !== merged.id) {
+        idRemap.set(prevId, merged.id);
+        if (indexById.get(prevId) === matchedIdx) {
+          indexById.delete(prevId);
+        }
+      }
+      if (r.id && r.id !== merged.id) {
+        idRemap.set(r.id, merged.id);
+      }
+
+      const nextKey = getEmbyServerSemanticKey(merged);
+      if (prevKey !== nextKey && indexByKey.get(prevKey) === matchedIdx) {
+        indexByKey.delete(prevKey);
+      }
+
       mergedList[matchedIdx] = merged;
       if (merged.id) indexById.set(merged.id, matchedIdx);
-      indexByKey.set(getEmbyServerSemanticKey(merged), matchedIdx);
+      indexByKey.set(nextKey, matchedIdx);
     } else {
       const idx = mergedList.length;
       mergedList.push(r);
@@ -482,6 +553,7 @@ export function mergeEmbyServerLists(
   return {
     servers: survivingServers,
     tombstones: survivingTombstones,
+    idRemap,
   };
 }
 
@@ -497,10 +569,12 @@ function mergeDanmuServerLists(
 ): {
   danmuServers: DanmuServerEntry[];
   tombstones: DeletedItemTombstone[];
+  idRemap: Map<string, string>;
 } {
   const mergedList: DanmuServerEntry[] = [];
   const indexById = new Map<string, number>();
   const indexByKey = new Map<string, number>();
+  const idRemap = new Map<string, string>();
 
   for (const s of localServers || []) {
     const idx = mergedList.length;
@@ -520,17 +594,20 @@ function mergeDanmuServerLists(
 
     if (matchedIdx !== undefined) {
       const existing = mergedList[matchedIdx];
+      const prevId = existing.id;
+      const prevKey = getDanmuServerSemanticKey(existing);
       const localAt = existing.updatedAt || 0;
       const remoteAt = r.updatedAt || 0;
       const useRemote = shouldUseRemote(localAt, remoteAt, options.legacyPreferRemote);
       const winner = useRemote ? r : existing;
       const loser = useRemote ? existing : r;
       const maxTs = Math.max(localAt, remoteAt);
+      const canonicalId = pickCanonicalId(existing.id, r.id, 'default-local');
 
       const merged: DanmuServerEntry = {
         ...loser,
         ...winner,
-        id: existing.id || r.id,
+        id: canonicalId,
         // 保留本机运行态测速状态，避免远端旧离线状态污染本机 UI
         status: existing.status ?? r.status,
         latency: existing.latency ?? r.latency,
@@ -538,9 +615,25 @@ function mergeDanmuServerLists(
         token: maxTs > 0 ? winner.token : winner.token || loser.token,
         updatedAt: maxTs > 0 ? maxTs : undefined,
       };
+
+      if (prevId && prevId !== merged.id) {
+        idRemap.set(prevId, merged.id);
+        if (indexById.get(prevId) === matchedIdx) {
+          indexById.delete(prevId);
+        }
+      }
+      if (r.id && r.id !== merged.id) {
+        idRemap.set(r.id, merged.id);
+      }
+
+      const nextKey = getDanmuServerSemanticKey(merged);
+      if (prevKey !== nextKey && indexByKey.get(prevKey) === matchedIdx) {
+        indexByKey.delete(prevKey);
+      }
+
       mergedList[matchedIdx] = merged;
       if (merged.id) indexById.set(merged.id, matchedIdx);
-      indexByKey.set(getDanmuServerSemanticKey(merged), matchedIdx);
+      indexByKey.set(nextKey, matchedIdx);
     } else {
       const idx = mergedList.length;
       mergedList.push({ ...r });
@@ -583,6 +676,7 @@ function mergeDanmuServerLists(
   return {
     danmuServers: surviving,
     tombstones: survivingTombstones,
+    idRemap,
   };
 }
 
@@ -591,14 +685,21 @@ function mergeLwwRecord<T>(
   remoteMap: Record<string, T> | undefined,
   localTsMap: Record<string, number> | undefined,
   remoteTsMap: Record<string, number> | undefined,
-  legacyPreferRemote: boolean
+  legacyPreferRemote: boolean,
+  now: number
 ): {
   merged: Record<string, T>;
   timestamps: Record<string, number>;
 } {
   const merged: Record<string, T> = {};
   const timestamps: Record<string, number> = {};
-  const keys = new Set([...Object.keys(localMap || {}), ...Object.keys(remoteMap || {})]);
+  const cutoff = now - TOMBSTONE_TTL_MS;
+  const keys = new Set([
+    ...Object.keys(localMap || {}),
+    ...Object.keys(remoteMap || {}),
+    ...Object.keys(localTsMap || {}),
+    ...Object.keys(remoteTsMap || {}),
+  ]);
 
   for (const k of keys) {
     const hasLocal = localMap !== undefined && Object.prototype.hasOwnProperty.call(localMap, k);
@@ -607,20 +708,89 @@ function mergeLwwRecord<T>(
     const rTs = remoteTsMap?.[k] || 0;
 
     if (hasLocal && !hasRemote) {
-      merged[k] = localMap![k];
-      if (lTs > 0) timestamps[k] = lTs;
+      if (rTs > lTs) {
+        // 远端于更晚时间显式删除了该条目 -> 保持删除态并保留墓碑时间戳（TTL 内）
+        if (rTs >= cutoff) timestamps[k] = rTs;
+      } else {
+        merged[k] = localMap![k];
+        const maxTs = Math.max(lTs, rTs);
+        if (maxTs > 0) timestamps[k] = maxTs;
+      }
     } else if (!hasLocal && hasRemote) {
-      merged[k] = remoteMap![k];
-      if (rTs > 0) timestamps[k] = rTs;
+      if (lTs > rTs) {
+        // 本地于更晚时间显式删除了该条目（如 resetVideoLayout）-> 保持删除态，不再复活
+        if (lTs >= cutoff) timestamps[k] = lTs;
+      } else {
+        merged[k] = remoteMap![k];
+        const maxTs = Math.max(lTs, rTs);
+        if (maxTs > 0) timestamps[k] = maxTs;
+      }
     } else if (hasLocal && hasRemote) {
       const useRemote = shouldUseRemote(lTs, rTs, legacyPreferRemote);
       merged[k] = useRemote ? remoteMap![k] : localMap![k];
       const maxTs = Math.max(lTs, rTs);
       if (maxTs > 0) timestamps[k] = maxTs;
+    } else {
+      // 双端均已删除但仍存在墓碑时间戳 -> 在 TTL 内继续透传以同步至其他离线设备
+      const maxTs = Math.max(lTs, rTs);
+      if (maxTs >= cutoff) {
+        timestamps[k] = maxTs;
+      }
     }
   }
 
   return { merged, timestamps };
+}
+
+function mergeTimestampedRecordWithDeletes<T>(
+  localMap: Record<string, T> | undefined,
+  remoteMap: Record<string, T> | undefined,
+  getEntryTs: (entry: T) => number,
+  localDelTs: Record<string, number> | undefined,
+  remoteDelTs: Record<string, number> | undefined,
+  now: number
+): {
+  merged: Record<string, T>;
+  deleteTimestamps: Record<string, number>;
+} {
+  const merged: Record<string, T> = {};
+  const deleteTimestamps: Record<string, number> = {};
+  const cutoff = now - TOMBSTONE_TTL_MS;
+  const keys = new Set([
+    ...Object.keys(localMap || {}),
+    ...Object.keys(remoteMap || {}),
+    ...Object.keys(localDelTs || {}),
+    ...Object.keys(remoteDelTs || {}),
+  ]);
+
+  for (const k of keys) {
+    const localEntry = localMap?.[k];
+    const remoteEntry = remoteMap?.[k];
+    const delTs = Math.max(localDelTs?.[k] || 0, remoteDelTs?.[k] || 0);
+
+    let winner: T | undefined;
+    if (localEntry && remoteEntry) {
+      winner = getEntryTs(remoteEntry) >= getEntryTs(localEntry) ? remoteEntry : localEntry;
+    } else {
+      winner = localEntry || remoteEntry;
+    }
+
+    if (winner) {
+      const entryTs = getEntryTs(winner);
+      if (delTs > entryTs) {
+        // 删除时间晚于该条目最后修改时间 -> 执行删除并保留墓碑
+        if (delTs >= cutoff) {
+          deleteTimestamps[k] = delTs;
+        }
+      } else {
+        merged[k] = winner;
+      }
+    } else if (delTs >= cutoff) {
+      deleteTimestamps[k] = delTs;
+    }
+  }
+
+  return { merged, deleteTimestamps };
 }
 
 function deepEqual(a: unknown, b: unknown): boolean {
@@ -649,26 +819,55 @@ function deepEqual(a: unknown, b: unknown): boolean {
 }
 
 function pickServerConnectionFingerprint(servers: SavedServer[]) {
-  return servers.map((s) => ({
-    id: s.id,
-    url: s.url,
-    primaryUrl: s.primaryUrl,
-    primaryProxyMode: s.primaryProxyMode,
-    activeLineId: s.activeLineId,
-    username: s.username,
-    userId: s.userId,
-    password: s.password,
-    accessToken: s.accessToken,
-    userAgent: s.userAgent,
-    proxyConfig: s.proxyConfig,
-    directLibrary: s.directLibrary,
-    directPlayback: s.directPlayback,
-    backupLines: (s.backupLines || []).map((l) => ({
-      id: l.id,
-      url: l.url,
-      proxyMode: l.proxyMode,
-    })),
-  }));
+  return [...servers]
+    .sort((a, b) => (a.id || '').localeCompare(b.id || ''))
+    .map((s) => ({
+      id: s.id,
+      url: s.url,
+      primaryUrl: s.primaryUrl,
+      primaryProxyMode: s.primaryProxyMode,
+      activeLineId: s.activeLineId,
+      username: s.username,
+      userId: s.userId,
+      password: s.password,
+      accessToken: s.accessToken,
+      userAgent: s.userAgent,
+      proxyConfig: s.proxyConfig,
+      directLibrary: s.directLibrary,
+      directPlayback: s.directPlayback,
+      backupLines: (s.backupLines || []).map((l) => ({
+        id: l.id,
+        url: l.url,
+        proxyMode: l.proxyMode,
+      })),
+    }));
+}
+
+/**
+ * 剥离本机运行态/私有选择字段后再比对远端差异，避免不同设备停留在不同服务器或弹幕延迟不同导致无限乒乓上传
+ */
+function normalizeForRemoteDiff(
+  data: NoctaConfigData,
+  validServerIds: Set<string>,
+  validDanmuIds: Set<string>
+): Record<string, unknown> {
+  const { currentServerId, activeDanmuServerId, danmuServers, ...rest } = data;
+  const cleanDanmu = (danmuServers || []).map((entry) => {
+    const { status: _s, latency: _l, errorMessage: _e, ...persistent } = entry;
+    return persistent;
+  });
+
+  return {
+    ...rest,
+    danmuServers: cleanDanmu,
+    // 只要双方都指向有效条目，本机当前选中的服务器/弹幕节点不触发乒乓回写；仅当原选中的条目失效时才更新
+    currentServerId:
+      currentServerId && validServerIds.has(currentServerId) ? '__VALID__' : currentServerId,
+    activeDanmuServerId:
+      activeDanmuServerId && validDanmuIds.has(activeDanmuServerId)
+        ? '__VALID__'
+        : activeDanmuServerId,
+  };
 }
 
 /**
@@ -696,55 +895,71 @@ export function mergeConfigDataWithReport(
     return shouldUseRemote(lTs, rTs, legacyPreferRemote);
   };
 
-  // 1. Emby 服务器合并（语义分组 LWW + ID/语义键去重 + 删除墓碑）
-  const { servers: mergedServers, tombstones: mergedServerTombstones } = mergeEmbyServerLists(
-    local.servers || [],
-    remote.servers || [],
-    {
-      legacyPreferRemote,
-      localRedacted: local.secretsRedacted,
-      remoteRedacted: remote.secretsRedacted,
-      localTombstones: local.tombstones?.servers,
-      remoteTombstones: remote.tombstones?.servers,
-      now,
-    }
-  );
-
-  // 2. 弹幕 API 节点合并（LWW + ID/URL 去重 + 删除墓碑）
-  const { danmuServers: mergedDanmuServers, tombstones: mergedDanmuTombstones } =
-    mergeDanmuServerLists(local.danmuServers || [], remote.danmuServers || [], {
-      legacyPreferRemote,
-      localTombstones: local.tombstones?.danmuServers,
-      remoteTombstones: remote.tombstones?.danmuServers,
-      now,
-    });
-
-  // 3. 弹幕绑定记录合并（按 itemId，以最新 boundAt 为准）
-  const mergedBindings: Record<string, DanmakuBinding> = { ...(local.danmakuBindings || {}) };
-  Object.entries(remote.danmakuBindings || {}).forEach(([itemId, binding]) => {
-    const existing = mergedBindings[itemId];
-    if (!existing || (binding.boundAt || 0) >= (existing.boundAt || 0)) {
-      mergedBindings[itemId] = binding;
-    }
+  // 1. Emby 服务器合并（语义分组 LWW + 规范 ID 收敛 + 删除墓碑）
+  const {
+    servers: mergedServers,
+    tombstones: mergedServerTombstones,
+    idRemap: serverIdRemap,
+  } = mergeEmbyServerLists(local.servers || [], remote.servers || [], {
+    legacyPreferRemote,
+    localRedacted: local.secretsRedacted,
+    remoteRedacted: remote.secretsRedacted,
+    localTombstones: local.tombstones?.servers,
+    remoteTombstones: remote.tombstones?.servers,
+    now,
   });
 
-  // 4 & 5. 视频时间偏移与画面排版偏好合并（逐条目 LWW）
-  const localMapTs = sanitizeMapEntryTimestamps(local.mapEntryUpdatedAt);
-  const remoteMapTs = sanitizeMapEntryTimestamps(remote.mapEntryUpdatedAt);
+  // 2. 弹幕 API 节点合并（LWW + 规范 ID 收敛 + 删除墓碑）
+  const {
+    danmuServers: mergedDanmuServers,
+    tombstones: mergedDanmuTombstones,
+    idRemap: danmuIdRemap,
+  } = mergeDanmuServerLists(local.danmuServers || [], remote.danmuServers || [], {
+    legacyPreferRemote,
+    localTombstones: local.tombstones?.danmuServers,
+    remoteTombstones: remote.tombstones?.danmuServers,
+    now,
+  });
 
+  const localMapTs = sanitizeMapEntryTimestamps(local.mapEntryUpdatedAt, now);
+  const remoteMapTs = sanitizeMapEntryTimestamps(remote.mapEntryUpdatedAt, now);
+
+  // 3. 弹幕绑定记录合并（按 boundAt LWW + 解绑删除时间戳防复活）
+  const bindingsResult = mergeTimestampedRecordWithDeletes(
+    local.danmakuBindings,
+    remote.danmakuBindings,
+    (entry) => entry.boundAt || 0,
+    localMapTs.danmakuBindings,
+    remoteMapTs.danmakuBindings,
+    now
+  );
+
+  // 4 & 5. 视频时间偏移与画面排版偏好合并（逐条目 LWW + 重置删除防复活）
   const offsetsResult = mergeLwwRecord(
     local.itemOffsets,
     remote.itemOffsets,
     localMapTs.itemOffsets,
     remoteMapTs.itemOffsets,
-    legacyPreferRemote
+    legacyPreferRemote,
+    now
   );
   const layoutsResult = mergeLwwRecord(
     local.videoLayouts,
     remote.videoLayouts,
     localMapTs.videoLayouts,
     remoteMapTs.videoLayouts,
-    legacyPreferRemote
+    legacyPreferRemote,
+    now
+  );
+
+  // 6. 片头片尾标记合并（按 updatedAt LWW + 清空删除时间戳防复活）
+  const skipSegmentsResult = mergeTimestampedRecordWithDeletes(
+    local.skipSegments,
+    remote.skipSegments,
+    (entry) => entry.updatedAt || 0,
+    localMapTs.skipSegments,
+    remoteMapTs.skipSegments,
+    now
   );
 
   const mergedMapEntryTs: ConfigMapEntryTimestamps = {};
@@ -754,15 +969,12 @@ export function mergeConfigDataWithReport(
   if (Object.keys(offsetsResult.timestamps).length > 0) {
     mergedMapEntryTs.itemOffsets = offsetsResult.timestamps;
   }
-
-  // 6. 片头片尾标记合并（按 updatedAt 时间戳为准）
-  const mergedSkipSegments: Record<string, SkipSegments> = { ...(local.skipSegments || {}) };
-  Object.entries(remote.skipSegments || {}).forEach(([key, segments]) => {
-    const existing = mergedSkipSegments[key];
-    if (!existing || (segments.updatedAt || 0) >= (existing.updatedAt || 0)) {
-      mergedSkipSegments[key] = segments;
-    }
-  });
+  if (Object.keys(bindingsResult.deleteTimestamps).length > 0) {
+    mergedMapEntryTs.danmakuBindings = bindingsResult.deleteTimestamps;
+  }
+  if (Object.keys(skipSegmentsResult.deleteTimestamps).length > 0) {
+    mergedMapEntryTs.skipSegments = skipSegmentsResult.deleteTimestamps;
+  }
 
   // 7. 弹幕偏好与屏蔽词合并（分节 LWW；双方均为旧版无时间戳时保留屏蔽词并集）
   const useRemoteDanmaku = pickSection('danmakuSettings');
@@ -835,7 +1047,16 @@ export function mergeConfigDataWithReport(
       };
 
   const useRemotePlayerPrefs = pickSection('playerPreferences');
-  const mergedPlayerPrefs = useRemotePlayerPrefs
+  const playerPrefsHasTimestamp = Boolean(
+    localSecTs.playerPreferences || remoteSecTs.playerPreferences
+  );
+  // 存在分节时间戳时直接以默认值为基底规范化胜出方，防止败方已清空的可选语言偏好回渗
+  const mergedPlayerPrefs = playerPrefsHasTimestamp
+    ? normalizePlayerPreferences(
+        useRemotePlayerPrefs ? remote.playerPreferences : local.playerPreferences,
+        DEFAULT_PLAYER_PREFERENCES
+      )
+    : useRemotePlayerPrefs
     ? normalizePlayerPreferences(
         remote.playerPreferences,
         normalizePlayerPreferences(local.playerPreferences, DEFAULT_PLAYER_PREFERENCES)
@@ -871,21 +1092,32 @@ export function mergeConfigDataWithReport(
     );
   }
 
-  // 10. 当前选中项保持本机稳定，若已删除则回退
+  // 10. 当前选中项保持本机稳定（若发生规范 ID 收敛则自动重映射，若已删除则回退）
+  const remappedLocalServerId = local.currentServerId
+    ? serverIdRemap.get(local.currentServerId) || local.currentServerId
+    : null;
+  const remappedRemoteServerId = remote.currentServerId
+    ? serverIdRemap.get(remote.currentServerId) || remote.currentServerId
+    : null;
   const nextCurrentServerId =
-    local.currentServerId && mergedServers.some((s) => s.id === local.currentServerId)
-      ? local.currentServerId
-      : remote.currentServerId && mergedServers.some((s) => s.id === remote.currentServerId)
-      ? remote.currentServerId
+    remappedLocalServerId && mergedServers.some((s) => s.id === remappedLocalServerId)
+      ? remappedLocalServerId
+      : remappedRemoteServerId && mergedServers.some((s) => s.id === remappedRemoteServerId)
+      ? remappedRemoteServerId
       : mergedServers[0]?.id || null;
 
+  const remappedLocalDanmuId = local.activeDanmuServerId
+    ? danmuIdRemap.get(local.activeDanmuServerId) || local.activeDanmuServerId
+    : '';
+  const remappedRemoteDanmuId = remote.activeDanmuServerId
+    ? danmuIdRemap.get(remote.activeDanmuServerId) || remote.activeDanmuServerId
+    : '';
   const nextActiveDanmuId =
-    local.activeDanmuServerId && mergedDanmuServers.some((s) => s.id === local.activeDanmuServerId)
-      ? local.activeDanmuServerId
-      : remote.activeDanmuServerId &&
-        mergedDanmuServers.some((s) => s.id === remote.activeDanmuServerId)
-      ? remote.activeDanmuServerId
-      : mergedDanmuServers[0]?.id || local.activeDanmuServerId || remote.activeDanmuServerId;
+    remappedLocalDanmuId && mergedDanmuServers.some((s) => s.id === remappedLocalDanmuId)
+      ? remappedLocalDanmuId
+      : remappedRemoteDanmuId && mergedDanmuServers.some((s) => s.id === remappedRemoteDanmuId)
+      ? remappedRemoteDanmuId
+      : mergedDanmuServers[0]?.id || remappedLocalDanmuId || remappedRemoteDanmuId;
 
   const mergedTombstones: ConfigTombstones = {};
   if (mergedServerTombstones.length > 0) {
@@ -906,8 +1138,8 @@ export function mergeConfigDataWithReport(
     engineType: mergedEngineType,
     videoLayouts: layoutsResult.merged,
     itemOffsets: offsetsResult.merged,
-    danmakuBindings: mergedBindings,
-    skipSegments: mergedSkipSegments,
+    danmakuBindings: bindingsResult.merged,
+    skipSegments: skipSegmentsResult.merged,
     skipSettings: mergedSkipSettings,
     playerPreferences: mergedPlayerPrefs,
     embyCollectedHosts: mergedCollectedHosts,
@@ -917,8 +1149,14 @@ export function mergeConfigDataWithReport(
     ...(Object.keys(mergedTombstones).length > 0 ? { tombstones: mergedTombstones } : {}),
   };
 
+  const validServerIds = new Set(mergedServers.map((s) => s.id));
+  const validDanmuIds = new Set(mergedDanmuServers.map((s) => s.id));
+
   const localChanged = !deepEqual(local, merged);
-  const remoteChanged = !deepEqual(remote, merged);
+  const remoteChanged = !deepEqual(
+    normalizeForRemoteDiff(remote, validServerIds, validDanmuIds),
+    normalizeForRemoteDiff(merged, validServerIds, validDanmuIds)
+  );
   const serversOrProxyChanged =
     !deepEqual(
       pickServerConnectionFingerprint(local.servers || []),

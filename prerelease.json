@@ -1,31 +1,31 @@
 {
-  "version": "0.3.14",
-  "notes": "### 🚀 新功能\n- **Emby/Jellyfin 服务器多备用线路与独立代理策略**：支持为同一台服务器配置多条反代 / CDN / 直连备用线路（共享账号与令牌），每条线路可独立选择「跟随全局 / 强制直连 / 强制代理」连接方式，统一覆盖媒体库 API、Rust `nocta-img` 图片代理、MPV 视频播放、内置中转、链路诊断及下一集预加载。\n- **首页顶栏一键切换线路与并发测速**：配置备用线路后，顶栏服务器切换器旁自动展示轻盈的「线路切换」胶囊菜单（适配明暗双主题与 Hero 透明叠层态），支持全部线路一键并发测速、实时延迟徽章展示、一键切线并自动清缓存刷新影视/音乐首页，并支持直达对应服务器的线路编辑表单。\n- **备用线路编辑器与多端云同步去重合并**：在「设置 → Emby 服务器」与「Emby 服务器管理弹窗」内置统一线路编辑器（支持单条/全量测速与增删改）；云同步与配置导入升级为按「主线路地址 + 用户名」去重并按 URL 智能合并备用线路及激活态，100% 向下兼容旧版配置。",
-  "pub_date": "2026-12-02T04:33:49.875Z",
+  "version": "0.3.15",
+  "notes": "### 🚀 新功能\n- **基于真实流媒体原画下载的实际最大网速测试**：新增 Rust 原生零落盘流式测速引擎，自动挑选 Emby/Jellyfin 媒体库大体积原画直链（100% 零转码且不写入观看历史），完整遵循对应线路的「跟随全局 / 直连 / 代理」、SOCKS5H 远端 DNS 解析与 302 跨域鉴权剥离策略；通过 1 秒滑动窗口平滑突发假尖峰并支持小文件自动循环续测，精准测出真实最大下载吞吐。\n- **可自定义测速时长与单次流量上限**：默认单次测速 **60 秒**，在「设置 → Emby 服务器」新增「流媒体下载测速设置」卡片，支持 `10s / 30s / 60s / 120s` 预设或 `5–180s` 自定义秒数，以及 `不限 / 128MB / 512MB / 1GB / 2GB` 可选流量保护，配置与各线路历史峰值网速均纳入多端云同步。\n- **多入口实时进度与全局单任务互斥调度**：顶栏「线路切换」胶囊、设置页服务器列表、服务器管理弹窗与备用线路编辑器全面接入单条/串行批量测网速与实时进度条，全局严格单任务互斥防抢带宽，支持随时中止并保留已测得的有效峰值（`>= 500ms`），后台测速关闭菜单或切页不中断。",
+  "pub_date": "2026-12-02T13:33:27.164Z",
   "platforms": {
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVZpbWRZWlRZS3o3MzVIaUNzKzkzSG5WSkVtanAwZGpPdWtUMlp5RExrdHo2WkxwVGdtUWNWYnJqTFE1d0Q4V0FORVpFOVhwTVM2UkZMZW5FY0dhendjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTg1NjUzCWZpbGU6Tm9jdGFfMC4zLjE0X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMy4xNAoyZHBwc2ptNmR5eXlqYmo2SXJ3c1RiNW9hTjdGZnE5S1RDS0hUWUhuQUhXc0JHampJZTVFanZEM3JDUXlYSVR2bGNFcTZibmE5cUY0Zi9XRENIUDJBUT09Cg==",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.14/Nocta_0.3.14_linux_amd64.deb"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVdFb1J1NzVYOUJiZldkbGVOeE1aSTBqNDRiWnU4Q3ZhL09DVUYrMmtQNTJWdjZPY0ZZZUdBS1NjbDZaMlIxZzQ5TTZHUUY3WnRDd3NjUzFJaFVIM3cwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE3NzU2CWZpbGU6Tm9jdGFfMC4zLjE1X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMy4xNQpJN2NaZG4vU1RwakVmVCtqZHM0YnNXUENHNkRQN3ZYd1pFVm5oZ3dJMjV6NUdIOXpqTXh2U1ZpdmIvRjFGcldkWWRVUzVxTzRZYmdpUFpVYzdjMUtCdz09Cg==",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.15/Nocta_0.3.15_linux_amd64.deb"
     },
     "linux-x86_64-deb": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVZpbWRZWlRZS3o3MzVIaUNzKzkzSG5WSkVtanAwZGpPdWtUMlp5RExrdHo2WkxwVGdtUWNWYnJqTFE1d0Q4V0FORVpFOVhwTVM2UkZMZW5FY0dhendjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTg1NjUzCWZpbGU6Tm9jdGFfMC4zLjE0X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMy4xNAoyZHBwc2ptNmR5eXlqYmo2SXJ3c1RiNW9hTjdGZnE5S1RDS0hUWUhuQUhXc0JHampJZTVFanZEM3JDUXlYSVR2bGNFcTZibmE5cUY0Zi9XRENIUDJBUT09Cg==",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.14/Nocta_0.3.14_linux_amd64.deb"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVdFb1J1NzVYOUJiZldkbGVOeE1aSTBqNDRiWnU4Q3ZhL09DVUYrMmtQNTJWdjZPY0ZZZUdBS1NjbDZaMlIxZzQ5TTZHUUY3WnRDd3NjUzFJaFVIM3cwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE3NzU2CWZpbGU6Tm9jdGFfMC4zLjE1X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMy4xNQpJN2NaZG4vU1RwakVmVCtqZHM0YnNXUENHNkRQN3ZYd1pFVm5oZ3dJMjV6NUdIOXpqTXh2U1ZpdmIvRjFGcldkWWRVUzVxTzRZYmdpUFpVYzdjMUtCdz09Cg==",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.15/Nocta_0.3.15_linux_amd64.deb"
     },
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVWFDSkF5OEZYR0lGeDh3L0JvZWpySDhXSzJCNXkrWURHd0JNRHFEeU1qT3hLdmVBOXNsRkFYMUVMcTlyaFRWQldzMjNaWjVjSm5uWlZzQ1BnREtjd3dZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTg2MDExCWZpbGU6Tm9jdGEuYXBwLnRhci5negl2ZXJzaW9uOjAuMy4xNApoRVRPZUlSUk93cnhSM3NzSWlHcHJCVFA2S0h5enJ2NkZxQkE2NFJTR1JFWXZYNUdoQXBpVGlOSDhLMnNhdjZYRmJxVWFPZlMreHRQRkNKVHdubDRCZz09Cg==",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.14/Nocta_0.3.14_macos_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVEyaXNKTFFmSHlneVdCRm90V1FzK1BxdHZpdDZRNFNvWHpnQjJEWXpLazJJWlZyK2VBR00wUnZqVWxEVjZ2WDIrTlNPWlNPRS9MeStBUllKaWxCa2dzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE4MDkyCWZpbGU6Tm9jdGEuYXBwLnRhci5negl2ZXJzaW9uOjAuMy4xNQpHWHlrOUxBMkcybUc0eVh5RWZlTGFzbjZJVU5oMGtiZmJQK1liMWJjd2FpTEU1Yy81N2h4Zi80THhNNmF0NWlEUndGY0g4aFFwVkkxV01LNEJaWWlCQT09Cg==",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.15/Nocta_0.3.15_macos_aarch64.app.tar.gz"
     },
     "darwin-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVpQK0o2VXhNVUNkT1RUMTZBL1RXakI2SDBxaGRMUVlCampyLzA1R1JnNUlWMHJJSFhyZ3hkeFZWQVo3b3FodXI2SUw0UW1DUjlsaGtXZUFQdXR5L3c4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTg1Nzc1CWZpbGU6Tm9jdGEuYXBwLnRhci5negl2ZXJzaW9uOjAuMy4xNApxQkVnZVFxS2hLNksvQUN1OGZGcjJZcDNTL0wxN3lMZTVNWTRCUk95REdVVW5LckJiS01lZjgzSFNvMjBXczFVRmFDK3Y2TzExK1puZWtWM08rKzNEZz09Cg==",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.14/Nocta_0.3.14_macos_x64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVlSRGhGaGluN3NaTmVSUUZYWVlIYUFZOElmT0dCVC8zLzh3aDBPZGY2aFZXZENoQzJQOG1kRHErNnJWM2ttSDQ1dUxkUGVScHV3bEVsUHRHU24xNXdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE4Mzg1CWZpbGU6Tm9jdGEuYXBwLnRhci5negl2ZXJzaW9uOjAuMy4xNQpkeml4MmpDSXExemFkMnZBVVYyWU9sRW1HYUxGc0ZwKytadDVDUVoyNVRPbXVmMTBoUVlNRXJwKzUyeTlRN2RXVDJCQzJkYlF3R3ZKUFlZNzVNVU5Ddz09Cg==",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.15/Nocta_0.3.15_macos_x64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVJLbjVPY1h3RU1tR2tHekxkQzRaM01na3NJcVdtc3FOS3Y0TzNVVmYrUTRUaENpd0h0SzV6cFBXWExXa3NQS1lpRXVHTXdYcTl6QkhPYVRMNXA1SEE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTg1NjgxCWZpbGU6Tm9jdGFfMC4zLjE0X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMTQKdDVkTTlXT1Iya1dCZHNWU3RqRnpreEJYWmE1OVVYK1lCT0dlOUd1SUp5ZlI0dStqSmdSQVkwWXo1c1NOOGlFek9LNmJtalI0Z0tjOGIwT2tTbWNVQnc9PQo=",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.14/Nocta_0.3.14_windows_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVFLTzNzeHlrNU5iRktwUGV0N1g2QjBOUEJQWlFuM2txa3laSjNkaUZUZW5VSlgvaWNZaWExRlJ0NDAzTzIxYXBVeU96aEt2cklWR1d1VWxVdHV0Q3dJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE3NzYwCWZpbGU6Tm9jdGFfMC4zLjE1X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMTUKeVRrbDRwY1IvQ0JWUTErOG9EM2x6UHBRU2pKaDg2SVpPRG5DWi8vL2lrT2RFZFVuVGFielk3U0Jaam9FRC9lVHJFTVJyOXZTUlpoVUR4TVNXUWY1RFE9PQo=",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.15/Nocta_0.3.15_windows_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVJLbjVPY1h3RU1tR2tHekxkQzRaM01na3NJcVdtc3FOS3Y0TzNVVmYrUTRUaENpd0h0SzV6cFBXWExXa3NQS1lpRXVHTXdYcTl6QkhPYVRMNXA1SEE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTg1NjgxCWZpbGU6Tm9jdGFfMC4zLjE0X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMTQKdDVkTTlXT1Iya1dCZHNWU3RqRnpreEJYWmE1OVVYK1lCT0dlOUd1SUp5ZlI0dStqSmdSQVkwWXo1c1NOOGlFek9LNmJtalI0Z0tjOGIwT2tTbWNVQnc9PQo=",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.14/Nocta_0.3.14_windows_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVFLTzNzeHlrNU5iRktwUGV0N1g2QjBOUEJQWlFuM2txa3laSjNkaUZUZW5VSlgvaWNZaWExRlJ0NDAzTzIxYXBVeU96aEt2cklWR1d1VWxVdHV0Q3dJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE3NzYwCWZpbGU6Tm9jdGFfMC4zLjE1X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMTUKeVRrbDRwY1IvQ0JWUTErOG9EM2x6UHBRU2pKaDg2SVpPRG5DWi8vL2lrT2RFZFVuVGFielk3U0Jaam9FRC9lVHJFTVJyOXZTUlpoVUR4TVNXUWY1RFE9PQo=",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.15/Nocta_0.3.15_windows_x64-setup.exe"
     }
   }
 }

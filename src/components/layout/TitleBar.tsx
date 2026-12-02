@@ -17,6 +17,7 @@ import {
 import { isTauriEnvironment } from '../../api/http';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ServerSwitcherDropdown } from './ServerSwitcherDropdown';
+import { RouteSwitcherDropdown } from './RouteSwitcherDropdown';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { hasUnignoredUpdate, useUpdaterStore } from '../../stores/useUpdaterStore';
 import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
@@ -299,12 +300,21 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
         </button>
 
         {currentServer ? (
-          <ServerSwitcherDropdown
-            targetHomePath={isMusicSpace ? '/music' : '/'}
-            onOpenManageModal={() => navigate('/settings')}
-            onOpenAddModal={onOpenAddServerModal}
-            overlayMode={isHeroOverlay}
-          />
+          <>
+            <ServerSwitcherDropdown
+              targetHomePath={isMusicSpace ? '/music' : '/'}
+              onOpenManageModal={() => navigate('/settings?tab=servers')}
+              onOpenAddModal={onOpenAddServerModal}
+              overlayMode={isHeroOverlay}
+            />
+            <RouteSwitcherDropdown
+              targetHomePath={isMusicSpace ? '/music' : '/'}
+              overlayMode={isHeroOverlay}
+              onManageRoutes={(serverId) =>
+                navigate(`/settings?tab=servers&editServer=${encodeURIComponent(serverId)}`)
+              }
+            />
+          </>
         ) : (
           <button
             onClick={() => navigate(hasUpdate ? '/settings?tab=about' : '/settings')}

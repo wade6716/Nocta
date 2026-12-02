@@ -22,7 +22,7 @@ import { NowPlayingOverlay } from './components/music/NowPlayingOverlay';
 import { MusicQueueDrawer } from './components/music/MusicQueueDrawer';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { UpdateBannerModal } from './components/common/UpdateBannerModal';
-import { useAuthStore } from './stores/useAuthStore';
+import { getServerAllLines, useAuthStore } from './stores/useAuthStore';
 import { useMediaStore } from './stores/useMediaStore';
 import { useSyncStore } from './stores/useSyncStore';
 import { useUpdaterStore } from './stores/useUpdaterStore';
@@ -240,21 +240,25 @@ export const App: React.FC = () => {
       const lowerUrl = rawUrl.trim().toLowerCase();
       const { servers, currentServerId } = useAuthStore.getState();
       for (const srv of servers) {
-        const prefix = srv.url.trim().replace(/\/+$/, '').toLowerCase();
-        if (prefix && lowerUrl.startsWith(prefix)) {
-          return srv.id;
+        for (const line of getServerAllLines(srv)) {
+          const prefix = line.url.trim().replace(/\/+$/, '').toLowerCase();
+          if (prefix && lowerUrl.startsWith(prefix)) {
+            return srv.id;
+          }
         }
       }
       try {
         const originHost = new URL(rawUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
         for (const srv of servers) {
-          try {
-            const srvHost = new URL(srv.url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
-            if (srvHost && srvHost === originHost) {
-              return srv.id;
+          for (const line of getServerAllLines(srv)) {
+            try {
+              const srvHost = new URL(line.url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+              if (srvHost && srvHost === originHost) {
+                return srv.id;
+              }
+            } catch {
+              // ignore invalid server url
             }
-          } catch {
-            // ignore invalid server url
           }
         }
         if (currentServerId) {
@@ -272,8 +276,9 @@ export const App: React.FC = () => {
     const initialServers = useAuthStore.getState().servers;
     const hostsStore = useEmbyHostsStore.getState();
     for (const srv of initialServers) {
-      if (srv.id && srv.url) {
-        hostsStore.recordUrl(srv.id, srv.url, 'api');
+      if (!srv.id) continue;
+      for (const line of getServerAllLines(srv)) {
+        hostsStore.recordUrl(srv.id, line.url, 'api');
       }
     }
 

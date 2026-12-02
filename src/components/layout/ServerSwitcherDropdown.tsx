@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useAuthStore, SavedServer } from '../../stores/useAuthStore';
 import { useMediaStore } from '../../stores/useMediaStore';
+import { getActiveServerLine, hasBackupLines } from '../../utils/serverLines';
 
 interface ServerSwitcherDropdownProps {
   onOpenManageModal?: () => void;
@@ -173,9 +174,20 @@ export const ServerSwitcherDropdown: React.FC<ServerSwitcherDropdownProps> = Rea
                           </span>
                         )}
                       </div>
-                      <span className="text-[11px] text-[#86868B] dark:text-gray-400 truncate block mt-0.5 font-mono">
-                        {formatServerHost(server.url)}
-                      </span>
+                      <div className="flex items-center space-x-1.5 mt-0.5 min-w-0">
+                        <span className="text-[11px] text-[#86868B] dark:text-gray-400 truncate block font-mono">
+                          {formatServerHost(server.url)}
+                        </span>
+                        {hasBackupLines(server) && (() => {
+                          const activeLine = getActiveServerLine(server);
+                          if (!activeLine) return null;
+                          return (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-primary/15 text-primary font-medium flex-shrink-0">
+                              {activeLine.name}
+                            </span>
+                          );
+                        })()}
+                      </div>
                     </div>
                   </div>
 

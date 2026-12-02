@@ -19,10 +19,48 @@ import {
   syncRuntimeProxyToRust,
 } from '../api/http';
 
+import {
+  PRIMARY_LINE_ID,
+  RouteProxyMode,
+  ServerBackupLine,
+  ResolvedServerLine,
+  getActiveServerLine,
+  getServerAllLines,
+  getServerPrimaryUrl,
+  mergeBackupLines,
+  reconcileServerLines,
+  resolveLineProxyPolicy,
+} from '../utils/serverLines';
+
+export type { RouteProxyMode, ServerBackupLine, ResolvedServerLine };
+export {
+  PRIMARY_LINE_ID,
+  getActiveServerLine,
+  getServerAllLines,
+  getServerPrimaryUrl,
+  hasBackupLines,
+} from '../utils/serverLines';
+
 export interface SavedServer {
   id: string;
   name: string;
+  /** 当前生效线路的完整地址（与 activeLineId 同步，全站读取 server.url 自动生效） */
   url: string;
+  /** 主线路原始地址（未设置时等同于 url） */
+  primaryUrl?: string;
+  /** 主线路显示名称（可选，默认显示「主线路」） */
+  primaryLineName?: string;
+  /** 主线路连接策略（默认 'follow' 跟随全局，可选 'direct' 直连 / 'proxy' 代理） */
+  primaryProxyMode?: RouteProxyMode;
+  /** 主线路最近一次连接测试结果 */
+  primaryLastTestOk?: boolean;
+  primaryLastLatencyMs?: number;
+  primaryLastTestError?: string;
+  primaryLastTestAt?: number;
+  /** 备用线路列表 */
+  backupLines?: ServerBackupLine[];
+  /** 当前激活线路 ID（'primary' 或 backupLines[].id） */
+  activeLineId?: string;
   userId: string;
   username: string;
   accessToken: string;
@@ -62,6 +100,12 @@ interface AuthState {
   updateServer: (id: string, updates: Partial<Omit<SavedServer, 'id' | 'lastActive'>>) => void;
   removeServer: (id: string) => void;
   setCurrentServer: (id: string) => void;
+  switchServerLine: (serverId: string, lineId: string) => void;
+  updateServerLineTestResult: (
+    serverId: string,
+    lineId: string,
+    result: { ok: boolean; latencyMs?: number; error?: string }
+  ) => void;
   updateDanmuConfig: (config: Partial<DanmuConfig>) => void;
   updateGlobalProxyConfig: (config: ProxyConfig) => void;
   getCurrentServer: () => SavedServer | null;
@@ -81,7 +125,9 @@ function loadInitialServers(): SavedServer[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     const list: SavedServer[] = raw ? JSON.parse(raw) : [];
-    return list.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+    return list
+      .map((s) => reconcileServerLines(s))
+      .sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
   } catch {
     return [];
   }
@@ -124,12 +170,21 @@ function loadInitialGlobalProxy(): ProxyConfig {
 }
 
 export function getServerLibraryProxyConfig(
-  server?: Pick<SavedServer, 'directLibrary' | 'proxyConfig'> | null
+  server?: SavedServer | Pick<SavedServer, 'directLibrary' | 'proxyConfig' | 'url' | 'primaryUrl' | 'primaryProxyMode' | 'backupLines' | 'activeLineId'> | null,
+  lineProxyModeOverride?: RouteProxyMode,
+  globalProxyOverride?: ProxyConfig
 ): ProxyConfig | undefined {
-  if (server?.directLibrary) {
-    return { type: 'direct' };
+  if (!server) return undefined;
+  const globalProxy = globalProxyOverride || useAuthStore.getState().globalProxyConfig;
+  const effectiveMode =
+    lineProxyModeOverride ??
+    ('url' in server ? getActiveServerLine(server)?.proxyMode : undefined) ??
+    'follow';
+  const resolved = resolveLineProxyPolicy(effectiveMode, server, globalProxy, 'library');
+  if (effectiveMode === 'follow' && !server.directLibrary && !server.proxyConfig) {
+    return undefined;
   }
-  return server?.proxyConfig;
+  return resolved.proxyConfig;
 }
 
 function matchesServerUrlPrefix(targetLower: string, serverPrefixLower: string): boolean {
@@ -140,23 +195,36 @@ function matchesServerUrlPrefix(targetLower: string, serverPrefixLower: string):
   return nextChar === '' || nextChar === '/' || nextChar === '?' || nextChar === '#';
 }
 
-function findMatchingServerByUrl(
+function findMatchingServerLineByUrl(
   servers: SavedServer[],
   currentServerId: string | null,
   targetUrl?: string
-): SavedServer | null {
+): { server: SavedServer; line: ResolvedServerLine } | null {
   if (!targetUrl) return null;
   const targetLower = targetUrl.trim().toLowerCase();
   if (!targetLower) return null;
 
-  const matches = servers
-    .map((server) => ({
-      server,
-      prefixLen: normalizeServerUrl(server.url).toLowerCase().length,
-    }))
-    .filter(({ server }) =>
-      matchesServerUrlPrefix(targetLower, normalizeServerUrl(server.url).toLowerCase())
-    );
+  const matches: Array<{
+    server: SavedServer;
+    line: ResolvedServerLine;
+    prefixLen: number;
+    isActiveLine: boolean;
+  }> = [];
+
+  for (const server of servers) {
+    const activeLineId = getActiveServerLine(server)?.id || PRIMARY_LINE_ID;
+    for (const line of getServerAllLines(server)) {
+      const prefixLower = normalizeServerUrl(line.url).toLowerCase();
+      if (matchesServerUrlPrefix(targetLower, prefixLower)) {
+        matches.push({
+          server,
+          line,
+          prefixLen: prefixLower.length,
+          isActiveLine: line.id === activeLineId,
+        });
+      }
+    }
+  }
 
   if (matches.length === 0) return null;
 
@@ -165,10 +233,13 @@ function findMatchingServerByUrl(
     const aCurrent = a.server.id === currentServerId ? 1 : 0;
     const bCurrent = b.server.id === currentServerId ? 1 : 0;
     if (bCurrent !== aCurrent) return bCurrent - aCurrent;
+    const aActive = a.isActiveLine ? 1 : 0;
+    const bActive = b.isActiveLine ? 1 : 0;
+    if (bActive !== aActive) return bActive - aActive;
     return (b.server.lastActive || 0) - (a.server.lastActive || 0);
   });
 
-  return matches[0].server;
+  return { server: matches[0].server, line: matches[0].line };
 }
 
 function buildAndSyncRuntimeProxy(
@@ -190,24 +261,41 @@ function buildAndSyncRuntimeProxy(
   const seenProxyKeys = new Set<string>();
 
   for (const s of orderedServers) {
-    const key = normalizeServerUrl(s.url);
-    if (!key) continue;
+    const activeLineId = getActiveServerLine(s)?.id || PRIMARY_LINE_ID;
+    const orderedLines = [...getServerAllLines(s)].sort((a, b) => {
+      const aActive = a.id === activeLineId ? 1 : 0;
+      const bActive = b.id === activeLineId ? 1 : 0;
+      return bActive - aActive;
+    });
 
-    if (!seenUaKeys.has(key)) {
-      seenUaKeys.add(key);
-      const ua = s.userAgent?.trim();
-      if (ua) serverUserAgents[key] = ua;
-    }
+    for (const line of orderedLines) {
+      const key = normalizeServerUrl(line.url);
+      if (!key) continue;
 
-    if (!seenProxyKeys.has(key)) {
-      seenProxyKeys.add(key);
-      if (s.directLibrary) {
-        serverProxies[key] = { mode: 'direct' };
-      } else if (s.proxyConfig) {
-        serverProxies[key] = {
-          mode: s.proxyConfig.type || 'system',
-          manualUrl: formatProxyUrl(s.proxyConfig),
-        };
+      if (!seenUaKeys.has(key)) {
+        seenUaKeys.add(key);
+        const ua = s.userAgent?.trim();
+        if (ua) serverUserAgents[key] = ua;
+      }
+
+      if (!seenProxyKeys.has(key)) {
+        seenProxyKeys.add(key);
+        if (line.proxyMode === 'direct') {
+          serverProxies[key] = { mode: 'direct' };
+        } else if (line.proxyMode === 'proxy') {
+          const resolved = resolveLineProxyPolicy('proxy', s, globalProxyConfig, 'library');
+          serverProxies[key] = {
+            mode: resolved.proxyConfig.type || 'system',
+            manualUrl: formatProxyUrl(resolved.proxyConfig),
+          };
+        } else if (s.directLibrary) {
+          serverProxies[key] = { mode: 'direct' };
+        } else if (s.proxyConfig) {
+          serverProxies[key] = {
+            mode: s.proxyConfig.type || 'system',
+            manualUrl: formatProxyUrl(s.proxyConfig),
+          };
+        }
       }
     }
   }
@@ -247,19 +335,20 @@ export const useAuthStore = create<AuthState>((set, get) => {
     imageProxyRevision: 1,
 
     addOrUpdateServer: (serverData, options) => {
+      const reconciled = reconcileServerLines<SavedServer>({
+        ...serverData,
+        primaryUrl: serverData.primaryUrl || serverData.url,
+        lastActive: Date.now(),
+      });
       set((state) => {
-        const existingIdx = state.servers.findIndex((s) => s.id === serverData.id);
-        const updatedServer: SavedServer = {
-          ...serverData,
-          lastActive: Date.now(),
-        };
+        const existingIdx = state.servers.findIndex((s) => s.id === reconciled.id);
 
         let newServers: SavedServer[];
         if (existingIdx >= 0) {
           newServers = [...state.servers];
-          newServers[existingIdx] = updatedServer;
+          newServers[existingIdx] = reconciled;
         } else {
-          newServers = [updatedServer, ...state.servers];
+          newServers = [reconciled, ...state.servers];
         }
 
         // Sort by lastActive descending
@@ -268,8 +357,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
         // 未验证的服务器（例如离线时保存）不抢占当前选中项，避免首页加载出空媒体库
         const nextCurrentId =
           options?.makeCurrent === false
-            ? state.currentServerId || updatedServer.id
-            : updatedServer.id;
+            ? state.currentServerId || reconciled.id
+            : reconciled.id;
 
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
@@ -285,20 +374,40 @@ export const useAuthStore = create<AuthState>((set, get) => {
           currentServerId: nextCurrentId,
         };
       });
-      useEmbyHostsStore.getState().recordUrl(serverData.id, serverData.url, 'api');
+      const hostsStore = useEmbyHostsStore.getState();
+      for (const line of getServerAllLines(reconciled)) {
+        hostsStore.recordUrl(reconciled.id, line.url, 'api');
+      }
       syncWithOptionalRevision(true);
     },
 
     /**
-     * 就地更新已保存服务器的信息（名称 / 地址 / 账号 / 令牌 / 代理等）。
+     * 就地更新已保存服务器的信息（名称 / 地址 / 备用线路 / 账号 / 令牌 / 代理等）。
      * 不改变当前选中的服务器，也不刷新 lastActive 排序，仅用于"编辑服务器信息"场景。
      */
     updateServer: (id, updates) => {
       let changed = false;
+      let updatedSnapshot: SavedServer | null = null;
       set((state) => {
         if (!state.servers.some((s) => s.id === id)) return state;
         changed = true;
-        const newServers = state.servers.map((s) => (s.id === id ? { ...s, ...updates } : s));
+        const newServers = state.servers.map((s) => {
+          if (s.id !== id) return s;
+          const isPrimaryActive = !s.activeLineId || s.activeLineId === PRIMARY_LINE_ID;
+          const nextPrimaryUrl =
+            updates.primaryUrl !== undefined
+              ? updates.primaryUrl
+              : updates.url !== undefined && isPrimaryActive
+              ? updates.url
+              : s.primaryUrl || s.url;
+          const merged = reconcileServerLines<SavedServer>({
+            ...s,
+            ...updates,
+            primaryUrl: nextPrimaryUrl,
+          });
+          updatedSnapshot = merged;
+          return merged;
+        });
 
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
@@ -309,6 +418,12 @@ export const useAuthStore = create<AuthState>((set, get) => {
         return { servers: newServers };
       });
       if (changed) {
+        if (updatedSnapshot) {
+          const hostsStore = useEmbyHostsStore.getState();
+          for (const line of getServerAllLines(updatedSnapshot)) {
+            hostsStore.recordUrl(id, line.url, 'api');
+          }
+        }
         syncWithOptionalRevision(true);
       }
     },
@@ -361,6 +476,92 @@ export const useAuthStore = create<AuthState>((set, get) => {
         };
       });
       syncWithOptionalRevision(false);
+    },
+
+    switchServerLine: (serverId: string, lineId: string) => {
+      let switchedUrl: string | null = null;
+      set((state) => {
+        const target = state.servers.find((s) => s.id === serverId);
+        if (!target) return state;
+
+        const allLines = getServerAllLines(target);
+        const nextLine =
+          allLines.find((l) => l.id === lineId) ||
+          allLines.find((l) => l.id === PRIMARY_LINE_ID) ||
+          allLines[0];
+        if (!nextLine) return state;
+
+        switchedUrl = nextLine.url;
+        const newServers = state.servers.map((s) => {
+          if (s.id !== serverId) return s;
+          return reconcileServerLines<SavedServer>({
+            ...s,
+            primaryUrl: getServerPrimaryUrl(s),
+            activeLineId: nextLine.id,
+            url: nextLine.url,
+            lastTestOk: nextLine.lastTestOk,
+            lastLatencyMs: nextLine.lastLatencyMs,
+            lastTestError: nextLine.lastTestError,
+            lastTestAt: nextLine.lastTestAt,
+          });
+        });
+
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+        } catch (e) {
+          console.error(e);
+        }
+        return { servers: newServers };
+      });
+      if (switchedUrl) {
+        useEmbyHostsStore.getState().recordUrl(serverId, switchedUrl, 'api');
+        syncWithOptionalRevision(true);
+      }
+    },
+
+    updateServerLineTestResult: (serverId, lineId, result) => {
+      const testedAt = Date.now();
+      set((state) => {
+        if (!state.servers.some((s) => s.id === serverId)) return state;
+        const newServers = state.servers.map((s) => {
+          if (s.id !== serverId) return s;
+          const activeId = getActiveServerLine(s)?.id || PRIMARY_LINE_ID;
+          const isUpdatingActive = lineId === activeId;
+          const testPatch = {
+            lastTestOk: result.ok,
+            lastLatencyMs: result.ok ? result.latencyMs : undefined,
+            lastTestError: result.ok ? undefined : result.error || '连接失败',
+            lastTestAt: testedAt,
+          };
+
+          if (lineId === PRIMARY_LINE_ID) {
+            return {
+              ...s,
+              primaryLastTestOk: testPatch.lastTestOk,
+              primaryLastLatencyMs: testPatch.lastLatencyMs,
+              primaryLastTestError: testPatch.lastTestError,
+              primaryLastTestAt: testPatch.lastTestAt,
+              ...(isUpdatingActive ? testPatch : {}),
+            };
+          }
+
+          const nextBackups = (s.backupLines || []).map((line) =>
+            line.id === lineId ? { ...line, ...testPatch } : line
+          );
+          return {
+            ...s,
+            backupLines: nextBackups,
+            ...(isUpdatingActive ? testPatch : {}),
+          };
+        });
+
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+        } catch (e) {
+          console.error(e);
+        }
+        return { servers: newServers };
+      });
     },
 
     updateDanmuConfig: (config) => {
@@ -425,34 +626,45 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     importServers: (importedServers, mode = 'merge') => {
+      const normalizedImported = importedServers.map((s) => reconcileServerLines(s));
       set((state) => {
         let newServers: SavedServer[];
         if (mode === 'replace') {
-          newServers = [...importedServers];
+          newServers = [...normalizedImported];
         } else {
           const map = new Map<string, SavedServer>();
           state.servers.forEach((s) => {
-            const key = `${s.url.trim().toLowerCase()}___${s.username.trim().toLowerCase()}`;
-            map.set(key, s);
+            const key = `${getServerPrimaryUrl(s).toLowerCase()}___${s.username.trim().toLowerCase()}`;
+            map.set(key, reconcileServerLines(s));
           });
 
-          importedServers.forEach((imp) => {
-            const key = `${imp.url.trim().toLowerCase()}___${imp.username.trim().toLowerCase()}`;
+          normalizedImported.forEach((imp) => {
+            const key = `${getServerPrimaryUrl(imp).toLowerCase()}___${imp.username.trim().toLowerCase()}`;
             const existing = map.get(key);
             if (existing) {
-              map.set(key, {
-                ...existing,
-                ...imp,
-                // 保留已有密码与令牌（若导入的数据处于脱敏状态）
-                password: imp.password || existing.password,
-                accessToken: imp.accessToken || existing.accessToken,
-                userAgent: imp.userAgent !== undefined ? imp.userAgent : existing.userAgent,
-                directLibrary:
-                  imp.directLibrary !== undefined ? imp.directLibrary : existing.directLibrary,
-                directPlayback:
-                  imp.directPlayback !== undefined ? imp.directPlayback : existing.directPlayback,
-                lastActive: Math.max(existing.lastActive || 0, imp.lastActive || 0),
-              });
+              const mergedBackups = mergeBackupLines(existing.backupLines, imp.backupLines);
+              const preferredActiveId = imp.activeLineId || existing.activeLineId || PRIMARY_LINE_ID;
+              map.set(
+                key,
+                reconcileServerLines({
+                  ...existing,
+                  ...imp,
+                  primaryUrl: getServerPrimaryUrl(imp) || getServerPrimaryUrl(existing),
+                  primaryLineName: imp.primaryLineName ?? existing.primaryLineName,
+                  primaryProxyMode: imp.primaryProxyMode ?? existing.primaryProxyMode,
+                  backupLines: mergedBackups,
+                  activeLineId: preferredActiveId,
+                  // 保留已有密码与令牌（若导入的数据处于脱敏状态）
+                  password: imp.password || existing.password,
+                  accessToken: imp.accessToken || existing.accessToken,
+                  userAgent: imp.userAgent !== undefined ? imp.userAgent : existing.userAgent,
+                  directLibrary:
+                    imp.directLibrary !== undefined ? imp.directLibrary : existing.directLibrary,
+                  directPlayback:
+                    imp.directPlayback !== undefined ? imp.directPlayback : existing.directPlayback,
+                  lastActive: Math.max(existing.lastActive || 0, imp.lastActive || 0),
+                })
+              );
             } else {
               map.set(key, imp);
             }
@@ -483,9 +695,10 @@ export const useAuthStore = create<AuthState>((set, get) => {
         };
       });
       const embyHostsStore = useEmbyHostsStore.getState();
-      for (const srv of importedServers) {
-        if (srv.id && srv.url) {
-          embyHostsStore.recordUrl(srv.id, srv.url, 'api');
+      for (const srv of normalizedImported) {
+        if (!srv.id) continue;
+        for (const line of getServerAllLines(srv)) {
+          embyHostsStore.recordUrl(srv.id, line.url, 'api');
         }
       }
       syncWithOptionalRevision(true);
@@ -493,7 +706,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
   };
 });
 
-// 初始化后立即把当前全局代理与各服务器 UA 同步到 Rust（供 nocta-img 图片协议直接使用）
+// 初始化后立即把当前全局代理与各服务器所有线路 UA/代理同步到 Rust（供 nocta-img 图片协议直接使用）
 {
   const initialState = useAuthStore.getState();
   buildAndSyncRuntimeProxy(
@@ -503,13 +716,16 @@ export const useAuthStore = create<AuthState>((set, get) => {
   );
 }
 
-// 全局注册活动代理配置解析器，供 httpClient 按目标服务器 URL 匹配媒体库代理策略
+// 全局注册活动代理配置解析器，供 httpClient 按目标服务器及线路 URL 匹配媒体库代理策略
 registerProxyGetter((targetUrl?: string) => {
   const state = useAuthStore.getState();
   if (targetUrl) {
-    const matched = findMatchingServerByUrl(state.servers, state.currentServerId, targetUrl);
+    const matched = findMatchingServerLineByUrl(state.servers, state.currentServerId, targetUrl);
     if (matched) {
-      return getServerLibraryProxyConfig(matched) || state.globalProxyConfig;
+      return (
+        getServerLibraryProxyConfig(matched.server, matched.line.proxyMode, state.globalProxyConfig) ||
+        state.globalProxyConfig
+      );
     }
   }
   return state.globalProxyConfig;
@@ -518,25 +734,35 @@ registerProxyGetter((targetUrl?: string) => {
 // 全局注册纯全局代理配置解析器（供 WebDAV 等不隶属特定 Emby 服务器的同步服务使用）
 registerGlobalProxyGetter(() => useAuthStore.getState().globalProxyConfig);
 
-// 全局注册视频播放代理策略解析器（与媒体库强制直连完全解耦）
+// 全局注册视频播放代理策略解析器（结合当前激活线路的连接方式与服务器设置）
 registerPlaybackProxyGetter(() => {
-  const current = useAuthStore.getState().getCurrentServer();
+  const state = useAuthStore.getState();
+  const current = state.getCurrentServer();
+  if (!current) {
+    return { directPlayback: false };
+  }
+  const activeLine = getActiveServerLine(current);
+  const resolved = resolveLineProxyPolicy(
+    activeLine?.proxyMode,
+    current,
+    state.globalProxyConfig,
+    'playback'
+  );
   return {
-    directPlayback: Boolean(current?.directPlayback),
-    proxyConfig: current?.proxyConfig,
+    directPlayback: resolved.direct,
+    forceProxy: resolved.forceProxy,
+    proxyConfig:
+      resolved.forceProxy || current.proxyConfig ? resolved.proxyConfig : undefined,
   };
 });
 
-// 全局注册自定义 User-Agent 解析器，按服务器 URL 精确匹配对应配置
+// 全局注册自定义 User-Agent 解析器，按服务器所有线路 URL 精确匹配对应配置
 registerEmbyUserAgentGetter((serverUrl?: string) => {
   const state = useAuthStore.getState();
   if (serverUrl) {
-    const targetUrl = normalizeServerUrl(serverUrl).toLowerCase();
-    const matched = state.servers.find(
-      (s) => normalizeServerUrl(s.url).toLowerCase() === targetUrl
-    );
+    const matched = findMatchingServerLineByUrl(state.servers, state.currentServerId, serverUrl);
     if (matched) {
-      return matched.userAgent?.trim() || undefined;
+      return matched.server.userAgent?.trim() || undefined;
     }
   }
   return state.getCurrentServer()?.userAgent?.trim() || undefined;

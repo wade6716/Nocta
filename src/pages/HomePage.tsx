@@ -2,7 +2,7 @@ import React, { useEffect, useState, useCallback, useLayoutEffect, useMemo, useR
 import { useNavigate } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { TriangleAlert } from 'lucide-react';
-import { useAuthStore, SavedServer } from '../stores/useAuthStore';
+import { useAuthStore, SavedServer, hasBackupLines } from '../stores/useAuthStore';
 import { useMediaStore } from '../stores/useMediaStore';
 import { usePlayerStore } from '../stores/usePlayerStore';
 import { fetchAndPreparePlaybackSession } from '../player/playbackSessionService';
@@ -11,6 +11,7 @@ import { EmbyServerModal } from '../components/settings/EmbyServerModal';
 import { NetworkProxyModal } from '../components/settings/NetworkProxyModal';
 import {
   EmbyItem,
+  authenticateByName,
   getUserViews,
   getResumeItems,
   getRecentlyPlayedItems,
@@ -167,7 +168,8 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
 
       if (
         reqId !== loadReqIdRef.current ||
-        useAuthStore.getState().getCurrentServer()?.id !== targetServer.id
+        useAuthStore.getState().getCurrentServer()?.id !== targetServer.id ||
+        useAuthStore.getState().getCurrentServer()?.url !== targetServer.url
       ) {
         return;
       }
@@ -190,14 +192,19 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
   );
 
   const loadData = useCallback(
-    async (isManualRefresh = false) => {
+    async (isManualRefresh = false, reauthAttempted = false) => {
       const targetServer = currentServer;
       if (!targetServer) return;
 
       const reqId = ++loadReqIdRef.current;
-      const isStale = () =>
-        reqId !== loadReqIdRef.current ||
-        useAuthStore.getState().getCurrentServer()?.id !== targetServer.id;
+      const isStale = () => {
+        const latest = useAuthStore.getState().getCurrentServer();
+        return (
+          reqId !== loadReqIdRef.current ||
+          latest?.id !== targetServer.id ||
+          latest?.url !== targetServer.url
+        );
+      };
 
       const mediaState = useMediaStore.getState();
       const serverCached = mediaState.isLoaded && mediaState.serverId === targetServer.id;
@@ -237,7 +244,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
           return;
         }
 
-        // Full fetch (initial load, server switch, or manual refresh button)
+        // Full fetch (initial load, server switch, route switch, or manual refresh button)
         const [resResume, resNextUp, resRecent, resViews] = await Promise.all([
           getResumeItems(targetServer.url, targetServer.userId, targetServer.accessToken),
           getNextUpEpisodes(targetServer.url, targetServer.userId, targetServer.accessToken).catch(() => []),
@@ -285,6 +292,33 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
         fetchCountsForViews(videoViews, targetServer, reqId);
       } catch (err: any) {
         if (!isStale()) {
+          // 切到备用线路或令牌过期遇 401 时，若本地留存了密码则静默重登刷新令牌并自动重试一次
+          const msg = String(err?.message || '');
+          const isAuthError = /\b401\b|unauthorized/i.test(msg);
+          if (
+            isAuthError &&
+            !reauthAttempted &&
+            targetServer.username &&
+            targetServer.password !== undefined
+          ) {
+            try {
+              const auth = await authenticateByName(
+                targetServer.url,
+                targetServer.username,
+                targetServer.password,
+                { userAgent: targetServer.userAgent }
+              );
+              if (!isStale() && auth?.AccessToken) {
+                useAuthStore.getState().updateServer(targetServer.id, {
+                  userId: auth.User?.Id || targetServer.userId,
+                  accessToken: auth.AccessToken,
+                });
+                return;
+              }
+            } catch (reauthErr) {
+              console.warn('备用线路静默重登失败', reauthErr);
+            }
+          }
           console.error('加载媒体库失败', err);
         }
       } finally {
@@ -466,7 +500,10 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
         >
           <div className="flex items-center space-x-2 text-xs text-amber-700 dark:text-amber-200/90 leading-relaxed">
             <TriangleAlert className="w-4 h-4 flex-shrink-0" />
-            <span>无法连接到「{currentServer.name}」</span>
+            <span>
+              无法连接到「{currentServer.name}」
+              {hasBackupLines(currentServer) ? '（可从顶栏切换备用线路）' : ''}
+            </span>
             <InfoHint
               align="left"
               placement="bottom"

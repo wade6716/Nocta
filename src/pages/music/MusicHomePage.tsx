@@ -36,6 +36,7 @@ import { buildServerScopedKey, musicHomeCache } from '../../services/pageCache';
 export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive = true }) => {
   const navigate = useNavigate();
   const currentServer = useAuthStore((s) => s.getCurrentServer());
+  useAuthStore((s) => s.imageProxyRevision);
   const cacheVersion = useMediaStore((s) => s.cacheVersion);
   const currentTrackId = useMusicPlayerStore((s) => s.currentTrack?.Id);
   const isPlaying = useMusicPlayerStore((s) => s.isPlaying);
@@ -76,6 +77,12 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
     async (isManual = false) => {
       if (!currentServer) return;
       const reqId = ++reqIdRef.current;
+      const targetId = currentServer.id;
+      const targetUrl = currentServer.url;
+      const isStale = () => {
+        const latest = useAuthStore.getState().getCurrentServer();
+        return reqId !== reqIdRef.current || latest?.id !== targetId || latest?.url !== targetUrl;
+      };
       const cacheKey = buildServerScopedKey(currentServer.id);
       const cached = musicHomeCache.get(cacheKey);
 
@@ -100,7 +107,7 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
           currentServer.accessToken,
           false
         );
-        if (reqId !== reqIdRef.current) return;
+        if (isStale()) return;
         setMusicLibs(libs);
 
         if (libs.length === 0) {
@@ -141,7 +148,7 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
             limit: 12,
           }),
         ]);
-        if (reqId !== reqIdRef.current) return;
+        if (isStale()) return;
 
         const nextRecent = recentRes.status === 'fulfilled' ? recentRes.value : [];
         const nextAlbums = albumsRes.status === 'fulfilled' ? albumsRes.value : [];
@@ -162,7 +169,7 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
           playlists: nextPlaylists,
         });
       } finally {
-        if (reqId === reqIdRef.current) {
+        if (!isStale()) {
           setLoading(false);
           setRefreshing(false);
         }

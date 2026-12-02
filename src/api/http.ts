@@ -50,6 +50,7 @@ export function isTauriEnvironment(): boolean {
 // 代理配置外部注入解耦机制，避免与 store 产生循环依赖
 export interface PlaybackProxyPolicy {
   directPlayback?: boolean;
+  forceProxy?: boolean;
   proxyConfig?: ProxyConfig;
 }
 

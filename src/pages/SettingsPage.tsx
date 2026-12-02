@@ -55,7 +55,18 @@ import { usePlayerStore, DanmakuColorMode } from '../stores/usePlayerStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
 import { useThemeStore, ThemeMode } from '../stores/useThemeStore';
 import { EmbyHostsModal } from '../components/settings/EmbyHostsModal';
+import { BackupLinesEditor } from '../components/settings/BackupLinesEditor';
 import { InfoHint } from '../components/common/InfoHint';
+import {
+  RouteProxyMode,
+  ServerBackupLine,
+  getActiveServerLine,
+  getServerPrimaryUrl,
+  hasBackupLines,
+  normalizeRouteProxyMode,
+  resolveLineProxyPolicy,
+  sanitizeBackupLines,
+} from '../utils/serverLines';
 import {
   BUFFER_DURATION_PRESETS_SEC,
   MEMORY_CAP_PRESETS_MB,
@@ -226,6 +237,8 @@ export const SettingsPage: React.FC = () => {
   const [embyFormUserAgent, setEmbyFormUserAgent] = useState('');
   const [embyFormDirectLibrary, setEmbyFormDirectLibrary] = useState(false);
   const [embyFormDirectPlayback, setEmbyFormDirectPlayback] = useState(false);
+  const [embyFormPrimaryProxyMode, setEmbyFormPrimaryProxyMode] = useState<RouteProxyMode>('follow');
+  const [embyFormBackupLines, setEmbyFormBackupLines] = useState<ServerBackupLine[]>([]);
   const [embyFormError, setEmbyFormError] = useState<string | null>(null);
   const [embyTesting, setEmbyTesting] = useState(false);
   const [showEmbyFormPass, setShowEmbyFormPass] = useState(false);
@@ -233,6 +246,30 @@ export const SettingsPage: React.FC = () => {
   const [testingAllEmby, setTestingAllEmby] = useState(false);
   const [embyFormTestResult, setEmbyFormTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [revealedPasswords, setRevealedPasswords] = useState<Record<string, boolean>>({});
+
+  // 支持通过 ?tab=servers&editServer=<id> 从顶栏线路菜单直达对应服务器的线路编辑表单
+  useEffect(() => {
+    const editServerId = searchParams.get('editServer');
+    if (!editServerId) return;
+    const target = embyServers.find((s) => s.id === editServerId);
+    if (!target) return;
+    setActiveTab('servers');
+    setEditingEmbyServer(target);
+    setEmbyFormName(target.name);
+    setEmbyFormUrl(getServerPrimaryUrl(target));
+    setEmbyFormUser(target.username);
+    setEmbyFormPass(target.password || '');
+    setEmbyFormUserAgent(target.userAgent || '');
+    setEmbyFormDirectLibrary(Boolean(target.directLibrary));
+    setEmbyFormDirectPlayback(Boolean(target.directPlayback));
+    setEmbyFormPrimaryProxyMode(normalizeRouteProxyMode(target.primaryProxyMode));
+    setEmbyFormBackupLines(sanitizeBackupLines(target.backupLines));
+    setEmbyFormError(null);
+    setShowEmbyFormPass(false);
+    setEmbyFormTestResult(null);
+    setIsAddingEmby(false);
+    setSearchParams({ tab: 'servers' }, { replace: true });
+  }, [searchParams, embyServers, setSearchParams]);
 
   // 弹幕节点 编辑/新增状态
   const [editingDanmu, setEditingDanmu] = useState<DanmuServerEntry | null>(null);
@@ -274,12 +311,16 @@ export const SettingsPage: React.FC = () => {
     const cleanUrl = normalizeServerUrl(embyFormUrl);
     const cleanUser = embyFormUser.trim();
     const cleanUa = embyFormUserAgent.trim() || undefined;
-    const formProxy = embyFormDirectLibrary
-      ? { type: 'direct' as const }
-      : editingEmbyServer?.proxyConfig;
+    const cleanBackupLines = sanitizeBackupLines(embyFormBackupLines);
+    const formProxy = resolveLineProxyPolicy(
+      embyFormPrimaryProxyMode,
+      { directLibrary: embyFormDirectLibrary, proxyConfig: editingEmbyServer?.proxyConfig },
+      globalProxyConfig,
+      'library'
+    ).proxyConfig;
 
     if (editingEmbyServer) {
-      const urlChanged = normalizeServerUrl(editingEmbyServer.url) !== cleanUrl;
+      const urlChanged = getServerPrimaryUrl(editingEmbyServer) !== cleanUrl;
       const userChanged = editingEmbyServer.username.trim() !== cleanUser;
       const passwordChanged =
         editingEmbyServer.password === undefined
@@ -288,16 +329,23 @@ export const SettingsPage: React.FC = () => {
       const needReauth =
         !editingEmbyServer.accessToken || urlChanged || userChanged || passwordChanged;
 
-      // 仅修改显示名称、User-Agent 或直连选项时直接就地更新，不强制重新登录
+      // 仅修改显示名称、User-Agent、直连选项或备用线路时直接就地更新，不强制重新登录
       if (!needReauth) {
         const directLibChanged = Boolean(editingEmbyServer.directLibrary) !== embyFormDirectLibrary;
+        const lineConfigChanged =
+          normalizeRouteProxyMode(editingEmbyServer.primaryProxyMode) !== embyFormPrimaryProxyMode ||
+          JSON.stringify(sanitizeBackupLines(editingEmbyServer.backupLines)) !==
+            JSON.stringify(cleanBackupLines);
         updateEmbyServer(editingEmbyServer.id, {
           name: embyFormName.trim() || editingEmbyServer.name || 'Emby Server',
+          primaryUrl: cleanUrl,
+          primaryProxyMode: embyFormPrimaryProxyMode,
+          backupLines: cleanBackupLines,
           userAgent: cleanUa,
           directLibrary: embyFormDirectLibrary,
           directPlayback: embyFormDirectPlayback,
         });
-        if (directLibChanged && editingEmbyServer.id === currentServerId) {
+        if ((directLibChanged || lineConfigChanged) && editingEmbyServer.id === currentServerId) {
           clearMediaCache();
         }
         setEmbyTesting(false);
@@ -319,11 +367,15 @@ export const SettingsPage: React.FC = () => {
       console.warn('保存服务器时连通验证失败，但仍然记录', err);
     }
     const saveLatencyMs = authRes ? Math.max(1, Math.round(performance.now() - authStartTime)) : undefined;
+    const nowTs = Date.now();
 
     if (editingEmbyServer) {
       updateEmbyServer(editingEmbyServer.id, {
         name: embyFormName.trim() || 'Emby Server',
         url: cleanUrl,
+        primaryUrl: cleanUrl,
+        primaryProxyMode: embyFormPrimaryProxyMode,
+        backupLines: cleanBackupLines,
         username: cleanUser,
         password: embyFormPass || editingEmbyServer.password,
         userAgent: cleanUa,
@@ -334,7 +386,11 @@ export const SettingsPage: React.FC = () => {
         lastTestOk: !!authRes,
         lastLatencyMs: saveLatencyMs,
         lastTestError: authRes ? undefined : '连接或登录校验未通过',
-        lastTestAt: Date.now(),
+        lastTestAt: nowTs,
+        primaryLastTestOk: !!authRes,
+        primaryLastLatencyMs: saveLatencyMs,
+        primaryLastTestError: authRes ? undefined : '连接或登录校验未通过',
+        primaryLastTestAt: nowTs,
       });
       if (editingEmbyServer.id === currentServerId) {
         clearMediaCache();
@@ -344,6 +400,9 @@ export const SettingsPage: React.FC = () => {
         id: crypto.randomUUID(),
         name: embyFormName.trim() || 'Emby Server',
         url: cleanUrl,
+        primaryUrl: cleanUrl,
+        primaryProxyMode: embyFormPrimaryProxyMode,
+        backupLines: cleanBackupLines,
         userId: authRes?.User?.Id || 'pending-auth',
         username: cleanUser,
         accessToken: authRes?.AccessToken || '',
@@ -354,7 +413,11 @@ export const SettingsPage: React.FC = () => {
         lastTestOk: !!authRes,
         lastLatencyMs: saveLatencyMs,
         lastTestError: authRes ? undefined : '连接或登录校验未通过',
-        lastTestAt: Date.now(),
+        lastTestAt: nowTs,
+        primaryLastTestOk: !!authRes,
+        primaryLastLatencyMs: saveLatencyMs,
+        primaryLastTestError: authRes ? undefined : '连接或登录校验未通过',
+        primaryLastTestAt: nowTs,
       });
       clearMediaCache();
     }
@@ -420,9 +483,12 @@ export const SettingsPage: React.FC = () => {
     const cleanUrl = normalizeServerUrl(rawUrl);
     const cleanUser = embyFormUser.trim();
     const cleanUa = embyFormUserAgent.trim() || undefined;
-    const proxyCfg = embyFormDirectLibrary
-      ? { type: 'direct' as const }
-      : editingEmbyServer?.proxyConfig;
+    const proxyCfg = resolveLineProxyPolicy(
+      embyFormPrimaryProxyMode,
+      { directLibrary: embyFormDirectLibrary, proxyConfig: editingEmbyServer?.proxyConfig },
+      globalProxyConfig,
+      'library'
+    ).proxyConfig;
 
     setEmbyTesting(true);
     setEmbyFormTestResult(null);
@@ -987,6 +1053,8 @@ export const SettingsPage: React.FC = () => {
                         setEmbyFormUserAgent('');
                         setEmbyFormDirectLibrary(false);
                         setEmbyFormDirectPlayback(false);
+                        setEmbyFormPrimaryProxyMode('follow');
+                        setEmbyFormBackupLines([]);
                         setEmbyFormError(null);
                         setShowEmbyFormPass(false);
                         setEmbyFormTestResult(null);
@@ -1174,6 +1242,20 @@ export const SettingsPage: React.FC = () => {
                     </div>
                   </div>
 
+                  <BackupLinesEditor
+                    variant="settings"
+                    primaryUrl={embyFormUrl}
+                    primaryProxyMode={embyFormPrimaryProxyMode}
+                    onPrimaryProxyModeChange={setEmbyFormPrimaryProxyMode}
+                    backupLines={embyFormBackupLines}
+                    onBackupLinesChange={setEmbyFormBackupLines}
+                    serverContext={{
+                      directLibrary: embyFormDirectLibrary,
+                      proxyConfig: editingEmbyServer?.proxyConfig,
+                      userAgent: embyFormUserAgent.trim() || undefined,
+                    }}
+                  />
+
                   {embyFormTestResult && (
                     <div
                       className={`text-xs p-2.5 rounded-lg border flex items-start space-x-2 ${
@@ -1299,6 +1381,18 @@ export const SettingsPage: React.FC = () => {
                                   离线
                                 </span>
                               ) : null}
+                              {hasBackupLines(server) && (() => {
+                                const activeLine = getActiveServerLine(server);
+                                return (
+                                  <span
+                                    className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300 font-medium"
+                                    title="当前激活线路与已配置备用线路数"
+                                  >
+                                    {activeLine ? `${activeLine.name} · ` : ''}
+                                    {sanitizeBackupLines(server.backupLines).length} 条备用
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <div className="text-xs text-gray-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
                               <span>{server.url}</span>
@@ -1378,12 +1472,14 @@ export const SettingsPage: React.FC = () => {
                             onClick={() => {
                               setEditingEmbyServer(server);
                               setEmbyFormName(server.name);
-                              setEmbyFormUrl(server.url);
+                              setEmbyFormUrl(getServerPrimaryUrl(server));
                               setEmbyFormUser(server.username);
                               setEmbyFormPass(server.password || '');
                               setEmbyFormUserAgent(server.userAgent || '');
                               setEmbyFormDirectLibrary(Boolean(server.directLibrary));
                               setEmbyFormDirectPlayback(Boolean(server.directPlayback));
+                              setEmbyFormPrimaryProxyMode(normalizeRouteProxyMode(server.primaryProxyMode));
+                              setEmbyFormBackupLines(sanitizeBackupLines(server.backupLines));
                               setEmbyFormError(null);
                               setShowEmbyFormPass(false);
                               setEmbyFormTestResult(null);

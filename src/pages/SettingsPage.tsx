@@ -378,6 +378,9 @@ export const SettingsPage: React.FC = () => {
     const nowTs = Date.now();
 
     if (editingEmbyServer) {
+      const urlChanged = getServerPrimaryUrl(editingEmbyServer) !== cleanUrl;
+      const nextPassword =
+        editingEmbyServer.password === undefined && !embyFormPass ? undefined : embyFormPass;
       updateEmbyServer(editingEmbyServer.id, {
         name: embyFormName.trim() || 'Emby Server',
         url: cleanUrl,
@@ -385,12 +388,12 @@ export const SettingsPage: React.FC = () => {
         primaryProxyMode: embyFormPrimaryProxyMode,
         backupLines: cleanBackupLines,
         username: cleanUser,
-        password: embyFormPass || editingEmbyServer.password,
+        password: nextPassword,
         userAgent: cleanUa,
         directLibrary: embyFormDirectLibrary,
         directPlayback: embyFormDirectPlayback,
-        userId: authRes?.User?.Id || editingEmbyServer.userId,
-        accessToken: authRes?.AccessToken || editingEmbyServer.accessToken,
+        userId: authRes?.User?.Id ?? (urlChanged ? '' : editingEmbyServer.userId),
+        accessToken: authRes?.AccessToken ?? (urlChanged ? '' : editingEmbyServer.accessToken),
         lastTestOk: !!authRes,
         lastLatencyMs: saveLatencyMs,
         lastTestError: authRes ? undefined : '连接或登录校验未通过',
@@ -655,6 +658,7 @@ export const SettingsPage: React.FC = () => {
   const syncStore = useSyncStore(
     useShallow((s) => ({
       autoSyncOnStartup: s.autoSyncOnStartup,
+      autoSyncOnChange: s.autoSyncOnChange,
       enabled: s.enabled,
       encryptionPassphrase: s.encryptionPassphrase,
       isSyncing: s.isSyncing,
@@ -782,11 +786,14 @@ export const SettingsPage: React.FC = () => {
     setImportSuccessMsg(null);
 
     try {
-      const { data } = await parseBackupPayload(
+      const { payload, data } = await parseBackupPayload(
         importFileText,
         importPassphrase.trim() || undefined
       );
-      const stats = applyConfigToStores(data, importMode);
+      const stats = applyConfigToStores(data, importMode, {
+        remoteExportedAt: payload.exportedAt,
+        source: 'file_import',
+      });
       setImportSuccessMsg(
         `导入成功！已应用 ${stats.serverCount} 个服务器、${stats.danmuServerCount} 个弹幕节点、${stats.bindingCount} 个弹幕绑定`
       );
@@ -2988,12 +2995,15 @@ export const SettingsPage: React.FC = () => {
                       <span>多端远程同步</span>
                     </div>
                     <p className="text-[11px] text-gray-400 mt-0.5">
-                      通过网盘、对象存储或局域网 NAS 在多台设备间同步配置
+                      通过网盘、对象存储或局域网 NAS 在多台设备间同步配置；冲突按分项修改时间保留最新，删除操作不复活
                     </p>
                   </div>
 
-                  <div className="flex items-center space-x-4">
-                    <label className="flex items-center space-x-2 text-xs text-gray-300 cursor-pointer">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <label
+                      className="flex items-center space-x-2 text-xs text-gray-300 cursor-pointer"
+                      title="应用启动时自动执行一次双向智能合并"
+                    >
                       <input
                         type="checkbox"
                         checked={syncStore.autoSyncOnStartup}
@@ -3003,6 +3013,21 @@ export const SettingsPage: React.FC = () => {
                         className="rounded border-white/20 text-primary focus:ring-primary accent-primary"
                       />
                       <span>启动时自动同步</span>
+                    </label>
+
+                    <label
+                      className="flex items-center space-x-2 text-xs text-gray-300 cursor-pointer"
+                      title="修改服务器密码、线路、弹幕节点或偏好设置后，延迟 4 秒自动合并并推送至远端"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={syncStore.autoSyncOnChange}
+                        onChange={(e) =>
+                          syncStore.updateSyncConfig({ autoSyncOnChange: e.target.checked })
+                        }
+                        className="rounded border-white/20 text-primary focus:ring-primary accent-primary"
+                      />
+                      <span>变更时自动同步</span>
                     </label>
 
                     <label className="flex items-center space-x-2 text-xs text-gray-300 cursor-pointer">

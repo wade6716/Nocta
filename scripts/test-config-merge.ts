@@ -1,0 +1,782 @@
+// scripts/test-config-merge.ts
+// 运行方式: pnpm exec tsx --test scripts/test-config-merge.ts
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  mergeConfigDataWithReport,
+  getEmbyServerSemanticKey,
+  getDanmuServerSemanticKey,
+  type NoctaConfigData,
+} from '../src/services/configMerge';
+import type { SavedServer } from '../src/stores/useAuthStore';
+import type { DanmuServerEntry } from '../src/stores/useDanmuStore';
+import {
+  DEFAULT_PLAYER_PREFERENCES,
+  DEFAULT_SKIP_SETTINGS,
+  type DanmakuSettings,
+} from '../src/stores/usePlayerStore';
+
+const BASE_DANMAKU_SETTINGS: DanmakuSettings = {
+  visible: true,
+  opacity: 0.85,
+  area: 0.5,
+  maxLines: 0,
+  speed: 1,
+  fontSize: 24,
+  fontWeight: 'bold',
+  strokeWidth: 2,
+  bottomMargin: 48,
+  colorMode: 'vibrant',
+  blockScroll: false,
+  blockTop: false,
+  blockBottom: false,
+  blockColor: false,
+  blockedWords: ['剧透'],
+  mergeDuplicates: true,
+  showHeatmap: true,
+};
+
+function makeServer(overrides: Partial<SavedServer> = {}): SavedServer {
+  return {
+    id: 'srv-1',
+    name: 'Home Emby',
+    url: 'https://emby.example.com',
+    primaryUrl: 'https://emby.example.com',
+    primaryProxyMode: 'follow',
+    backupLines: [],
+    activeLineId: 'primary',
+    userId: 'u-1',
+    username: 'wade',
+    accessToken: 'tok-old',
+    password: 'old-password',
+    lastActive: 1000,
+    ...overrides,
+  };
+}
+
+function makeDanmuServer(overrides: Partial<DanmuServerEntry> = {}): DanmuServerEntry {
+  return {
+    id: 'danmu-1',
+    name: '主弹幕节点',
+    baseUrl: 'https://danmu.example.com/tok1',
+    preferredPlatform: '',
+    status: 'ok',
+    ...overrides,
+  };
+}
+
+function makeConfig(overrides: Partial<NoctaConfigData> = {}): NoctaConfigData {
+  return {
+    servers: [makeServer()],
+    currentServerId: 'srv-1',
+    danmuServers: [makeDanmuServer()],
+    activeDanmuServerId: 'danmu-1',
+    danmakuSettings: { ...BASE_DANMAKU_SETTINGS, blockedWords: [...BASE_DANMAKU_SETTINGS.blockedWords] },
+    globalProxyConfig: { type: 'system' },
+    streamSpeedTestConfig: { durationSec: 60, maxTrafficMB: 0 },
+    engineType: 'mpv',
+    videoLayouts: {},
+    itemOffsets: {},
+    danmakuBindings: {},
+    skipSegments: {},
+    skipSettings: { ...DEFAULT_SKIP_SETTINGS },
+    playerPreferences: { ...DEFAULT_PLAYER_PREFERENCES },
+    embyCollectedHosts: {},
+    embyHostCollectorSettings: { enabled: true, probePlaybackRedirects: true },
+    ...overrides,
+  };
+}
+
+test('核心回归：本地修改 Emby 密码后与旧远端合并时，新密码与新令牌绝不被旧值回滚', () => {
+  const local = makeConfig({
+    servers: [
+      makeServer({
+        password: 'new-password-2026',
+        accessToken: 'tok-new',
+        credentialsUpdatedAt: 5000,
+      }),
+    ],
+  });
+  // 远端仍是老版本无时间戳备份或旧时间戳备份
+  const remote = makeConfig({
+    servers: [
+      makeServer({
+        password: 'old-password',
+        accessToken: 'tok-old',
+      }),
+    ],
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, {
+    remoteExportedAt: 2000,
+    lastSyncTime: 2000,
+    source: 'cloud_sync',
+    now: 6000,
+  });
+
+  assert.equal(report.merged.servers.length, 1);
+  assert.equal(report.merged.servers[0].password, 'new-password-2026');
+  assert.equal(report.merged.servers[0].accessToken, 'tok-new');
+  assert.equal(report.merged.servers[0].credentialsUpdatedAt, 5000);
+  assert.equal(report.remoteChanged, true);
+  assert.equal(report.localChanged, false);
+  assert.equal(report.serversOrProxyChanged, false);
+});
+
+test('多端同步：设备 B 仅执行连接测速/网速测速/切服(lastActive 更晚)时，绝不用旧密码覆盖设备 A 新密码', () => {
+  // 设备 B（本地）持有旧密码，但在 T=9000 做了切服与测速
+  const deviceBLocal = makeConfig({
+    servers: [
+      makeServer({
+        password: 'old-password',
+        accessToken: 'tok-old',
+        credentialsUpdatedAt: 1000,
+        lastActive: 9000,
+        primaryLastTestOk: true,
+        primaryLastLatencyMs: 32,
+        primaryLastTestAt: 9000,
+        primaryLastMaxSpeedBps: 50_000_000,
+        primaryLastSpeedTestAt: 9100,
+      }),
+    ],
+  });
+  // 远端（设备 A 于 T=5000 修改了密码并推送）
+  const remoteFromA = makeConfig({
+    servers: [
+      makeServer({
+        password: 'new-password-from-A',
+        accessToken: 'tok-from-A',
+        credentialsUpdatedAt: 5000,
+        lastActive: 5000,
+        primaryLastTestOk: true,
+        primaryLastLatencyMs: 80,
+        primaryLastTestAt: 4000,
+      }),
+    ],
+  });
+
+  const report = mergeConfigDataWithReport(deviceBLocal, remoteFromA, {
+    remoteExportedAt: 5000,
+    lastSyncTime: 1000,
+    source: 'cloud_sync',
+    now: 9200,
+  });
+
+  const mergedSrv = report.merged.servers[0];
+  assert.equal(mergedSrv.password, 'new-password-from-A');
+  assert.equal(mergedSrv.accessToken, 'tok-from-A');
+  assert.equal(mergedSrv.credentialsUpdatedAt, 5000);
+  // 同时设备 B 最新的测速数据与 lastActive 仍被保留
+  assert.equal(mergedSrv.primaryLastLatencyMs, 32);
+  assert.equal(mergedSrv.primaryLastMaxSpeedBps, 50_000_000);
+  assert.equal(mergedSrv.lastActive, 9000);
+  assert.equal(report.localChanged, true);
+  assert.equal(report.serversOrProxyChanged, true);
+});
+
+test('显式清空密码应生效，而脱敏备份导入绝不清空本地有效凭据', () => {
+  // 场景 A：本地显式改为空密码（无密码账号）
+  const localPasswordless = makeConfig({
+    servers: [
+      makeServer({
+        password: '',
+        accessToken: 'tok-passwordless',
+        credentialsUpdatedAt: 7000,
+      }),
+    ],
+  });
+  const remoteOld = makeConfig({
+    servers: [
+      makeServer({
+        password: 'old-password',
+        accessToken: 'tok-old',
+        credentialsUpdatedAt: 2000,
+      }),
+    ],
+  });
+  const clearedReport = mergeConfigDataWithReport(localPasswordless, remoteOld, {
+    source: 'cloud_sync',
+    now: 8000,
+  });
+  assert.equal(clearedReport.merged.servers[0].password, '');
+  assert.equal(clearedReport.merged.servers[0].accessToken, 'tok-passwordless');
+
+  // 场景 B：导入一份较新的脱敏备份（secretsRedacted: true）
+  const localValid = makeConfig({
+    servers: [
+      makeServer({
+        password: 'secret-password',
+        accessToken: 'secret-token',
+        credentialsUpdatedAt: 3000,
+      }),
+    ],
+  });
+  const remoteRedacted = makeConfig({
+    secretsRedacted: true,
+    servers: [
+      makeServer({
+        password: '',
+        accessToken: '',
+        credentialsUpdatedAt: 9000,
+      }),
+    ],
+  });
+  const redactedReport = mergeConfigDataWithReport(localValid, remoteRedacted, {
+    source: 'file_import',
+    now: 9500,
+  });
+  assert.equal(redactedReport.merged.servers[0].password, 'secret-password');
+  assert.equal(redactedReport.merged.servers[0].accessToken, 'secret-token');
+});
+
+test('删除墓碑防止已删 Emby 服务器与弹幕节点复活，且支持删后重建', () => {
+  const srv = makeServer({ id: 'srv-del', credentialsUpdatedAt: 1000, configUpdatedAt: 1000 });
+  const danmu = makeDanmuServer({ id: 'danmu-del', updatedAt: 1000 });
+
+  // 本地于 T=4000 删除了该服务器和弹幕节点，远端仍保有旧副本
+  const localDeleted = makeConfig({
+    servers: [],
+    currentServerId: null,
+    danmuServers: [],
+    tombstones: {
+      servers: [{ id: srv.id, key: getEmbyServerSemanticKey(srv), deletedAt: 4000 }],
+      danmuServers: [{ id: danmu.id, key: getDanmuServerSemanticKey(danmu), deletedAt: 4000 }],
+    },
+  });
+  const remoteStale = makeConfig({
+    servers: [srv],
+    danmuServers: [danmu],
+  });
+
+  const delReport = mergeConfigDataWithReport(localDeleted, remoteStale, {
+    source: 'cloud_sync',
+    now: 5000,
+  });
+  assert.equal(delReport.merged.servers.length, 0);
+  assert.equal(delReport.merged.danmuServers.length, 0);
+  assert.equal(delReport.merged.tombstones?.servers?.length, 1);
+
+  // 若另一端于 T=6000（晚于删除时间 4000）重新添加同一服务器 -> 应当保留并清理旧墓碑
+  const remoteReadded = makeConfig({
+    servers: [
+      makeServer({
+        id: 'srv-del-new-id',
+        credentialsUpdatedAt: 6000,
+        configUpdatedAt: 6000,
+      }),
+    ],
+  });
+  const readdReport = mergeConfigDataWithReport(localDeleted, remoteReadded, {
+    source: 'cloud_sync',
+    now: 6500,
+  });
+  assert.equal(readdReport.merged.servers.length, 1);
+  assert.equal(readdReport.merged.tombstones?.servers, undefined);
+});
+
+test('备用线路删除与改名按 linesUpdatedAt 生效，且保留双方最新线路测速遥测', () => {
+  const local = makeConfig({
+    servers: [
+      makeServer({
+        linesUpdatedAt: 5000,
+        backupLines: [
+          {
+            id: 'line-a',
+            name: '香港直连（新名）',
+            url: 'https://hk.example.com',
+            proxyMode: 'direct',
+            lastTestAt: 1000,
+            lastLatencyMs: 90,
+          },
+        ],
+      }),
+    ],
+  });
+  // 远端还保留着已删除的 line-b，以及对 hk.example.com 更新的测速结果
+  const remote = makeConfig({
+    servers: [
+      makeServer({
+        linesUpdatedAt: 2000,
+        backupLines: [
+          {
+            id: 'line-a-remote',
+            name: '香港旧名',
+            url: 'https://hk.example.com',
+            proxyMode: 'follow',
+            lastTestAt: 6000,
+            lastLatencyMs: 25,
+            lastTestOk: true,
+          },
+          {
+            id: 'line-b',
+            name: '已废弃线路',
+            url: 'https://deprecated.example.com',
+            proxyMode: 'proxy',
+          },
+        ],
+      }),
+    ],
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now: 7000 });
+  const lines = report.merged.servers[0].backupLines || [];
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].name, '香港直连（新名）');
+  assert.equal(lines[0].proxyMode, 'direct');
+  // 融合远端较新的测速延迟
+  assert.equal(lines[0].lastLatencyMs, 25);
+  assert.equal(lines[0].lastTestAt, 6000);
+});
+
+test('修改 Emby 服务器主地址/用户名或弹幕节点 Token 时按 ID 原地合并，不产生重复条目', () => {
+  const local = makeConfig({
+    servers: [
+      makeServer({
+        id: 'srv-1',
+        url: 'https://new-domain.example.com',
+        primaryUrl: 'https://new-domain.example.com',
+        username: 'wade_new',
+        password: 'pw-new',
+        configUpdatedAt: 5000,
+        credentialsUpdatedAt: 5000,
+      }),
+    ],
+    danmuServers: [
+      makeDanmuServer({
+        id: 'danmu-1',
+        baseUrl: 'https://danmu.example.com/new-token',
+        updatedAt: 5000,
+      }),
+    ],
+  });
+  const remote = makeConfig({
+    servers: [
+      makeServer({
+        id: 'srv-1',
+        url: 'https://old-domain.example.com',
+        primaryUrl: 'https://old-domain.example.com',
+        username: 'wade',
+        password: 'pw-old',
+        configUpdatedAt: 1000,
+        credentialsUpdatedAt: 1000,
+      }),
+    ],
+    danmuServers: [
+      makeDanmuServer({
+        id: 'danmu-1',
+        baseUrl: 'https://danmu.example.com/old-token',
+        updatedAt: 1000,
+      }),
+    ],
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now: 6000 });
+  assert.equal(report.merged.servers.length, 1);
+  assert.equal(report.merged.servers[0].primaryUrl, 'https://new-domain.example.com');
+  assert.equal(report.merged.servers[0].username, 'wade_new');
+  assert.equal(report.merged.servers[0].password, 'pw-new');
+  assert.equal(report.merged.danmuServers.length, 1);
+  assert.equal(report.merged.danmuServers[0].baseUrl, 'https://danmu.example.com/new-token');
+});
+
+test('遗留无时间戳备份按 remoteExportedAt 与 lastSyncTime 兼容裁决', () => {
+  const localLegacy = makeConfig({
+    servers: [makeServer({ password: 'local-pw', accessToken: 'local-tok' })],
+  });
+  const remoteLegacy = makeConfig({
+    servers: [makeServer({ password: 'remote-pw', accessToken: 'remote-tok' })],
+  });
+
+  // 远端自上次同步后未变化（exportedAt <= lastSyncTime）-> 保留本地
+  const keepLocal = mergeConfigDataWithReport(localLegacy, remoteLegacy, {
+    remoteExportedAt: 3000,
+    lastSyncTime: 3000,
+    source: 'cloud_sync',
+    now: 4000,
+  });
+  assert.equal(keepLocal.merged.servers[0].password, 'local-pw');
+
+  // 远端被其他设备更新过（exportedAt > lastSyncTime）-> 采用远端
+  const takeRemote = mergeConfigDataWithReport(localLegacy, remoteLegacy, {
+    remoteExportedAt: 5000,
+    lastSyncTime: 3000,
+    source: 'cloud_sync',
+    now: 6000,
+  });
+  assert.equal(takeRemote.merged.servers[0].password, 'remote-pw');
+});
+
+test('全局分节配置（代理 / 弹幕偏好 / 屏蔽词 / 播放器偏好 / 引擎）独立按 sectionUpdatedAt 双向合并', () => {
+  const local = makeConfig({
+    globalProxyConfig: { type: 'manual', serverUrl: 'http://127.0.0.1:7890' },
+    engineType: 'html5',
+    danmakuSettings: {
+      ...BASE_DANMAKU_SETTINGS,
+      opacity: 0.6,
+      blockedWords: ['新屏蔽词'], // 删除了旧屏蔽词「剧透」
+    },
+    playerPreferences: { ...DEFAULT_PLAYER_PREFERENCES, autoPlayNext: false },
+    sectionUpdatedAt: {
+      globalProxyConfig: 1000, // 旧
+      engineType: 5000, // 新
+      danmakuSettings: 5000, // 新
+      playerPreferences: 1000, // 旧
+    },
+  });
+
+  const remote = makeConfig({
+    globalProxyConfig: { type: 'direct' },
+    engineType: 'mpv',
+    danmakuSettings: {
+      ...BASE_DANMAKU_SETTINGS,
+      opacity: 0.9,
+      blockedWords: ['剧透'],
+    },
+    playerPreferences: { ...DEFAULT_PLAYER_PREFERENCES, autoPlayNext: true },
+    sectionUpdatedAt: {
+      globalProxyConfig: 6000, // 新
+      engineType: 2000, // 旧
+      danmakuSettings: 2000, // 旧
+      playerPreferences: 6000, // 新
+    },
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now: 7000 });
+  assert.deepEqual(report.merged.globalProxyConfig, { type: 'direct' });
+  assert.equal(report.merged.engineType, 'html5');
+  assert.equal(report.merged.danmakuSettings.opacity, 0.6);
+  assert.deepEqual(report.merged.danmakuSettings.blockedWords, ['新屏蔽词']);
+  assert.equal(report.merged.playerPreferences?.autoPlayNext, true);
+});
+
+test('B1 回归：新设备首次同步(lastSyncTime=null)合并遗留云端备份时，保留云端全局设置不被出厂默认值覆盖', () => {
+  // 新设备出厂默认配置（无任何本地修改时间戳）
+  const freshDevice = makeConfig({
+    servers: [],
+    currentServerId: null,
+    globalProxyConfig: { type: 'system' },
+    danmakuSettings: { ...BASE_DANMAKU_SETTINGS, opacity: 0.85 },
+    playerPreferences: { ...DEFAULT_PLAYER_PREFERENCES, autoPlayNext: true },
+  });
+  // 云端存量遗留备份（无 sectionUpdatedAt）
+  const legacyCloud = makeConfig({
+    servers: [makeServer({ password: 'cloud-pw' })],
+    globalProxyConfig: { type: 'manual', serverUrl: 'http://127.0.0.1:7890' },
+    danmakuSettings: { ...BASE_DANMAKU_SETTINGS, opacity: 0.55, fontSize: 30 },
+    playerPreferences: { ...DEFAULT_PLAYER_PREFERENCES, autoPlayNext: false },
+  });
+
+  const report = mergeConfigDataWithReport(freshDevice, legacyCloud, {
+    remoteExportedAt: 5000,
+    lastSyncTime: null,
+    source: 'cloud_sync',
+    now: 6000,
+  });
+
+  assert.deepEqual(report.merged.globalProxyConfig, {
+    type: 'manual',
+    serverUrl: 'http://127.0.0.1:7890',
+  });
+  assert.equal(report.merged.danmakuSettings.opacity, 0.55);
+  assert.equal(report.merged.danmakuSettings.fontSize, 30);
+  assert.equal(report.merged.playerPreferences?.autoPlayNext, false);
+  assert.equal(report.merged.servers.length, 1);
+  assert.equal(report.merged.servers[0].password, 'cloud-pw');
+});
+
+test('M2 回归：导入较新脱敏备份时不虚高本地旧凭据的 credentialsUpdatedAt，后续仍可同步真新密码', () => {
+  const localOld = makeConfig({
+    servers: [
+      makeServer({
+        password: 'pw-v1',
+        accessToken: 'tok-v1',
+        credentialsUpdatedAt: 3000,
+      }),
+    ],
+  });
+  const redactedNew = makeConfig({
+    secretsRedacted: true,
+    servers: [
+      makeServer({
+        password: '',
+        accessToken: '',
+        credentialsUpdatedAt: 9000,
+      }),
+    ],
+  });
+
+  const afterRedacted = mergeConfigDataWithReport(localOld, redactedNew, {
+    source: 'file_import',
+    now: 9500,
+  });
+  assert.equal(afterRedacted.merged.servers[0].password, 'pw-v1');
+  // 关键断言：credentialsUpdatedAt 必须保持 3000，不能被脱敏备份虚高成 9000
+  assert.equal(afterRedacted.merged.servers[0].credentialsUpdatedAt, 3000);
+
+  // 随后与另一设备在 T=7000 修改的真实新密码合并，新密码必须胜出
+  const realUpdateFromOtherDevice = makeConfig({
+    servers: [
+      makeServer({
+        password: 'pw-v2-real',
+        accessToken: 'tok-v2-real',
+        credentialsUpdatedAt: 7000,
+      }),
+    ],
+  });
+  const afterRealSync = mergeConfigDataWithReport(afterRedacted.merged, realUpdateFromOtherDevice, {
+    remoteExportedAt: 7000,
+    lastSyncTime: 3000,
+    source: 'cloud_sync',
+    now: 10000,
+  });
+  assert.equal(afterRealSync.merged.servers[0].password, 'pw-v2-real');
+  assert.equal(afterRealSync.merged.servers[0].credentialsUpdatedAt, 7000);
+});
+
+test('M3 回归：重置画面布局、解绑弹幕、清空片头片尾后双向同步不会从远端复活', () => {
+  const localDeleted = makeConfig({
+    videoLayouts: {},
+    danmakuBindings: {},
+    skipSegments: {},
+    mapEntryUpdatedAt: {
+      videoLayouts: { 'series-1': 5000 },
+      danmakuBindings: { 'item-1': 5000 },
+      skipSegments: { 'series-1': 5000 },
+    },
+  });
+  const remoteOld = makeConfig({
+    videoLayouts: { 'series-1': { bottomAlign: true, verticalOffset: 80 } },
+    danmakuBindings: {
+      'item-1': {
+        itemId: 'item-1',
+        animeTitle: '测试番剧',
+        episodeId: 101,
+        episodeTitle: '第1集',
+        commentCount: 500,
+        boundAt: 2000,
+      },
+    },
+    skipSegments: {
+      'series-1': {
+        itemId: 'item-1',
+        introEnd: 90,
+        updatedAt: 2000,
+      },
+    },
+    mapEntryUpdatedAt: {
+      videoLayouts: { 'series-1': 2000 },
+    },
+  });
+
+  const report = mergeConfigDataWithReport(localDeleted, remoteOld, {
+    source: 'cloud_sync',
+    now: 6000,
+  });
+
+  assert.equal('series-1' in report.merged.videoLayouts, false);
+  assert.equal('item-1' in report.merged.danmakuBindings, false);
+  assert.equal('series-1' in report.merged.skipSegments, false);
+  assert.equal(report.merged.mapEntryUpdatedAt?.videoLayouts?.['series-1'], 5000);
+  assert.equal(report.merged.mapEntryUpdatedAt?.danmakuBindings?.['item-1'], 5000);
+  assert.equal(report.merged.mapEntryUpdatedAt?.skipSegments?.['series-1'], 5000);
+});
+
+test('M4 回归：双端同服/同弹幕节点不同 ID 合并收敛到同一规范 ID，且二次同步幂等无乒乓上传', () => {
+  const deviceA = makeConfig({
+    servers: [makeServer({ id: 'uuid-a', credentialsUpdatedAt: 3000 })],
+    currentServerId: 'uuid-a',
+    danmuServers: [makeDanmuServer({ id: 'danmu-a', status: 'ok', latency: 20 })],
+    activeDanmuServerId: 'danmu-a',
+  });
+  const deviceB = makeConfig({
+    servers: [makeServer({ id: 'uuid-b', credentialsUpdatedAt: 3000 })],
+    currentServerId: 'uuid-b',
+    danmuServers: [makeDanmuServer({ id: 'danmu-b', status: 'error', latency: 500 })],
+    activeDanmuServerId: 'danmu-b',
+  });
+
+  const syncA = mergeConfigDataWithReport(deviceA, deviceB, { source: 'cloud_sync', now: 4000 });
+  const syncB = mergeConfigDataWithReport(deviceB, deviceA, { source: 'cloud_sync', now: 4000 });
+
+  // 双端收敛到同一个规范 ID（字典序较小者 uuid-a / danmu-a），且 currentServerId 自动重映射
+  assert.equal(syncA.merged.servers[0].id, 'uuid-a');
+  assert.equal(syncB.merged.servers[0].id, 'uuid-a');
+  assert.equal(syncB.merged.currentServerId, 'uuid-a');
+  assert.equal(syncA.merged.danmuServers[0].id, 'danmu-a');
+  assert.equal(syncB.merged.danmuServers[0].id, 'danmu-a');
+  assert.equal(syncB.merged.activeDanmuServerId, 'danmu-a');
+
+  // 即使两台设备本机测速延迟/状态不同，二次同步也不会触发乒乓回写（remoteChanged === false）
+  const secondSyncFromB = mergeConfigDataWithReport(
+    {
+      ...syncB.merged,
+      danmuServers: [{ ...syncB.merged.danmuServers[0], status: 'ok', latency: 12 }],
+    },
+    syncA.merged,
+    { source: 'cloud_sync', now: 5000 }
+  );
+  assert.equal(secondSyncFromB.remoteChanged, false);
+});
+
+test('m2 回归：胜出方 password=undefined（遗留未记密码）且同账号时不抹除败方已记住的密码', () => {
+  const local = makeConfig({
+    servers: [
+      makeServer({
+        password: undefined,
+        accessToken: 'tok-refreshed',
+        credentialsUpdatedAt: 6000,
+      }),
+    ],
+  });
+  const remote = makeConfig({
+    servers: [
+      makeServer({
+        password: 'remembered-password',
+        accessToken: 'tok-old',
+        credentialsUpdatedAt: 2000,
+      }),
+    ],
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now: 7000 });
+  assert.equal(report.merged.servers[0].password, 'remembered-password');
+  assert.equal(report.merged.servers[0].accessToken, 'tok-refreshed');
+});
+
+test('m1 & m4 & m5 & 墓碑 TTL 回归：改址旧键清理、仅 lastActive 重排不误清缓存、清空语言偏好不回渗、过期墓碑清理', () => {
+  // m1: 本地将 srv-1 从 old.example.com 改址到 new.example.com，同时远端另有一台独立服务器复用 old.example.com
+  const local = makeConfig({
+    servers: [
+      makeServer({
+        id: 'srv-1',
+        url: 'https://new.example.com',
+        primaryUrl: 'https://new.example.com',
+        configUpdatedAt: 5000,
+        lastActive: 1000,
+      }),
+      makeServer({
+        id: 'srv-2',
+        url: 'https://other.example.com',
+        primaryUrl: 'https://other.example.com',
+        lastActive: 500,
+      }),
+    ],
+    playerPreferences: {
+      ...DEFAULT_PLAYER_PREFERENCES,
+      preferredAudioLang: undefined,
+      preferredSubLang: undefined,
+    },
+    sectionUpdatedAt: { playerPreferences: 5000 },
+  });
+  const remote = makeConfig({
+    servers: [
+      makeServer({
+        id: 'srv-1',
+        url: 'https://old.example.com',
+        primaryUrl: 'https://old.example.com',
+        configUpdatedAt: 1000,
+        lastActive: 1000,
+      }),
+      makeServer({
+        id: 'srv-reuse-old-url',
+        url: 'https://old.example.com',
+        primaryUrl: 'https://old.example.com',
+        configUpdatedAt: 3000,
+        lastActive: 200,
+      }),
+      makeServer({
+        id: 'srv-2',
+        url: 'https://other.example.com',
+        primaryUrl: 'https://other.example.com',
+        lastActive: 9000, // 仅 lastActive 更晚导致顺序变化
+      }),
+    ],
+    playerPreferences: {
+      ...DEFAULT_PLAYER_PREFERENCES,
+      preferredAudioLang: 'jpn',
+      preferredSubLang: 'chi',
+    },
+    sectionUpdatedAt: { playerPreferences: 1000 },
+    tombstones: {
+      servers: [
+        {
+          id: 'very-old-deleted',
+          key: 'https://ancient.example.com___wade',
+          deletedAt: 1000, // 超过 90 天将被清理
+        },
+      ],
+    },
+  });
+
+  const nowAfter100Days = 1000 + 100 * 24 * 60 * 60 * 1000;
+  const report = mergeConfigDataWithReport(local, remote, {
+    source: 'cloud_sync',
+    now: nowAfter100Days,
+  });
+
+  // m1: srv-reuse-old-url 独立保留，未被错误合并进 srv-1
+  assert.equal(report.merged.servers.length, 3);
+  assert.equal(
+    report.merged.servers.find((s) => s.id === 'srv-1')?.primaryUrl,
+    'https://new.example.com'
+  );
+  assert.equal(
+    report.merged.servers.find((s) => s.id === 'srv-reuse-old-url')?.primaryUrl,
+    'https://old.example.com'
+  );
+  // m5: 清空的偏好语言不从旧远端回渗
+  assert.equal(report.merged.playerPreferences?.preferredAudioLang, undefined);
+  assert.equal(report.merged.playerPreferences?.preferredSubLang, undefined);
+  // 超过 90 天 TTL 的墓碑自动清理
+  assert.equal(report.merged.tombstones?.servers, undefined);
+
+  // m4: 仅 lastActive 变化引起排序不同，但连接指纹完全一致时 serversOrProxyChanged 必须为 false
+  const localOrder = makeConfig({
+    servers: [
+      makeServer({ id: 'srv-a', primaryUrl: 'https://a.example.com', url: 'https://a.example.com', lastActive: 2000 }),
+      makeServer({ id: 'srv-b', primaryUrl: 'https://b.example.com', url: 'https://b.example.com', lastActive: 1000 }),
+    ],
+  });
+  const remoteOrder = makeConfig({
+    servers: [
+      makeServer({ id: 'srv-a', primaryUrl: 'https://a.example.com', url: 'https://a.example.com', lastActive: 2000 }),
+      makeServer({ id: 'srv-b', primaryUrl: 'https://b.example.com', url: 'https://b.example.com', lastActive: 9000 }),
+    ],
+  });
+  const orderReport = mergeConfigDataWithReport(localOrder, remoteOrder, {
+    source: 'cloud_sync',
+    now: 10000,
+  });
+  assert.equal(orderReport.merged.servers[0].id, 'srv-b');
+  assert.equal(orderReport.serversOrProxyChanged, false);
+});
+
+test('activeLineId LWW 与激活备用线路被删除后安全回退主线路', () => {
+  // 远端在 T=3000 切到备用线路 line-del；但本地在 T=5000 删除了 line-del
+  const local = makeConfig({
+    servers: [
+      makeServer({
+        backupLines: [],
+        linesUpdatedAt: 5000,
+        activeLineId: 'primary',
+        activeLineUpdatedAt: 1000,
+      }),
+    ],
+  });
+  const remote = makeConfig({
+    servers: [
+      makeServer({
+        backupLines: [{ id: 'line-del', name: '旧备线', url: 'https://bak.example.com', proxyMode: 'follow' }],
+        linesUpdatedAt: 1000,
+        activeLineId: 'line-del',
+        activeLineUpdatedAt: 3000,
+      }),
+    ],
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now: 6000 });
+  assert.equal(report.merged.servers[0].backupLines?.length, 0);
+  assert.equal(report.merged.servers[0].activeLineId, 'primary');
+  assert.equal(report.merged.servers[0].url, 'https://emby.example.com');
+});

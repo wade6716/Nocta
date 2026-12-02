@@ -1,59 +1,30 @@
 // src/services/configBackupService.ts
 
-import { useAuthStore, SavedServer } from '../stores/useAuthStore';
-import {
-  DEFAULT_STREAM_SPEED_TEST_CONFIG,
-  StreamSpeedTestConfig,
-  getActiveServerLine,
-  getServerPrimaryUrl,
-  mergeBackupLines,
-  normalizeStreamSpeedTestConfig,
-  reconcileServerLines,
-  resolveMergedActiveLineId,
-} from '../utils/serverLines';
-import { useDanmuStore, DanmuServerEntry } from '../stores/useDanmuStore';
-import {
-  usePlayerStore,
-  DanmakuSettings,
-  DanmakuBinding,
-  VideoLayoutConfig,
-  SkipSegments,
-  SkipSettings,
-  PlayerPreferences,
-  DEFAULT_SKIP_SETTINGS,
-  DEFAULT_PLAYER_PREFERENCES,
-  normalizePlayerPreferences,
-} from '../stores/usePlayerStore';
+import { useAuthStore } from '../stores/useAuthStore';
+import { useDanmuStore } from '../stores/useDanmuStore';
+import { usePlayerStore } from '../stores/usePlayerStore';
 import { useMediaStore } from '../stores/useMediaStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
-import {
-  type CollectedHostEntry,
-  type EmbyHostCollectorSettings,
-  DEFAULT_EMBY_HOST_COLLECTOR_SETTINGS,
-  mergeCollectedHostLists,
-} from './embyHostCollector';
-import { ProxyConfig, isTauriEnvironment } from '../api/http';
+import { isTauriEnvironment } from '../api/http';
 import { invoke } from '@tauri-apps/api/core';
 import { encryptData, decryptData } from '../utils/crypto';
+import {
+  getMapEntryTimestampsSnapshot,
+  getSectionTimestampsSnapshot,
+  getTombstonesSnapshot,
+  replaceSyncMetaSnapshots,
+  runWithSyncApplySuppression,
+} from './configSyncMeta';
+import {
+  mergeConfigData,
+  mergeConfigDataWithReport,
+  type MergeConfigContext,
+  type MergeConfigReport,
+  type NoctaConfigData,
+} from './configMerge';
 
-export interface NoctaConfigData {
-  servers: SavedServer[];
-  currentServerId: string | null;
-  danmuServers: DanmuServerEntry[];
-  activeDanmuServerId: string;
-  danmakuSettings: DanmakuSettings;
-  globalProxyConfig: ProxyConfig;
-  streamSpeedTestConfig?: StreamSpeedTestConfig;
-  engineType: 'mpv' | 'html5';
-  videoLayouts: Record<string, VideoLayoutConfig>;
-  itemOffsets: Record<string, number>;
-  danmakuBindings: Record<string, DanmakuBinding>;
-  skipSegments: Record<string, SkipSegments>;
-  skipSettings: SkipSettings;
-  playerPreferences?: Partial<PlayerPreferences>;
-  embyCollectedHosts?: Record<string, CollectedHostEntry[]>;
-  embyHostCollectorSettings?: EmbyHostCollectorSettings;
-}
+export { mergeConfigData, mergeConfigDataWithReport };
+export type { NoctaConfigData, MergeConfigContext, MergeConfigReport };
 
 export interface NoctaBackupPayload {
   version: 1;
@@ -73,6 +44,13 @@ export interface ConfigStats {
   bindingCount: number;
   layoutCount: number;
   blockedWordCount: number;
+}
+
+export interface ApplyConfigOptions {
+  remoteExportedAt?: number;
+  lastSyncTime?: number | null;
+  source?: 'cloud_sync' | 'file_import';
+  skipMediaCacheClear?: boolean;
 }
 
 const CLIENT_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0';
@@ -114,6 +92,9 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
   const danmuServers = danmuState.servers.map((s) => ({ ...s }));
 
   const embyHostsState = useEmbyHostsStore.getState();
+  const sectionUpdatedAt = getSectionTimestampsSnapshot();
+  const mapEntryUpdatedAt = getMapEntryTimestampsSnapshot();
+  const tombstones = getTombstonesSnapshot();
 
   return {
     servers,
@@ -132,17 +113,24 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
     playerPreferences: { ...playerState.playerPreferences },
     embyCollectedHosts: embyHostsState.exportHostsByServerKey(servers),
     embyHostCollectorSettings: { ...embyHostsState.settings },
+    ...(!includeSecrets ? { secretsRedacted: true } : {}),
+    ...(Object.keys(sectionUpdatedAt).length > 0 ? { sectionUpdatedAt } : {}),
+    ...(Object.keys(mapEntryUpdatedAt).length > 0 ? { mapEntryUpdatedAt } : {}),
+    ...(Object.keys(tombstones).length > 0 ? { tombstones } : {}),
   };
 }
 
 /**
- * 导出配置为 NoctaBackupPayload（支持可选加密与脱敏）
+ * 导出配置为 NoctaBackupPayload（支持可选加密、脱敏或直接传入已合并快照）
  */
 export async function exportLocalConfig(options?: {
   includeSecrets?: boolean;
   passphrase?: string;
+  snapshotOverride?: NoctaConfigData;
 }): Promise<NoctaBackupPayload> {
-  const snapshot = getLocalConfigSnapshot({ includeSecrets: options?.includeSecrets ?? true });
+  const snapshot =
+    options?.snapshotOverride ??
+    getLocalConfigSnapshot({ includeSecrets: options?.includeSecrets ?? true });
   const deviceId = getOrCreateDeviceId();
   const exportedAt = Date.now();
 
@@ -220,252 +208,103 @@ export async function parseBackupPayload(
   return { payload: parsed, data: parsed.data };
 }
 
-/**
- * 智能双向合并两套配置数据 (Smart Bidirectional Merge)
- */
-export function mergeConfigData(local: NoctaConfigData, remote: NoctaConfigData): NoctaConfigData {
-  // 1. Emby 服务器合并 (按主线路 URL + 账号去重，保留最新更新、备用线路及有效密码)
-  const serverMap = new Map<string, SavedServer>();
-  local.servers.forEach((raw) => {
-    const s = reconcileServerLines(raw);
-    const key = `${getServerPrimaryUrl(s).toLowerCase()}___${s.username.trim().toLowerCase()}`;
-    serverMap.set(key, s);
-  });
-  remote.servers.forEach((raw) => {
-    const r = reconcileServerLines(raw);
-    const key = `${getServerPrimaryUrl(r).toLowerCase()}___${r.username.trim().toLowerCase()}`;
-    const existing = serverMap.get(key);
-    if (existing) {
-      const mergedBackups = mergeBackupLines(existing.backupLines, r.backupLines);
-      const preferredActiveId = resolveMergedActiveLineId(existing, r, mergedBackups);
-      const useRemotePrimaryTest = (r.primaryLastTestAt || 0) >= (existing.primaryLastTestAt || 0);
-      const useRemotePrimarySpeed =
-        (r.primaryLastSpeedTestAt || 0) >= (existing.primaryLastSpeedTestAt || 0);
-      const merged = reconcileServerLines({
-        ...existing,
-        ...r,
-        primaryUrl: getServerPrimaryUrl(r) || getServerPrimaryUrl(existing),
-        primaryLineName: r.primaryLineName ?? existing.primaryLineName,
-        primaryProxyMode: r.primaryProxyMode ?? existing.primaryProxyMode,
-        primaryLastTestOk: useRemotePrimaryTest
-          ? r.primaryLastTestOk
-          : existing.primaryLastTestOk,
-        primaryLastLatencyMs: useRemotePrimaryTest
-          ? r.primaryLastLatencyMs
-          : existing.primaryLastLatencyMs,
-        primaryLastTestError: useRemotePrimaryTest
-          ? r.primaryLastTestError
-          : existing.primaryLastTestError,
-        primaryLastTestAt: useRemotePrimaryTest
-          ? r.primaryLastTestAt
-          : existing.primaryLastTestAt,
-        primaryLastMaxSpeedBps: useRemotePrimarySpeed
-          ? r.primaryLastMaxSpeedBps
-          : existing.primaryLastMaxSpeedBps,
-        primaryLastAvgSpeedBps: useRemotePrimarySpeed
-          ? r.primaryLastAvgSpeedBps
-          : existing.primaryLastAvgSpeedBps,
-        primaryLastSpeedTestAt: useRemotePrimarySpeed
-          ? r.primaryLastSpeedTestAt
-          : existing.primaryLastSpeedTestAt,
-        primaryLastSpeedSampleTitle: useRemotePrimarySpeed
-          ? r.primaryLastSpeedSampleTitle
-          : existing.primaryLastSpeedSampleTitle,
-        primaryLastSpeedTestError: useRemotePrimarySpeed
-          ? r.primaryLastSpeedTestError
-          : existing.primaryLastSpeedTestError,
-        backupLines: mergedBackups,
-        activeLineId: preferredActiveId,
-        password: r.password || existing.password,
-        accessToken: r.accessToken || existing.accessToken,
-        userAgent: r.userAgent !== undefined ? r.userAgent : existing.userAgent,
-        directLibrary: r.directLibrary !== undefined ? r.directLibrary : existing.directLibrary,
-        directPlayback: r.directPlayback !== undefined ? r.directPlayback : existing.directPlayback,
-        lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
-      });
-      const mergedActive = getActiveServerLine(merged);
-      serverMap.set(key, {
-        ...merged,
-        lastTestOk: mergedActive?.lastTestOk,
-        lastLatencyMs: mergedActive?.lastLatencyMs,
-        lastTestError: mergedActive?.lastTestError,
-        lastTestAt: mergedActive?.lastTestAt,
-        lastMaxSpeedBps: mergedActive?.lastMaxSpeedBps,
-        lastAvgSpeedBps: mergedActive?.lastAvgSpeedBps,
-        lastSpeedTestAt: mergedActive?.lastSpeedTestAt,
-        lastSpeedSampleTitle: mergedActive?.lastSpeedSampleTitle,
-        lastSpeedTestError: mergedActive?.lastSpeedTestError,
-      });
-    } else {
-      serverMap.set(key, r);
+function applyResolvedSnapshotToStores(
+  resolved: NoctaConfigData,
+  shouldClearMediaCache: boolean
+): ConfigStats {
+  const authStore = useAuthStore.getState();
+  const danmuStore = useDanmuStore.getState();
+  const playerStore = usePlayerStore.getState();
+
+  runWithSyncApplySuppression(() => {
+    // 1. 恢复 Emby 服务器（已通过 mergeConfigData 或 replace 模式得到权威列表，单次写入避免二次合并复活）
+    if (Array.isArray(resolved.servers)) {
+      authStore.importServers(resolved.servers, 'replace', resolved.currentServerId);
     }
-  });
-  const mergedServers = Array.from(serverMap.values()).sort(
-    (a, b) => (b.lastActive || 0) - (a.lastActive || 0)
-  );
 
-  // 2. 弹幕 API 节点合并 (按 baseUrl 路径去重)
-  const danmuMap = new Map<string, DanmuServerEntry>();
-  local.danmuServers.forEach((s) => danmuMap.set(s.baseUrl.trim().toLowerCase(), s));
-  remote.danmuServers.forEach((r) => {
-    const key = r.baseUrl.trim().toLowerCase();
-    if (danmuMap.has(key)) {
-      const existing = danmuMap.get(key)!;
-      danmuMap.set(key, { ...existing, ...r });
-    } else {
-      danmuMap.set(key, r);
+    // 1.5 恢复 Emby 域名收集器设置与已收集域名列表
+    if (resolved.embyHostCollectorSettings) {
+      useEmbyHostsStore.getState().setSettings(resolved.embyHostCollectorSettings);
     }
-  });
-  const mergedDanmuServers = Array.from(danmuMap.values());
-
-  // 3. 弹幕绑定记录合并 (按 itemId 合并，以最新 boundAt 时间戳为准)
-  const mergedBindings: Record<string, DanmakuBinding> = { ...local.danmakuBindings };
-  Object.entries(remote.danmakuBindings || {}).forEach(([itemId, binding]) => {
-    const existing = mergedBindings[itemId];
-    if (!existing || (binding.boundAt || 0) >= (existing.boundAt || 0)) {
-      mergedBindings[itemId] = binding;
+    if (resolved.embyCollectedHosts) {
+      const latestServers = useAuthStore.getState().servers;
+      useEmbyHostsStore
+        .getState()
+        .importHostsByServerKey(resolved.embyCollectedHosts, latestServers, 'replace');
     }
-  });
 
-  // 4. 视频时间偏移合并
-  const mergedOffsets = { ...local.itemOffsets, ...(remote.itemOffsets || {}) };
-
-  // 5. 画面排版偏好合并
-  const mergedLayouts = { ...local.videoLayouts, ...(remote.videoLayouts || {}) };
-
-  // 6. 片头片尾标记合并 (按 updatedAt 时间戳为准)
-  const mergedSkipSegments: Record<string, SkipSegments> = { ...(local.skipSegments || {}) };
-  Object.entries(remote.skipSegments || {}).forEach(([key, segments]) => {
-    const existing = mergedSkipSegments[key];
-    if (!existing || (segments.updatedAt || 0) >= (existing.updatedAt || 0)) {
-      mergedSkipSegments[key] = segments;
+    // 2. 恢复代理与流媒体测速设置
+    if (resolved.globalProxyConfig) {
+      authStore.updateGlobalProxyConfig(resolved.globalProxyConfig);
     }
+    if (resolved.streamSpeedTestConfig) {
+      authStore.updateStreamSpeedTestConfig(resolved.streamSpeedTestConfig);
+    }
+
+    // 3. 恢复弹幕节点（允许空数组传入，由 useDanmuStore 统一安全兜底）
+    if (Array.isArray(resolved.danmuServers)) {
+      danmuStore.importServers(resolved.danmuServers, resolved.activeDanmuServerId, 'replace');
+    }
+
+    // 4. 恢复播放器偏好、绑定与布局
+    playerStore.importPlayerConfigs(
+      {
+        danmakuSettings: resolved.danmakuSettings,
+        itemOffsets: resolved.itemOffsets,
+        danmakuBindings: resolved.danmakuBindings,
+        videoLayouts: resolved.videoLayouts,
+        skipSegments: resolved.skipSegments,
+        skipSettings: resolved.skipSettings,
+        playerPreferences: resolved.playerPreferences,
+        engineType: resolved.engineType,
+      },
+      'replace'
+    );
+
+    // 5. 同步落盘合并后的分节时间戳、字典条目时间戳与删除墓碑
+    replaceSyncMetaSnapshots({
+      sectionUpdatedAt: resolved.sectionUpdatedAt ?? {},
+      mapEntryUpdatedAt: resolved.mapEntryUpdatedAt ?? {},
+      tombstones: resolved.tombstones ?? {},
+    });
   });
 
-  // 7. 弹幕偏好与屏蔽词合并 (屏蔽词去重合并)
-  const mergedBlockedWords = Array.from(
-    new Set([
-      ...(local.danmakuSettings.blockedWords || []),
-      ...(remote.danmakuSettings.blockedWords || []),
-    ])
-  );
-
-  const mergedDanmakuSettings: DanmakuSettings = {
-    ...local.danmakuSettings,
-    ...remote.danmakuSettings,
-    blockedWords: mergedBlockedWords,
-  };
+  // 按需清除媒体库缓存以触发当前服务器更新
+  if (shouldClearMediaCache) {
+    useMediaStore.getState().clearMediaCache();
+  }
 
   return {
-    servers: mergedServers,
-    currentServerId: local.currentServerId || remote.currentServerId,
-    danmuServers: mergedDanmuServers,
-    activeDanmuServerId: local.activeDanmuServerId || remote.activeDanmuServerId,
-    danmakuSettings: mergedDanmakuSettings,
-    globalProxyConfig: local.globalProxyConfig || remote.globalProxyConfig,
-    streamSpeedTestConfig: normalizeStreamSpeedTestConfig({
-      ...DEFAULT_STREAM_SPEED_TEST_CONFIG,
-      ...(local.streamSpeedTestConfig || {}),
-      ...(remote.streamSpeedTestConfig || {}),
-    }),
-    engineType: local.engineType || remote.engineType,
-    videoLayouts: mergedLayouts,
-    itemOffsets: mergedOffsets,
-    danmakuBindings: mergedBindings,
-    skipSegments: mergedSkipSegments,
-    skipSettings: {
-      ...DEFAULT_SKIP_SETTINGS,
-      ...(local.skipSettings || {}),
-      ...(remote.skipSettings || {}),
-    },
-    playerPreferences: normalizePlayerPreferences(
-      remote.playerPreferences,
-      normalizePlayerPreferences(local.playerPreferences, DEFAULT_PLAYER_PREFERENCES)
-    ),
-    embyCollectedHosts: (() => {
-      const merged: Record<string, CollectedHostEntry[]> = {};
-      const keys = new Set([
-        ...Object.keys(local.embyCollectedHosts || {}),
-        ...Object.keys(remote.embyCollectedHosts || {}),
-      ]);
-      for (const k of keys) {
-        merged[k] = mergeCollectedHostLists(
-          local.embyCollectedHosts?.[k] || [],
-          remote.embyCollectedHosts?.[k] || []
-        );
-      }
-      return merged;
-    })(),
-    embyHostCollectorSettings: {
-      ...DEFAULT_EMBY_HOST_COLLECTOR_SETTINGS,
-      ...(local.embyHostCollectorSettings || {}),
-      ...(remote.embyHostCollectorSettings || {}),
-    },
+    serverCount: resolved.servers?.length || 0,
+    danmuServerCount: resolved.danmuServers?.length || 0,
+    bindingCount: Object.keys(resolved.danmakuBindings || {}).length,
+    layoutCount: Object.keys(resolved.videoLayouts || {}).length,
+    blockedWordCount: resolved.danmakuSettings?.blockedWords?.length || 0,
   };
 }
 
 /**
  * 将配置数据应用恢复到本地 Stores
  */
-export function applyConfigToStores(data: NoctaConfigData, mode: 'merge' | 'replace'): ConfigStats {
-  const authStore = useAuthStore.getState();
-  const danmuStore = useDanmuStore.getState();
-  const playerStore = usePlayerStore.getState();
-
-  // 1. 恢复 Emby 服务器
-  if (data.servers && data.servers.length > 0) {
-    authStore.importServers(data.servers, mode);
+export function applyConfigToStores(
+  data: NoctaConfigData,
+  mode: 'merge' | 'replace',
+  options?: ApplyConfigOptions
+): ConfigStats {
+  if (mode === 'merge') {
+    const localSnapshot = getLocalConfigSnapshot({ includeSecrets: true });
+    const report = mergeConfigDataWithReport(localSnapshot, data, {
+      remoteExportedAt: options?.remoteExportedAt,
+      lastSyncTime: options?.lastSyncTime,
+      source: options?.source ?? 'file_import',
+    });
+    const shouldClearCache =
+      options?.skipMediaCacheClear === true ? false : report.serversOrProxyChanged;
+    return applyResolvedSnapshotToStores(report.merged, shouldClearCache);
   }
 
-  // 1.5 恢复 Emby 域名收集器设置与已收集域名列表
-  if (data.embyHostCollectorSettings) {
-    useEmbyHostsStore.getState().setSettings(data.embyHostCollectorSettings);
-  }
-  if (data.embyCollectedHosts) {
-    const latestServers = useAuthStore.getState().servers;
-    useEmbyHostsStore
-      .getState()
-      .importHostsByServerKey(data.embyCollectedHosts, latestServers, mode);
-  }
-
-  // 2. 恢复代理与流媒体测速设置
-  if (data.globalProxyConfig) {
-    authStore.updateGlobalProxyConfig(data.globalProxyConfig);
-  }
-  if (data.streamSpeedTestConfig) {
-    authStore.updateStreamSpeedTestConfig(data.streamSpeedTestConfig);
-  }
-
-  // 3. 恢复弹幕节点
-  if (data.danmuServers && data.danmuServers.length > 0) {
-    danmuStore.importServers(data.danmuServers, data.activeDanmuServerId, mode);
-  }
-
-  // 4. 恢复播放器偏好、绑定与布局
-  playerStore.importPlayerConfigs(
-    {
-      danmakuSettings: data.danmakuSettings,
-      itemOffsets: data.itemOffsets,
-      danmakuBindings: data.danmakuBindings,
-      videoLayouts: data.videoLayouts,
-      skipSegments: data.skipSegments,
-      skipSettings: data.skipSettings,
-      playerPreferences: data.playerPreferences,
-      engineType: data.engineType,
-    },
-    mode
-  );
-
-  // 清除媒体库缓存以触发当前服务器更新
-  useMediaStore.getState().clearMediaCache();
-
-  return {
-    serverCount: data.servers?.length || 0,
-    danmuServerCount: data.danmuServers?.length || 0,
-    bindingCount: Object.keys(data.danmakuBindings || {}).length,
-    layoutCount: Object.keys(data.videoLayouts || {}).length,
-    blockedWordCount: data.danmakuSettings?.blockedWords?.length || 0,
-  };
+  const shouldClearCache = options?.skipMediaCacheClear !== true;
+  return applyResolvedSnapshotToStores(data, shouldClearCache);
 }
 
 export interface BackupFileDownloadResult {

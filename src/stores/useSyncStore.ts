@@ -8,10 +8,13 @@ import {
   getLocalConfigSnapshot,
   exportLocalConfig,
   parseBackupPayload,
-  mergeConfigData,
+  mergeConfigDataWithReport,
   applyConfigToStores,
-  NoctaBackupPayload,
 } from '../services/configBackupService';
+import {
+  isOsdOverlayWindow,
+  registerLocalConfigMutationListener,
+} from '../services/configSyncMeta';
 
 export type SyncProviderType = 'webdav' | 's3' | 'smb';
 
@@ -23,6 +26,7 @@ export interface SyncState {
   smb: SmbConfig;
   encryptionPassphrase: string;
   autoSyncOnStartup: boolean;
+  autoSyncOnChange: boolean;
 
   // 状态追踪
   isSyncing: boolean;
@@ -42,6 +46,19 @@ export interface SyncState {
 }
 
 const SYNC_CONFIG_KEY = 'nocta_sync_configuration_v1';
+const AUTO_SYNC_DEBOUNCE_MS = 4000;
+const AUTO_SYNC_TRAILING_MS = 1500;
+
+let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingAutoSync = false;
+
+function cancelScheduledAutoSync() {
+  if (autoSyncTimer) {
+    clearTimeout(autoSyncTimer);
+    autoSyncTimer = null;
+  }
+  pendingAutoSync = false;
+}
 
 const DEFAULT_WEBDAV: WebDavConfig = {
   url: '',
@@ -76,6 +93,7 @@ function loadInitialSyncState() {
     const raw = localStorage.getItem(SYNC_CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
+      const autoSyncOnStartup = parsed.autoSyncOnStartup ?? false;
       return {
         enabled: parsed.enabled ?? false,
         provider: parsed.provider ?? 'webdav',
@@ -83,7 +101,8 @@ function loadInitialSyncState() {
         s3: { ...DEFAULT_S3, ...(parsed.s3 || {}) },
         smb: { ...DEFAULT_SMB, ...(parsed.smb || {}) },
         encryptionPassphrase: parsed.encryptionPassphrase ?? '',
-        autoSyncOnStartup: parsed.autoSyncOnStartup ?? false,
+        autoSyncOnStartup,
+        autoSyncOnChange: parsed.autoSyncOnChange ?? autoSyncOnStartup,
         lastSyncTime: parsed.lastSyncTime ?? null,
         lastSyncStatus: parsed.lastSyncStatus ?? 'idle',
         lastSyncMessage: parsed.lastSyncMessage ?? null,
@@ -101,6 +120,7 @@ function loadInitialSyncState() {
     smb: DEFAULT_SMB,
     encryptionPassphrase: '',
     autoSyncOnStartup: false,
+    autoSyncOnChange: false,
     lastSyncTime: null,
     lastSyncStatus: 'idle' as const,
     lastSyncMessage: null,
@@ -117,6 +137,7 @@ function persistSyncState(state: Partial<SyncState>) {
       smb: state.smb,
       encryptionPassphrase: state.encryptionPassphrase,
       autoSyncOnStartup: state.autoSyncOnStartup,
+      autoSyncOnChange: state.autoSyncOnChange,
       lastSyncTime: state.lastSyncTime,
       lastSyncStatus: state.lastSyncStatus,
       lastSyncMessage: state.lastSyncMessage,
@@ -141,6 +162,35 @@ function getSyncDriver(
   }
 }
 
+function scheduleDebouncedAutoSync(delayMs: number = AUTO_SYNC_DEBOUNCE_MS) {
+  if (typeof window === 'undefined' || isOsdOverlayWindow()) return;
+  const state = useSyncStore.getState();
+  if (!state.enabled || !state.autoSyncOnChange) return;
+
+  if (state.isSyncing) {
+    pendingAutoSync = true;
+    return;
+  }
+
+  if (autoSyncTimer) {
+    clearTimeout(autoSyncTimer);
+  }
+  autoSyncTimer = setTimeout(() => {
+    autoSyncTimer = null;
+    const latest = useSyncStore.getState();
+    if (!latest.enabled || !latest.autoSyncOnChange) return;
+    if (latest.isSyncing) {
+      pendingAutoSync = true;
+      return;
+    }
+    void latest.syncNow('smart_merge').then((res) => {
+      if (!res.success) {
+        console.warn('[Nocta Sync] 变更自动同步未完成:', res.message);
+      }
+    });
+  }, delayMs);
+}
+
 export const useSyncStore = create<SyncState>((set, get) => {
   const initial = loadInitialSyncState();
 
@@ -151,6 +201,9 @@ export const useSyncStore = create<SyncState>((set, get) => {
     updateSyncConfig: (partial) => {
       set((state) => {
         const next = { ...state, ...partial };
+        if (!next.enabled || !next.autoSyncOnChange) {
+          cancelScheduledAutoSync();
+        }
         persistSyncState(next);
         return next;
       });
@@ -189,9 +242,17 @@ export const useSyncStore = create<SyncState>((set, get) => {
     },
 
     syncNow: async (mode = 'smart_merge') => {
+      if (isOsdOverlayWindow()) {
+        return { success: false, message: '浮层窗口不执行配置同步' };
+      }
       const state = get();
       if (state.isSyncing) {
         return { success: false, message: '同步任务正在进行中，请勿重复操作' };
+      }
+
+      if (autoSyncTimer) {
+        clearTimeout(autoSyncTimer);
+        autoSyncTimer = null;
       }
 
       set({ isSyncing: true, lastSyncStatus: 'syncing' });
@@ -199,6 +260,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
         get().updateWebDavConfig({ url: upgradedUrl });
       });
       const passphrase = state.encryptionPassphrase?.trim() || undefined;
+      let syncSucceeded = false;
 
       try {
         if (mode === 'upload_only') {
@@ -215,17 +277,21 @@ export const useSyncStore = create<SyncState>((set, get) => {
             lastSyncMessage: msg,
           });
           persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+          syncSucceeded = true;
           return { success: true, message: msg };
         }
 
         if (mode === 'download_only') {
           // 单向强制从远端拉取覆盖本机
           const raw = await driver.download();
-          const { data: remoteData } = await parseBackupPayload(raw, passphrase);
+          const { payload: remotePayload, data: remoteData } = await parseBackupPayload(
+            raw,
+            passphrase
+          );
           const stats = applyConfigToStores(remoteData, 'replace');
 
           const msg = `已从远端拉取并全量还原配置 (${stats.serverCount} 个服务器, ${stats.danmuServerCount} 个弹幕节点, ${stats.bindingCount} 个弹幕绑定)`;
-          const now = Date.now();
+          const now = Math.max(Date.now(), remotePayload.exportedAt || 0);
           set({
             isSyncing: false,
             lastSyncTime: now,
@@ -233,6 +299,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
             lastSyncMessage: msg,
           });
           persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+          syncSucceeded = true;
           return { success: true, message: msg };
         }
 
@@ -267,30 +334,57 @@ export const useSyncStore = create<SyncState>((set, get) => {
             lastSyncMessage: msg,
           });
           persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+          syncSucceeded = true;
           return { success: true, message: msg };
         }
 
-        // 远端存在配置文件，执行解析并智能合并
-        const { data: remoteData } = await parseBackupPayload(remoteRaw, passphrase);
+        // 远端存在配置文件，执行解析并基于语义时间戳的智能双向合并
+        const { payload: remotePayload, data: remoteData } = await parseBackupPayload(
+          remoteRaw,
+          passphrase
+        );
         const localData = getLocalConfigSnapshot({ includeSecrets: true });
-        const mergedData = mergeConfigData(localData, remoteData);
+        const report = mergeConfigDataWithReport(localData, remoteData, {
+          remoteExportedAt: remotePayload.exportedAt,
+          lastSyncTime: state.lastSyncTime,
+          source: 'cloud_sync',
+        });
 
-        // 应用到本地 stores
-        const stats = applyConfigToStores(mergedData, 'merge');
+        // 仅在本地确有变化时以 replace 模式单次落盘，避免二次合并复活已删条目
+        const stats = report.localChanged
+          ? applyConfigToStores(report.merged, 'replace', {
+              skipMediaCacheClear: !report.serversOrProxyChanged,
+            })
+          : {
+              serverCount: report.merged.servers.length,
+              danmuServerCount: report.merged.danmuServers.length,
+              bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
+              layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
+              blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
+            };
 
-        // 回写更新远端
-        const mergedPayload = await exportLocalConfig({ includeSecrets: true, passphrase });
-        // 确保写回的是合并后的完整数据
-        if (mergedPayload.encrypted) {
-          // exportLocalConfig 会自动读取当前 store 数据 (刚才已 applyConfigToStores)，所以直接导出的就是 merged 数据
-        } else {
-          mergedPayload.data = mergedData;
+        // 仅在合并结果与远端存在差异时回写远端（无论明文还是加密均写入同一份权威合并快照）
+        let uploadedExportedAt = 0;
+        if (report.remoteChanged) {
+          const mergedPayload = await exportLocalConfig({
+            includeSecrets: true,
+            passphrase,
+            snapshotOverride: report.merged,
+          });
+          uploadedExportedAt = mergedPayload.exportedAt;
+          await driver.upload(JSON.stringify(mergedPayload, null, 2));
         }
 
-        await driver.upload(JSON.stringify(mergedPayload, null, 2));
+        const summary = `(${stats.serverCount} 个服务器, ${stats.danmuServerCount} 个弹幕节点, ${stats.bindingCount} 个弹幕绑定)`;
+        const msg = !report.localChanged && !report.remoteChanged
+          ? `双端配置已是最新，无需更新 ${summary}`
+          : report.remoteChanged && !report.localChanged
+          ? `本地变更已合并并推送至远端 ${summary}`
+          : report.localChanged && !report.remoteChanged
+          ? `已从远端同步最新配置到本地 ${summary}`
+          : `智能同步完成：已双向合并并写回远端 ${summary}`;
 
-        const msg = `智能同步完成：已合并双端配置 (${stats.serverCount} 个服务器, ${stats.danmuServerCount} 个弹幕节点, ${stats.bindingCount} 个弹幕绑定)`;
-        const now = Date.now();
+        const now = Math.max(Date.now(), remotePayload.exportedAt || 0, uploadedExportedAt);
         set({
           isSyncing: false,
           lastSyncTime: now,
@@ -298,6 +392,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
           lastSyncMessage: msg,
         });
         persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+        syncSucceeded = true;
         return { success: true, message: msg };
       } catch (err: any) {
         const errorMsg = err?.message || '同步失败，请检查网络或配置信息';
@@ -308,7 +403,22 @@ export const useSyncStore = create<SyncState>((set, get) => {
         });
         persistSyncState({ ...get(), lastSyncStatus: 'error', lastSyncMessage: errorMsg });
         return { success: false, message: errorMsg };
+      } finally {
+        if (pendingAutoSync) {
+          pendingAutoSync = false;
+          if (syncSucceeded) {
+            scheduleDebouncedAutoSync(AUTO_SYNC_TRAILING_MS);
+          }
+        }
       }
     },
   };
 });
+
+// 仅在主窗口订阅本地配置变更，按防抖间隔自动触发智能合并推送（严禁在 macOS OSD 浮层窗口触发）
+if (!isOsdOverlayWindow()) {
+  registerLocalConfigMutationListener(() => {
+    scheduleDebouncedAutoSync(AUTO_SYNC_DEBOUNCE_MS);
+  });
+}
+

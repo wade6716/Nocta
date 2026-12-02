@@ -384,6 +384,9 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       };
       const displayName = cleanName || result.serverName || original?.name || 'Emby Server';
 
+      const nextPassword =
+        original?.password === undefined && !password ? undefined : password;
+
       // 情况一：完全验证通过 —— 更新访问令牌
       if (ok && result.auth) {
         const auth = result.auth;
@@ -394,7 +397,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
             primaryUrl: cleanUrl,
             primaryProxyMode,
             backupLines: cleanBackupLines,
-            password,
+            password: nextPassword,
             userAgent: cleanUserAgent,
             directLibrary,
             directPlayback,
@@ -444,7 +447,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
           primaryProxyMode,
           backupLines: cleanBackupLines,
           username: cleanUser,
-          password,
+          password: nextPassword,
           userAgent: cleanUserAgent,
           directLibrary,
           directPlayback,

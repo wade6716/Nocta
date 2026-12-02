@@ -8,6 +8,13 @@ import {
   DEFAULT_SUBTITLE_COLOR,
   normalizeHexColor,
 } from '../player/subtitleStyleUtils';
+import {
+  clearConfigMapEntry,
+  isApplyingSyncedConfig,
+  notifyLocalConfigMutated,
+  touchConfigMapEntry,
+  touchConfigSection,
+} from '../services/configSyncMeta';
 
 export type DanmakuColorMode = 'vibrant' | 'monochrome' | 'blocked';
 
@@ -728,6 +735,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(SETTINGS_KEY, updated);
       return { danmakuSettings: updated };
     });
+    touchConfigSection('danmakuSettings');
+    notifyLocalConfigMutated('danmaku_settings');
   },
 
   setItemOffset: (itemId, offset) => {
@@ -736,6 +745,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(OFFSETS_KEY, updated);
       return { itemOffsets: updated };
     });
+    touchConfigMapEntry('itemOffsets', itemId);
+    notifyLocalConfigMutated('item_offset');
   },
 
   setSeriesOffset: (seriesId, offset) => {
@@ -756,6 +767,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageImmediate(BINDINGS_KEY, updated);
       return { danmakuBindings: updated };
     });
+    clearConfigMapEntry('danmakuBindings', itemId);
+    notifyLocalConfigMutated('danmaku_binding');
   },
 
   unbindDanmaku: (itemId) => {
@@ -765,6 +778,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageImmediate(BINDINGS_KEY, updated);
       return { danmakuBindings: updated };
     });
+    touchConfigMapEntry('danmakuBindings', itemId);
+    notifyLocalConfigMutated('danmaku_unbind');
   },
 
   bindSeriesDanmaku: (seriesId, binding) => {
@@ -792,6 +807,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(VIDEO_LAYOUTS_KEY, updated);
       return { videoLayouts: updated };
     });
+    touchConfigMapEntry('videoLayouts', key);
+    notifyLocalConfigMutated('video_layout');
   },
 
   resetVideoLayout: (key) => {
@@ -801,6 +818,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(VIDEO_LAYOUTS_KEY, updated);
       return { videoLayouts: updated };
     });
+    touchConfigMapEntry('videoLayouts', key);
+    notifyLocalConfigMutated('video_layout_reset');
   },
 
   updatePlayerPreferences: (prefs) => {
@@ -809,6 +828,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(PREFERENCES_KEY, updated);
       return { playerPreferences: updated };
     });
+    touchConfigSection('playerPreferences');
+    notifyLocalConfigMutated('player_preferences');
   },
 
   resetVideoEnhancements: () => {
@@ -823,6 +844,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(PREFERENCES_KEY, updated);
       return { playerPreferences: updated };
     });
+    touchConfigSection('playerPreferences');
+    notifyLocalConfigMutated('player_preferences');
   },
 
   setSkipSegment: (key, patch) => {
@@ -837,9 +860,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageImmediate(SKIP_SEGMENTS_KEY, updated);
       return { skipSegments: updated };
     });
+    clearConfigMapEntry('skipSegments', key);
+    notifyLocalConfigMutated('skip_segment');
   },
 
   clearSkipSegment: (key, field) => {
+    let entryRemoved = false;
     set((state) => {
       const prev = state.skipSegments[key];
       if (!prev) return state;
@@ -857,6 +883,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         next.outroOffsetFromEnd === undefined
       ) {
         delete updated[key];
+        entryRemoved = true;
       } else {
         updated[key] = next;
       }
@@ -864,6 +891,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageImmediate(SKIP_SEGMENTS_KEY, updated);
       return { skipSegments: updated };
     });
+    if (entryRemoved) {
+      touchConfigMapEntry('skipSegments', key);
+    }
+    notifyLocalConfigMutated('skip_segment_clear');
   },
 
   updateSkipSettings: (settings) => {
@@ -872,11 +903,15 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(SKIP_SETTINGS_KEY, updated);
       return { skipSettings: updated };
     });
+    touchConfigSection('skipSettings');
+    notifyLocalConfigMutated('skip_settings');
   },
 
   setEngineType: (type) => {
     saveStorageImmediate(ENGINE_TYPE_KEY, type);
     set({ engineType: type });
+    touchConfigSection('engineType');
+    notifyLocalConfigMutated('engine_type');
   },
 
   resetPlayer: () => {
@@ -1010,6 +1045,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   applyRemoteStoreSnapshot: (patch, shouldPersist = false) => {
+    const prevState = get();
+    let persistedSyncRelevant = false;
     set((state) => {
       const next: Partial<PlayerState> = {};
 
@@ -1057,5 +1094,86 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
       return Object.keys(next).length > 0 ? next : state;
     });
+
+    // 主窗口持久化来自 macOS 全屏 OSD 浮层的修改时，补全对应的同步时间戳并触发自动同步
+    if (shouldPersist && !isApplyingSyncedConfig()) {
+      if (patch.danmakuSettings !== undefined) {
+        touchConfigSection('danmakuSettings');
+        persistedSyncRelevant = true;
+      }
+      if (patch.playerPreferences !== undefined) {
+        touchConfigSection('playerPreferences');
+        persistedSyncRelevant = true;
+      }
+      if (patch.skipSettings !== undefined) {
+        touchConfigSection('skipSettings');
+        persistedSyncRelevant = true;
+      }
+      if (patch.engineType !== undefined) {
+        touchConfigSection('engineType');
+        persistedSyncRelevant = true;
+      }
+      if (patch.videoLayouts !== undefined) {
+        const allKeys = new Set([
+          ...Object.keys(prevState.videoLayouts),
+          ...Object.keys(patch.videoLayouts),
+        ]);
+        for (const k of allKeys) {
+          if (JSON.stringify(prevState.videoLayouts[k]) !== JSON.stringify(patch.videoLayouts[k])) {
+            touchConfigMapEntry('videoLayouts', k);
+            persistedSyncRelevant = true;
+          }
+        }
+      }
+      if (patch.itemOffsets !== undefined) {
+        const allKeys = new Set([
+          ...Object.keys(prevState.itemOffsets),
+          ...Object.keys(patch.itemOffsets),
+        ]);
+        for (const k of allKeys) {
+          if (prevState.itemOffsets[k] !== patch.itemOffsets[k]) {
+            touchConfigMapEntry('itemOffsets', k);
+            persistedSyncRelevant = true;
+          }
+        }
+      }
+      if (patch.danmakuBindings !== undefined) {
+        const allKeys = new Set([
+          ...Object.keys(prevState.danmakuBindings),
+          ...Object.keys(patch.danmakuBindings),
+        ]);
+        for (const k of allKeys) {
+          const hadPrev = k in prevState.danmakuBindings;
+          const hasNext = k in patch.danmakuBindings;
+          if (hadPrev && !hasNext) {
+            touchConfigMapEntry('danmakuBindings', k);
+            persistedSyncRelevant = true;
+          } else if (hasNext && JSON.stringify(prevState.danmakuBindings[k]) !== JSON.stringify(patch.danmakuBindings[k])) {
+            clearConfigMapEntry('danmakuBindings', k);
+            persistedSyncRelevant = true;
+          }
+        }
+      }
+      if (patch.skipSegments !== undefined) {
+        const allKeys = new Set([
+          ...Object.keys(prevState.skipSegments),
+          ...Object.keys(patch.skipSegments),
+        ]);
+        for (const k of allKeys) {
+          const hadPrev = k in prevState.skipSegments;
+          const hasNext = k in patch.skipSegments;
+          if (hadPrev && !hasNext) {
+            touchConfigMapEntry('skipSegments', k);
+            persistedSyncRelevant = true;
+          } else if (hasNext && JSON.stringify(prevState.skipSegments[k]) !== JSON.stringify(patch.skipSegments[k])) {
+            clearConfigMapEntry('skipSegments', k);
+            persistedSyncRelevant = true;
+          }
+        }
+      }
+      if (persistedSyncRelevant) {
+        notifyLocalConfigMutated('osd_overlay_player_sync');
+      }
+    }
   },
 }));

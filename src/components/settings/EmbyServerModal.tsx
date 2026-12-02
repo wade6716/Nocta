@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { InfoHint } from '../common/InfoHint';
 import { BackupLinesEditor } from './BackupLinesEditor';
+import { ServerRowSpeedBadge, ServerRowSpeedButton } from './StreamSpeedTestControls';
 import { useAuthStore, SavedServer, getServerLibraryProxyConfig } from '../../stores/useAuthStore';
 import { useMediaStore } from '../../stores/useMediaStore';
 import { ProxyConfig } from '../../api/http';
@@ -648,6 +649,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                               >
                                 {isTesting ? '正在测试' : status.label}
                               </span>
+                              <ServerRowSpeedBadge server={s} />
                               {s.directLibrary && (
                                 <span className="px-2 py-0.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 text-emerald-400 text-[10px] font-medium flex-shrink-0">
                                   媒体库直连
@@ -682,7 +684,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                             <button
                               onClick={() => handleRowTest(s)}
                               disabled={isTesting}
-                              title="测试连接"
+                              title="测试连接延迟"
                               className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white transition disabled:opacity-50"
                             >
                               {isTesting ? (
@@ -691,6 +693,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                                 <Activity className="w-3.5 h-3.5" />
                               )}
                             </button>
+                            <ServerRowSpeedButton server={s} />
                             {!isActive && isHomePage && (
                               <button
                                 onClick={() => handleSwitch(s.id)}
@@ -932,21 +935,40 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                 </div>
               </div>
 
-              <BackupLinesEditor
-                variant="modal"
-                primaryUrl={url}
-                primaryProxyMode={primaryProxyMode}
-                onPrimaryProxyModeChange={setPrimaryProxyMode}
-                backupLines={backupLines}
-                onBackupLinesChange={setBackupLines}
-                serverContext={{
-                  directLibrary,
-                  proxyConfig: editingId
-                    ? servers.find((s) => s.id === editingId)?.proxyConfig
-                    : undefined,
-                  userAgent: userAgent.trim() || undefined,
-                }}
-              />
+              {(() => {
+                const editingSrv = editingId
+                  ? servers.find((s) => s.id === editingId)
+                  : undefined;
+                return (
+                  <BackupLinesEditor
+                    variant="modal"
+                    primaryUrl={url}
+                    primaryProxyMode={primaryProxyMode}
+                    onPrimaryProxyModeChange={setPrimaryProxyMode}
+                    backupLines={backupLines}
+                    onBackupLinesChange={setBackupLines}
+                    serverContext={{
+                      serverId: editingSrv?.id,
+                      userId: editingSrv?.userId,
+                      accessToken: editingSrv?.accessToken,
+                      directLibrary,
+                      directPlayback,
+                      proxyConfig: editingSrv?.proxyConfig,
+                      userAgent: userAgent.trim() || undefined,
+                      primaryLastMaxSpeedBps:
+                        editingSrv?.primaryLastMaxSpeedBps ?? editingSrv?.lastMaxSpeedBps,
+                      primaryLastAvgSpeedBps:
+                        editingSrv?.primaryLastAvgSpeedBps ?? editingSrv?.lastAvgSpeedBps,
+                      primaryLastSpeedSampleTitle:
+                        editingSrv?.primaryLastSpeedSampleTitle ??
+                        editingSrv?.lastSpeedSampleTitle,
+                      primaryLastSpeedTestError:
+                        editingSrv?.primaryLastSpeedTestError ??
+                        editingSrv?.lastSpeedTestError,
+                    }}
+                  />
+                );
+              })()}
 
               {testResult && (
                 <div

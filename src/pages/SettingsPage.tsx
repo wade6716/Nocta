@@ -56,6 +56,13 @@ import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
 import { useThemeStore, ThemeMode } from '../stores/useThemeStore';
 import { EmbyHostsModal } from '../components/settings/EmbyHostsModal';
 import { BackupLinesEditor } from '../components/settings/BackupLinesEditor';
+import {
+  ActiveServersSpeedBanner,
+  BatchServersSpeedTestButton,
+  ServerRowSpeedBadge,
+  ServerRowSpeedButton,
+  StreamSpeedTestSettingsBar,
+} from '../components/settings/StreamSpeedTestControls';
 import { InfoHint } from '../components/common/InfoHint';
 import {
   RouteProxyMode,
@@ -1028,20 +1035,23 @@ export const SettingsPage: React.FC = () => {
                 {!isAddingEmby && !editingEmbyServer && (
                   <div className="flex items-center space-x-2">
                     {embyServers.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleTestAllEmbyServers}
-                        disabled={testingAllEmby}
-                        className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-gray-200 hover:text-white text-xs font-medium transition cursor-pointer disabled:opacity-50"
-                        title="测试全部服务器连接"
-                      >
-                        {testingAllEmby ? (
-                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />
-                        ) : (
-                          <Activity className="w-3.5 h-3.5 text-primary" />
-                        )}
-                        <span>{testingAllEmby ? '测速中...' : '全部测速'}</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleTestAllEmbyServers}
+                          disabled={testingAllEmby}
+                          className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-gray-200 hover:text-white text-xs font-medium transition cursor-pointer disabled:opacity-50"
+                          title="并发测试全部服务器连接延迟"
+                        >
+                          {testingAllEmby ? (
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />
+                          ) : (
+                            <Activity className="w-3.5 h-3.5 text-primary" />
+                          )}
+                          <span>{testingAllEmby ? '测延迟中...' : '全部测延迟'}</span>
+                        </button>
+                        <BatchServersSpeedTestButton servers={embyServers} />
+                      </>
                     )}
                     <button
                       type="button"
@@ -1068,6 +1078,12 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {/* 流媒体下载测速参数设置（测速时长默认 60s，可选流量上限） */}
+              <StreamSpeedTestSettingsBar />
+
+              {/* 流媒体测速实时进度横幅 */}
+              {!isAddingEmby && !editingEmbyServer && <ActiveServersSpeedBanner />}
 
               {/* 新增或编辑表单 */}
               {(isAddingEmby || editingEmbyServer) && (
@@ -1250,9 +1266,25 @@ export const SettingsPage: React.FC = () => {
                     backupLines={embyFormBackupLines}
                     onBackupLinesChange={setEmbyFormBackupLines}
                     serverContext={{
+                      serverId: editingEmbyServer?.id,
+                      userId: editingEmbyServer?.userId,
+                      accessToken: editingEmbyServer?.accessToken,
                       directLibrary: embyFormDirectLibrary,
+                      directPlayback: embyFormDirectPlayback,
                       proxyConfig: editingEmbyServer?.proxyConfig,
                       userAgent: embyFormUserAgent.trim() || undefined,
+                      primaryLastMaxSpeedBps:
+                        editingEmbyServer?.primaryLastMaxSpeedBps ??
+                        editingEmbyServer?.lastMaxSpeedBps,
+                      primaryLastAvgSpeedBps:
+                        editingEmbyServer?.primaryLastAvgSpeedBps ??
+                        editingEmbyServer?.lastAvgSpeedBps,
+                      primaryLastSpeedSampleTitle:
+                        editingEmbyServer?.primaryLastSpeedSampleTitle ??
+                        editingEmbyServer?.lastSpeedSampleTitle,
+                      primaryLastSpeedTestError:
+                        editingEmbyServer?.primaryLastSpeedTestError ??
+                        editingEmbyServer?.lastSpeedTestError,
                     }}
                   />
 
@@ -1381,6 +1413,7 @@ export const SettingsPage: React.FC = () => {
                                   离线
                                 </span>
                               ) : null}
+                              <ServerRowSpeedBadge server={server} />
                               {hasBackupLines(server) && (() => {
                                 const activeLine = getActiveServerLine(server);
                                 return (
@@ -1459,7 +1492,7 @@ export const SettingsPage: React.FC = () => {
                             onClick={() => handleTestEmbyServer(server)}
                             disabled={isTestingRow}
                             className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 hover:text-primary transition cursor-pointer disabled:opacity-50"
-                            title="测试连接"
+                            title="测试连接延迟"
                           >
                             {isTestingRow ? (
                               <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />
@@ -1467,6 +1500,7 @@ export const SettingsPage: React.FC = () => {
                               <Activity className="w-3.5 h-3.5" />
                             )}
                           </button>
+                          <ServerRowSpeedButton server={server} />
                           <button
                             type="button"
                             onClick={() => {

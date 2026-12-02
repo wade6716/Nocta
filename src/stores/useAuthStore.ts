@@ -20,27 +20,37 @@ import {
 } from '../api/http';
 
 import {
+  DEFAULT_STREAM_SPEED_TEST_CONFIG,
   PRIMARY_LINE_ID,
   RouteProxyMode,
   ServerBackupLine,
   ResolvedServerLine,
+  StreamSpeedTestConfig,
   getActiveServerLine,
   getServerAllLines,
   getServerPrimaryUrl,
   mergeBackupLines,
+  normalizeStreamSpeedTestConfig,
   reconcileServerLines,
   resolveLineProxyPolicy,
   resolveMergedActiveLineId,
   resolveServerPlaybackProxyOptions,
 } from '../utils/serverLines';
 
-export type { RouteProxyMode, ServerBackupLine, ResolvedServerLine };
+export type {
+  RouteProxyMode,
+  ServerBackupLine,
+  ResolvedServerLine,
+  StreamSpeedTestConfig,
+};
 export {
+  DEFAULT_STREAM_SPEED_TEST_CONFIG,
   PRIMARY_LINE_ID,
   getActiveServerLine,
   getServerAllLines,
   getServerPrimaryUrl,
   hasBackupLines,
+  normalizeStreamSpeedTestConfig,
 } from '../utils/serverLines';
 
 export interface SavedServer {
@@ -59,6 +69,12 @@ export interface SavedServer {
   primaryLastLatencyMs?: number;
   primaryLastTestError?: string;
   primaryLastTestAt?: number;
+  /** 主线路最近一次流媒体下载测速结果 */
+  primaryLastMaxSpeedBps?: number;
+  primaryLastAvgSpeedBps?: number;
+  primaryLastSpeedTestAt?: number;
+  primaryLastSpeedSampleTitle?: string;
+  primaryLastSpeedTestError?: string;
   /** 备用线路列表 */
   backupLines?: ServerBackupLine[];
   /** 当前激活线路 ID（'primary' 或 backupLines[].id） */
@@ -84,6 +100,16 @@ export interface SavedServer {
   lastTestError?: string;
   /** 最近一次连接测试的时间戳（ms） */
   lastTestAt?: number;
+  /** 最近一次流媒体下载峰值最大网速（字节/秒） */
+  lastMaxSpeedBps?: number;
+  /** 最近一次流媒体下载平均网速（字节/秒） */
+  lastAvgSpeedBps?: number;
+  /** 最近一次流媒体下载测速时间戳（ms） */
+  lastSpeedTestAt?: number;
+  /** 最近一次流媒体下载测速抽样影片名 */
+  lastSpeedSampleTitle?: string;
+  /** 最近一次流媒体下载测速错误信息 */
+  lastSpeedTestError?: string;
   lastActive: number;
 }
 
@@ -92,6 +118,7 @@ interface AuthState {
   currentServerId: string | null;
   danmuConfig: DanmuConfig;
   globalProxyConfig: ProxyConfig;
+  streamSpeedTestConfig: StreamSpeedTestConfig;
   imageProxyRevision: number;
 
   // Actions
@@ -108,8 +135,20 @@ interface AuthState {
     lineId: string,
     result: { ok: boolean; latencyMs?: number; error?: string }
   ) => void;
+  updateServerLineSpeedResult: (
+    serverId: string,
+    lineId: string,
+    result: {
+      ok: boolean;
+      maxSpeedBps?: number;
+      avgSpeedBps?: number;
+      sampleTitle?: string;
+      error?: string;
+    }
+  ) => void;
   updateDanmuConfig: (config: Partial<DanmuConfig>) => void;
   updateGlobalProxyConfig: (config: ProxyConfig) => void;
+  updateStreamSpeedTestConfig: (config: Partial<StreamSpeedTestConfig>) => void;
   getCurrentServer: () => SavedServer | null;
   testProxyConnection: (
     proxy: ProxyConfig,
@@ -122,6 +161,7 @@ const STORAGE_KEY = 'emby_auth_store';
 const CURRENT_SERVER_KEY = 'emby_current_server_id';
 const DANMU_STORAGE_KEY = 'emby_danmu_config';
 const GLOBAL_PROXY_KEY = 'nocta_global_proxy';
+const SPEED_TEST_CONFIG_KEY = 'nocta_stream_speed_test_config';
 
 function loadInitialServers(): SavedServer[] {
   try {
@@ -168,6 +208,15 @@ function loadInitialGlobalProxy(): ProxyConfig {
     return raw ? JSON.parse(raw) : { type: 'system' };
   } catch {
     return { type: 'system' };
+  }
+}
+
+function loadInitialSpeedTestConfig(): StreamSpeedTestConfig {
+  try {
+    const raw = localStorage.getItem(SPEED_TEST_CONFIG_KEY);
+    return raw ? normalizeStreamSpeedTestConfig(JSON.parse(raw)) : { ...DEFAULT_STREAM_SPEED_TEST_CONFIG };
+  } catch {
+    return { ...DEFAULT_STREAM_SPEED_TEST_CONFIG };
   }
 }
 
@@ -315,6 +364,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
   const initialServers = loadInitialServers();
   const initialDanmu = loadInitialDanmu();
   const initialGlobalProxy = loadInitialGlobalProxy();
+  const initialSpeedTestConfig = loadInitialSpeedTestConfig();
   const defaultCurrentId = loadInitialCurrentServerId(initialServers);
 
   const syncWithOptionalRevision = (bumpImage: boolean) => {
@@ -334,6 +384,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     currentServerId: defaultCurrentId,
     danmuConfig: initialDanmu,
     globalProxyConfig: initialGlobalProxy,
+    streamSpeedTestConfig: initialSpeedTestConfig,
     imageProxyRevision: 1,
 
     addOrUpdateServer: (serverData, options) => {
@@ -505,6 +556,11 @@ export const useAuthStore = create<AuthState>((set, get) => {
             lastLatencyMs: nextLine.lastLatencyMs,
             lastTestError: nextLine.lastTestError,
             lastTestAt: nextLine.lastTestAt,
+            lastMaxSpeedBps: nextLine.lastMaxSpeedBps,
+            lastAvgSpeedBps: nextLine.lastAvgSpeedBps,
+            lastSpeedTestAt: nextLine.lastSpeedTestAt,
+            lastSpeedSampleTitle: nextLine.lastSpeedSampleTitle,
+            lastSpeedTestError: nextLine.lastSpeedTestError,
           });
         });
 
@@ -566,6 +622,64 @@ export const useAuthStore = create<AuthState>((set, get) => {
       });
     },
 
+    updateServerLineSpeedResult: (serverId, lineId, result) => {
+      const testedAt = Date.now();
+      set((state) => {
+        if (!state.servers.some((s) => s.id === serverId)) return state;
+        const newServers = state.servers.map((s) => {
+          if (s.id !== serverId) return s;
+          const activeId = getActiveServerLine(s)?.id || PRIMARY_LINE_ID;
+          const isUpdatingActive = lineId === activeId;
+          const speedPatch = result.ok
+            ? {
+                lastMaxSpeedBps: result.maxSpeedBps,
+                lastAvgSpeedBps: result.avgSpeedBps,
+                lastSpeedTestAt: testedAt,
+                lastSpeedSampleTitle: result.sampleTitle,
+                lastSpeedTestError: undefined,
+              }
+            : {
+                lastSpeedTestAt: testedAt,
+                lastSpeedTestError: result.error || '流媒体测速失败',
+              };
+
+          if (lineId === PRIMARY_LINE_ID) {
+            return {
+              ...s,
+              ...(result.ok
+                ? {
+                    primaryLastMaxSpeedBps: result.maxSpeedBps,
+                    primaryLastAvgSpeedBps: result.avgSpeedBps,
+                    primaryLastSpeedSampleTitle: result.sampleTitle,
+                    primaryLastSpeedTestError: undefined,
+                  }
+                : {
+                    primaryLastSpeedTestError: result.error || '流媒体测速失败',
+                  }),
+              primaryLastSpeedTestAt: testedAt,
+              ...(isUpdatingActive ? speedPatch : {}),
+            };
+          }
+
+          const nextBackups = (s.backupLines || []).map((line) =>
+            line.id === lineId ? { ...line, ...speedPatch } : line
+          );
+          return {
+            ...s,
+            backupLines: nextBackups,
+            ...(isUpdatingActive ? speedPatch : {}),
+          };
+        });
+
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+        } catch (e) {
+          console.error(e);
+        }
+        return { servers: newServers };
+      });
+    },
+
     updateDanmuConfig: (config) => {
       set((state) => {
         const newCfg = { ...state.danmuConfig, ...config };
@@ -575,6 +689,21 @@ export const useAuthStore = create<AuthState>((set, get) => {
           console.error(e);
         }
         return { danmuConfig: newCfg };
+      });
+    },
+
+    updateStreamSpeedTestConfig: (config) => {
+      set((state) => {
+        const next = normalizeStreamSpeedTestConfig({
+          ...state.streamSpeedTestConfig,
+          ...config,
+        });
+        try {
+          localStorage.setItem(SPEED_TEST_CONFIG_KEY, JSON.stringify(next));
+        } catch (e) {
+          console.error(e);
+        }
+        return { streamSpeedTestConfig: next };
       });
     },
 

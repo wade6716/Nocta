@@ -1072,7 +1072,7 @@ async fn handle_stream_request(
     Ok(keep_alive)
 }
 
-fn parse_request_headers(raw_headers: Option<HashMap<String, String>>) -> (String, HeaderMap) {
+pub(crate) fn parse_request_headers(raw_headers: Option<HashMap<String, String>>) -> (String, HeaderMap) {
     let mut user_agent: Option<String> = None;
     let mut header_map = HeaderMap::new();
 
@@ -1165,7 +1165,7 @@ fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-fn build_no_redirect_http_client(
+pub(crate) fn build_no_redirect_http_client(
     proxy_url: Option<&str>,
     user_agent: &str,
 ) -> Result<reqwest::Client, String> {
@@ -1204,7 +1204,7 @@ fn apply_origin_safe_headers(
     req
 }
 
-async fn send_with_safe_redirects(
+pub(crate) async fn send_with_safe_redirects(
     client: &reqwest::Client,
     start_url: &str,
     base_headers: &HeaderMap,

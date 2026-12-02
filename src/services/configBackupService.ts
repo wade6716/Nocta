@@ -2,8 +2,11 @@
 
 import { useAuthStore, SavedServer } from '../stores/useAuthStore';
 import {
+  DEFAULT_STREAM_SPEED_TEST_CONFIG,
+  StreamSpeedTestConfig,
   getServerPrimaryUrl,
   mergeBackupLines,
+  normalizeStreamSpeedTestConfig,
   reconcileServerLines,
   resolveMergedActiveLineId,
 } from '../utils/serverLines';
@@ -39,6 +42,7 @@ export interface NoctaConfigData {
   activeDanmuServerId: string;
   danmakuSettings: DanmakuSettings;
   globalProxyConfig: ProxyConfig;
+  streamSpeedTestConfig?: StreamSpeedTestConfig;
   engineType: 'mpv' | 'html5';
   videoLayouts: Record<string, VideoLayoutConfig>;
   itemOffsets: Record<string, number>;
@@ -117,6 +121,7 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
     activeDanmuServerId: danmuState.activeServerId,
     danmakuSettings: { ...playerState.danmakuSettings },
     globalProxyConfig: { ...authState.globalProxyConfig },
+    streamSpeedTestConfig: { ...authState.streamSpeedTestConfig },
     engineType: playerState.engineType,
     videoLayouts: { ...playerState.videoLayouts },
     itemOffsets: { ...playerState.itemOffsets },
@@ -317,6 +322,11 @@ export function mergeConfigData(local: NoctaConfigData, remote: NoctaConfigData)
     activeDanmuServerId: local.activeDanmuServerId || remote.activeDanmuServerId,
     danmakuSettings: mergedDanmakuSettings,
     globalProxyConfig: local.globalProxyConfig || remote.globalProxyConfig,
+    streamSpeedTestConfig: normalizeStreamSpeedTestConfig({
+      ...DEFAULT_STREAM_SPEED_TEST_CONFIG,
+      ...(local.streamSpeedTestConfig || {}),
+      ...(remote.streamSpeedTestConfig || {}),
+    }),
     engineType: local.engineType || remote.engineType,
     videoLayouts: mergedLayouts,
     itemOffsets: mergedOffsets,
@@ -377,9 +387,12 @@ export function applyConfigToStores(data: NoctaConfigData, mode: 'merge' | 'repl
       .importHostsByServerKey(data.embyCollectedHosts, latestServers, mode);
   }
 
-  // 2. 恢复代理
+  // 2. 恢复代理与流媒体测速设置
   if (data.globalProxyConfig) {
     authStore.updateGlobalProxyConfig(data.globalProxyConfig);
+  }
+  if (data.streamSpeedTestConfig) {
+    authStore.updateStreamSpeedTestConfig(data.streamSpeedTestConfig);
   }
 
   // 3. 恢复弹幕节点

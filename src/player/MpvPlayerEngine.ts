@@ -81,6 +81,7 @@ const OBSERVED_PROPERTIES = [
 
 export interface ResolveMpvProxyOptions {
   directPlayback?: boolean;
+  forceProxy?: boolean;
   serverProxyConfig?: ProxyConfig;
 }
 
@@ -96,7 +97,8 @@ export async function resolveMpvProxyDetailed(
   try {
     const policy = getCurrentPlaybackProxyPolicy();
     const serverDirectPlayback = options?.directPlayback ?? Boolean(policy?.directPlayback);
-    if (override === 'follow' && serverDirectPlayback) {
+    const routeForceProxy = options?.forceProxy ?? Boolean(policy?.forceProxy);
+    if (override === 'follow' && serverDirectPlayback && !routeForceProxy) {
       return { mode: 'server_direct', effectiveProxy: '', overrideMode: 'follow' };
     }
 
@@ -104,7 +106,7 @@ export async function resolveMpvProxyDetailed(
       options?.serverProxyConfig ?? policy?.proxyConfig ?? getGlobalProxyConfig();
     const detail = await resolveEffectiveProxyDetailed(baseProxyConfig);
 
-    if (override === 'follow' && Boolean(detail.url) && targetUrl && shouldBypassProxy(targetUrl, detail.bypass)) {
+    if (override === 'follow' && !routeForceProxy && Boolean(detail.url) && targetUrl && shouldBypassProxy(targetUrl, detail.bypass)) {
       return { mode: 'lan_bypass', effectiveProxy: '', overrideMode: 'follow' };
     }
 
@@ -114,7 +116,9 @@ export async function resolveMpvProxyDetailed(
         effectiveProxy: '',
         overrideMode: override,
         notice:
-          override === 'proxy' ? '当前未检测到可用系统或手动代理，已回退直连' : undefined,
+          override === 'proxy' || routeForceProxy
+            ? '当前未检测到可用系统或手动代理，已回退直连'
+            : undefined,
       };
     }
 
@@ -1058,7 +1062,11 @@ export class MpvPlayerEngine implements IPlayerEngine {
       resolvedProxyInfo = await resolveMpvProxyDetailed(
         proxyTargetUrl,
         options.proxyOverride ?? 'follow',
-        { directPlayback: options.directPlayback }
+        {
+          directPlayback: options.directPlayback,
+          forceProxy: options.forceProxy,
+          serverProxyConfig: options.serverProxyConfig,
+        }
       );
       const isInternalLocalRelay = Boolean(options.upstreamUrl && isLoopbackUrl(options.url));
       mpvEffectiveProxy = isInternalLocalRelay ? '' : resolvedProxyInfo.effectiveProxy;

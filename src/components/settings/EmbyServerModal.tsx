@@ -17,9 +17,20 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import { InfoHint } from '../common/InfoHint';
+import { BackupLinesEditor } from './BackupLinesEditor';
 import { useAuthStore, SavedServer, getServerLibraryProxyConfig } from '../../stores/useAuthStore';
 import { useMediaStore } from '../../stores/useMediaStore';
 import { ProxyConfig } from '../../api/http';
+import {
+  RouteProxyMode,
+  ServerBackupLine,
+  getActiveServerLine,
+  getServerPrimaryUrl,
+  hasBackupLines,
+  normalizeRouteProxyMode,
+  resolveLineProxyPolicy,
+  sanitizeBackupLines,
+} from '../../utils/serverLines';
 import {
   testServerConnection,
   authenticateByName,
@@ -147,8 +158,15 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
   const navigate = useNavigate();
   const location = useLocation();
   const isHomePage = location.pathname === '/';
-  const { servers, currentServerId, addOrUpdateServer, updateServer, removeServer, setCurrentServer } =
-    useAuthStore();
+  const {
+    servers,
+    currentServerId,
+    globalProxyConfig,
+    addOrUpdateServer,
+    updateServer,
+    removeServer,
+    setCurrentServer,
+  } = useAuthStore();
   const clearMediaCache = useMediaStore((s) => s.clearMediaCache);
 
   const [isEditing, setIsEditing] = useState(false);
@@ -162,6 +180,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
   const [userAgent, setUserAgent] = useState('');
   const [directLibrary, setDirectLibrary] = useState(false);
   const [directPlayback, setDirectPlayback] = useState(false);
+  const [primaryProxyMode, setPrimaryProxyMode] = useState<RouteProxyMode>('follow');
+  const [backupLines, setBackupLines] = useState<ServerBackupLine[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -188,6 +208,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     setUserAgent('');
     setDirectLibrary(false);
     setDirectPlayback(false);
+    setPrimaryProxyMode('follow');
+    setBackupLines([]);
     setShowPassword(false);
     resetFormFeedback();
     setEditingId(null);
@@ -196,12 +218,14 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
   const handleOpenEdit = (server: SavedServer) => {
     setName(server.name);
-    setUrl(server.url);
+    setUrl(getServerPrimaryUrl(server));
     setUsername(server.username);
     setPassword(server.password ?? '');
     setUserAgent(server.userAgent ?? '');
     setDirectLibrary(Boolean(server.directLibrary));
     setDirectPlayback(Boolean(server.directPlayback));
+    setPrimaryProxyMode(normalizeRouteProxyMode(server.primaryProxyMode));
+    setBackupLines(sanitizeBackupLines(server.backupLines));
     setShowPassword(false);
     resetFormFeedback();
     setEditingId(server.id);
@@ -241,9 +265,12 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     }
 
     const original = editingId ? servers.find((s) => s.id === editingId) : undefined;
-    const formProxy: ProxyConfig | undefined = directLibrary
-      ? { type: 'direct' }
-      : original?.proxyConfig;
+    const formProxy = resolveLineProxyPolicy(
+      primaryProxyMode,
+      { directLibrary, proxyConfig: original?.proxyConfig },
+      globalProxyConfig,
+      'library'
+    ).proxyConfig;
 
     try {
       setTesting(true);
@@ -281,10 +308,11 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
     const cleanUrl = normalizeServerUrl(rawUrl);
     const original = editingId ? servers.find((s) => s.id === editingId) || null : null;
-    const urlChanged = !original || normalizeServerUrl(original.url) !== cleanUrl;
+    const urlChanged = !original || getServerPrimaryUrl(original) !== cleanUrl;
+    const cleanBackupLines = sanitizeBackupLines(backupLines);
 
-    // 只有地址、账号或密码发生变化时才需要重新登录换取新的 AccessToken。
-    // 密码框已预填本地记忆值，因此"只改名称"不会误触发重连；
+    // 只有主地址、账号或密码发生变化时才需要重新登录换取新的 AccessToken。
+    // 密码框已预填本地记忆值，因此"只改名称/备用线路"不会误触发重连；
     // 对早期版本未留存密码的记录，仅在用户主动填写密码时才视为变更。
     const passwordChanged =
       original?.password === undefined ? password.length > 0 : password !== original.password;
@@ -292,24 +320,34 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     const needReauth = !original || passwordChanged || cleanUser !== original.username || urlChanged;
 
     const cleanUserAgent = userAgent.trim() || undefined;
-    const formProxy: ProxyConfig | undefined = directLibrary
-      ? { type: 'direct' }
-      : original?.proxyConfig;
+    const formProxy = resolveLineProxyPolicy(
+      primaryProxyMode,
+      { directLibrary, proxyConfig: original?.proxyConfig },
+      globalProxyConfig,
+      'library'
+    ).proxyConfig;
 
     try {
       setSaving(true);
       setNotice(null);
 
-      // 仅修改显示名称、自定义 UA 或直连选项：无需重新登录，直接原地落库
+      // 仅修改显示名称、自定义 UA、直连选项或备用线路：无需重新登录，直接原地落库
       if (original && !needReauth) {
         const directLibChanged = Boolean(original.directLibrary) !== directLibrary;
+        const lineConfigChanged =
+          normalizeRouteProxyMode(original.primaryProxyMode) !== primaryProxyMode ||
+          JSON.stringify(sanitizeBackupLines(original.backupLines)) !==
+            JSON.stringify(cleanBackupLines);
         updateServer(original.id, {
           name: cleanName || original.name,
+          primaryUrl: cleanUrl,
+          primaryProxyMode,
+          backupLines: cleanBackupLines,
           userAgent: cleanUserAgent,
           directLibrary,
           directPlayback,
         });
-        if (directLibChanged && currentServerId === original.id) {
+        if ((directLibChanged || lineConfigChanged) && currentServerId === original.id) {
           clearMediaCache();
         }
         setIsEditing(false);
@@ -335,6 +373,12 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
           ? undefined
           : result.error || result.authError || '连接失败',
         lastTestAt: Date.now(),
+        primaryLastTestOk: ok,
+        primaryLastLatencyMs: result.reachable ? result.latency : undefined,
+        primaryLastTestError: ok
+          ? undefined
+          : result.error || result.authError || '连接失败',
+        primaryLastTestAt: Date.now(),
       };
       const displayName = cleanName || result.serverName || original?.name || 'Emby Server';
 
@@ -345,6 +389,9 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
           updateServer(original.id, {
             name: displayName,
             url: cleanUrl,
+            primaryUrl: cleanUrl,
+            primaryProxyMode,
+            backupLines: cleanBackupLines,
             password,
             userAgent: cleanUserAgent,
             directLibrary,
@@ -364,6 +411,9 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
             id: auth.ServerId || result.serverName || cleanUrl,
             name: displayName,
             url: cleanUrl,
+            primaryUrl: cleanUrl,
+            primaryProxyMode,
+            backupLines: cleanBackupLines,
             password,
             userAgent: cleanUserAgent,
             directLibrary,
@@ -388,6 +438,9 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
         updateServer(original.id, {
           name: displayName,
           url: cleanUrl,
+          primaryUrl: cleanUrl,
+          primaryProxyMode,
+          backupLines: cleanBackupLines,
           username: cleanUser,
           password,
           userAgent: cleanUserAgent,
@@ -407,6 +460,9 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
             id: cleanUrl,
             name: displayName,
             url: cleanUrl,
+            primaryUrl: cleanUrl,
+            primaryProxyMode,
+            backupLines: cleanBackupLines,
             username: cleanUser,
             password,
             userAgent: cleanUserAgent,
@@ -602,6 +658,15 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                                   播放直连
                                 </span>
                               )}
+                              {hasBackupLines(s) && (() => {
+                                const activeLine = getActiveServerLine(s);
+                                return (
+                                  <span className="px-2 py-0.5 rounded-full border border-sky-500/25 bg-sky-500/10 text-sky-300 text-[10px] font-medium flex-shrink-0">
+                                    {activeLine ? `${activeLine.name} · ` : ''}
+                                    {sanitizeBackupLines(s.backupLines).length} 条备用
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <div className="text-xs text-gray-400 truncate mt-0.5">
                               {s.username || '（未填写用户名）'} @ {s.url}
@@ -866,6 +931,22 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                   </div>
                 </div>
               </div>
+
+              <BackupLinesEditor
+                variant="modal"
+                primaryUrl={url}
+                primaryProxyMode={primaryProxyMode}
+                onPrimaryProxyModeChange={setPrimaryProxyMode}
+                backupLines={backupLines}
+                onBackupLinesChange={setBackupLines}
+                serverContext={{
+                  directLibrary,
+                  proxyConfig: editingId
+                    ? servers.find((s) => s.id === editingId)?.proxyConfig
+                    : undefined,
+                  userAgent: userAgent.trim() || undefined,
+                }}
+              />
 
               {testResult && (
                 <div

@@ -1,6 +1,12 @@
 // src/services/configBackupService.ts
 
 import { useAuthStore, SavedServer } from '../stores/useAuthStore';
+import {
+  getServerPrimaryUrl,
+  mergeBackupLines,
+  reconcileServerLines,
+  resolveMergedActiveLineId,
+} from '../utils/serverLines';
 import { useDanmuStore, DanmuServerEntry } from '../stores/useDanmuStore';
 import {
   usePlayerStore,
@@ -212,26 +218,38 @@ export async function parseBackupPayload(
  * 智能双向合并两套配置数据 (Smart Bidirectional Merge)
  */
 export function mergeConfigData(local: NoctaConfigData, remote: NoctaConfigData): NoctaConfigData {
-  // 1. Emby 服务器合并 (按 URL + 账号去重，保留最新更新及有效密码)
+  // 1. Emby 服务器合并 (按主线路 URL + 账号去重，保留最新更新、备用线路及有效密码)
   const serverMap = new Map<string, SavedServer>();
-  local.servers.forEach((s) => {
-    const key = `${s.url.trim().toLowerCase()}___${s.username.trim().toLowerCase()}`;
+  local.servers.forEach((raw) => {
+    const s = reconcileServerLines(raw);
+    const key = `${getServerPrimaryUrl(s).toLowerCase()}___${s.username.trim().toLowerCase()}`;
     serverMap.set(key, s);
   });
-  remote.servers.forEach((r) => {
-    const key = `${r.url.trim().toLowerCase()}___${r.username.trim().toLowerCase()}`;
+  remote.servers.forEach((raw) => {
+    const r = reconcileServerLines(raw);
+    const key = `${getServerPrimaryUrl(r).toLowerCase()}___${r.username.trim().toLowerCase()}`;
     const existing = serverMap.get(key);
     if (existing) {
-      serverMap.set(key, {
-        ...existing,
-        ...r,
-        password: r.password || existing.password,
-        accessToken: r.accessToken || existing.accessToken,
-        userAgent: r.userAgent !== undefined ? r.userAgent : existing.userAgent,
-        directLibrary: r.directLibrary !== undefined ? r.directLibrary : existing.directLibrary,
-        directPlayback: r.directPlayback !== undefined ? r.directPlayback : existing.directPlayback,
-        lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
-      });
+      const mergedBackups = mergeBackupLines(existing.backupLines, r.backupLines);
+      const preferredActiveId = resolveMergedActiveLineId(existing, r, mergedBackups);
+      serverMap.set(
+        key,
+        reconcileServerLines({
+          ...existing,
+          ...r,
+          primaryUrl: getServerPrimaryUrl(r) || getServerPrimaryUrl(existing),
+          primaryLineName: r.primaryLineName ?? existing.primaryLineName,
+          primaryProxyMode: r.primaryProxyMode ?? existing.primaryProxyMode,
+          backupLines: mergedBackups,
+          activeLineId: preferredActiveId,
+          password: r.password || existing.password,
+          accessToken: r.accessToken || existing.accessToken,
+          userAgent: r.userAgent !== undefined ? r.userAgent : existing.userAgent,
+          directLibrary: r.directLibrary !== undefined ? r.directLibrary : existing.directLibrary,
+          directPlayback: r.directPlayback !== undefined ? r.directPlayback : existing.directPlayback,
+          lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
+        })
+      );
     } else {
       serverMap.set(key, r);
     }

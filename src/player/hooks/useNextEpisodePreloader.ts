@@ -8,7 +8,11 @@ import {
   ticksToSeconds,
 } from '../../api/embyClient';
 import { isTauriEnvironment } from '../../api/http';
-import { SavedServer } from '../../stores/useAuthStore';
+import { SavedServer, useAuthStore } from '../../stores/useAuthStore';
+import {
+  getActiveServerLine,
+  resolveServerPlaybackProxyOptions,
+} from '../../utils/serverLines';
 import {
   getSkipKey,
   PlayerPreferences,
@@ -166,12 +170,17 @@ export function useNextEpisodePreloader({
     return resolveNextPreloadStartSeconds(nextEpisode, skipSegments, skipSettings);
   }, [nextEpisode, skipSegments, skipSettings]);
 
+  const activeLine = getActiveServerLine(currentServer);
+  const activeLineProxyMode = activeLine?.proxyMode || 'follow';
+
   const configKey = useMemo(() => {
     if (!currentServer || !nextEpisode || !playerPreferences.preloadNextEnabled) {
       return null;
     }
     return [
       currentServer.id,
+      currentServer.url,
+      activeLineProxyMode,
       currentServer.userAgent || '',
       currentServer.directPlayback ? '1' : '0',
       currentItem?.Id || '',
@@ -185,6 +194,8 @@ export function useNextEpisodePreloader({
     ].join('|');
   }, [
     currentServer?.id,
+    currentServer?.url,
+    activeLineProxyMode,
     currentServer?.userAgent,
     currentServer?.directPlayback,
     currentItem?.Id,
@@ -380,10 +391,15 @@ export function useNextEpisodePreloader({
         const mediaDurationSec =
           ticksToSeconds(session.item.RunTimeTicks || 0) || latestState.durationSec;
 
-        const proxyInfo = await resolveMpvProxyDetailed(session.streamUrl, proxyOverride, {
-          directPlayback: Boolean(currentServer.directPlayback),
-          serverProxyConfig: currentServer.proxyConfig,
-        });
+        const linePlaybackProxyOpts = resolveServerPlaybackProxyOptions(
+          currentServer,
+          useAuthStore.getState().globalProxyConfig
+        );
+        const proxyInfo = await resolveMpvProxyDetailed(
+          session.streamUrl,
+          proxyOverride,
+          linePlaybackProxyOpts
+        );
         if (seq !== requestSeqRef.current) return;
 
         const initialDto = await invoke<NextEpisodePreloadStatus>('start_next_episode_preload', {

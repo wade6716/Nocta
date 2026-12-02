@@ -5,6 +5,76 @@ export type RouteProxyMode = 'follow' | 'direct' | 'proxy';
 
 export const PRIMARY_LINE_ID = 'primary';
 
+export interface StreamSpeedTestConfig {
+  /** 单次流媒体带宽测速时长（秒），默认 60 秒，范围 5..=180 秒 */
+  durationSec: number;
+  /** 单次测速流量上限（MB），0 表示不限制（默认 0，完整跑满测速时长） */
+  maxTrafficMB: number;
+}
+
+export const DEFAULT_STREAM_SPEED_TEST_CONFIG: StreamSpeedTestConfig = {
+  durationSec: 60,
+  maxTrafficMB: 0,
+};
+
+export const SPEED_TEST_DURATION_PRESETS_SEC = [10, 30, 60, 120] as const;
+export const SPEED_TEST_TRAFFIC_PRESETS_MB = [0, 128, 512, 1024, 2048] as const;
+
+export function normalizeStreamSpeedTestConfig(
+  raw?: Partial<StreamSpeedTestConfig> | null
+): StreamSpeedTestConfig {
+  const rawDur = Number(raw?.durationSec);
+  const durationSec =
+    Number.isFinite(rawDur) && rawDur > 0
+      ? Math.max(5, Math.min(180, Math.round(rawDur)))
+      : DEFAULT_STREAM_SPEED_TEST_CONFIG.durationSec;
+
+  const rawMaxMB = Number(raw?.maxTrafficMB);
+  const maxTrafficMB =
+    Number.isFinite(rawMaxMB) && rawMaxMB > 0
+      ? Math.max(16, Math.min(10240, Math.round(rawMaxMB)))
+      : 0;
+
+  return { durationSec, maxTrafficMB };
+}
+
+export type SpeedTier = 'excellent' | 'good' | 'fair' | 'slow';
+
+export function getSpeedTier(bytesPerSec?: number): SpeedTier {
+  const bps = bytesPerSec || 0;
+  if (bps >= 15 * 1024 * 1024) return 'excellent'; // >= 15 MB/s (120 Mbps)
+  if (bps >= 5 * 1024 * 1024) return 'good'; // >= 5 MB/s (40 Mbps)
+  if (bps >= 1.5 * 1024 * 1024) return 'fair'; // >= 1.5 MB/s (12 Mbps)
+  return 'slow';
+}
+
+export function formatSpeedBytesPerSec(bytesPerSec?: number): string {
+  if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 KB/s';
+  const mbpsByte = bytesPerSec / (1024 * 1024);
+  if (mbpsByte >= 100) return `${mbpsByte.toFixed(0)} MB/s`;
+  if (mbpsByte >= 10) return `${mbpsByte.toFixed(1)} MB/s`;
+  if (mbpsByte >= 1) return `${mbpsByte.toFixed(2)} MB/s`;
+  const kbpsByte = bytesPerSec / 1024;
+  return `${Math.max(1, Math.round(kbpsByte))} KB/s`;
+}
+
+export function formatSpeedMbps(bytesPerSec?: number): string {
+  if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 Mbps';
+  const mbps = (bytesPerSec * 8) / (1000 * 1000);
+  if (mbps >= 100) return `${Math.round(mbps)} Mbps`;
+  if (mbps >= 10) return `${mbps.toFixed(1)} Mbps`;
+  return `${mbps.toFixed(2)} Mbps`;
+}
+
+export function formatDownloadedBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 10) return `${mb.toFixed(0)} MB`;
+  return `${mb.toFixed(1)} MB`;
+}
+
 export interface ServerBackupLine {
   id: string;
   name: string;
@@ -14,6 +84,16 @@ export interface ServerBackupLine {
   lastLatencyMs?: number;
   lastTestError?: string;
   lastTestAt?: number;
+  /** 最近一次流媒体下载峰值最大网速（字节/秒） */
+  lastMaxSpeedBps?: number;
+  /** 最近一次流媒体下载平均网速（字节/秒） */
+  lastAvgSpeedBps?: number;
+  /** 最近一次流媒体测速时间戳（ms） */
+  lastSpeedTestAt?: number;
+  /** 最近一次流媒体测速抽样影片名 */
+  lastSpeedSampleTitle?: string;
+  /** 最近一次流媒体测速错误信息 */
+  lastSpeedTestError?: string;
 }
 
 export interface ResolvedServerLine {
@@ -26,6 +106,11 @@ export interface ResolvedServerLine {
   lastLatencyMs?: number;
   lastTestError?: string;
   lastTestAt?: number;
+  lastMaxSpeedBps?: number;
+  lastAvgSpeedBps?: number;
+  lastSpeedTestAt?: number;
+  lastSpeedSampleTitle?: string;
+  lastSpeedTestError?: string;
 }
 
 export interface ServerLinesLike {
@@ -37,6 +122,11 @@ export interface ServerLinesLike {
   primaryLastLatencyMs?: number;
   primaryLastTestError?: string;
   primaryLastTestAt?: number;
+  primaryLastMaxSpeedBps?: number;
+  primaryLastAvgSpeedBps?: number;
+  primaryLastSpeedTestAt?: number;
+  primaryLastSpeedSampleTitle?: string;
+  primaryLastSpeedTestError?: string;
   backupLines?: ServerBackupLine[];
   activeLineId?: string;
   proxyConfig?: ProxyConfig;
@@ -46,6 +136,11 @@ export interface ServerLinesLike {
   lastLatencyMs?: number;
   lastTestError?: string;
   lastTestAt?: number;
+  lastMaxSpeedBps?: number;
+  lastAvgSpeedBps?: number;
+  lastSpeedTestAt?: number;
+  lastSpeedSampleTitle?: string;
+  lastSpeedTestError?: string;
 }
 
 export function normalizeLineUrl(rawUrl: string): string {
@@ -117,6 +212,11 @@ export function sanitizeBackupLines(lines?: ServerBackupLine[] | null): ServerBa
       lastLatencyMs: raw.lastLatencyMs,
       lastTestError: raw.lastTestError,
       lastTestAt: raw.lastTestAt,
+      lastMaxSpeedBps: raw.lastMaxSpeedBps,
+      lastAvgSpeedBps: raw.lastAvgSpeedBps,
+      lastSpeedTestAt: raw.lastSpeedTestAt,
+      lastSpeedSampleTitle: raw.lastSpeedSampleTitle,
+      lastSpeedTestError: raw.lastSpeedTestError,
     });
   }
 
@@ -159,6 +259,36 @@ export function getServerAllLines(server?: ServerLinesLike | null): ResolvedServ
         ? server.primaryLastTestAt
         : isPrimaryActive
         ? server.lastTestAt
+        : undefined,
+    lastMaxSpeedBps:
+      server.primaryLastMaxSpeedBps !== undefined
+        ? server.primaryLastMaxSpeedBps
+        : isPrimaryActive
+        ? server.lastMaxSpeedBps
+        : undefined,
+    lastAvgSpeedBps:
+      server.primaryLastAvgSpeedBps !== undefined
+        ? server.primaryLastAvgSpeedBps
+        : isPrimaryActive
+        ? server.lastAvgSpeedBps
+        : undefined,
+    lastSpeedTestAt:
+      server.primaryLastSpeedTestAt !== undefined
+        ? server.primaryLastSpeedTestAt
+        : isPrimaryActive
+        ? server.lastSpeedTestAt
+        : undefined,
+    lastSpeedSampleTitle:
+      server.primaryLastSpeedSampleTitle !== undefined
+        ? server.primaryLastSpeedSampleTitle
+        : isPrimaryActive
+        ? server.lastSpeedSampleTitle
+        : undefined,
+    lastSpeedTestError:
+      server.primaryLastSpeedTestError !== undefined
+        ? server.primaryLastSpeedTestError
+        : isPrimaryActive
+        ? server.lastSpeedTestError
         : undefined,
   };
 
@@ -328,6 +458,7 @@ export function mergeBackupLines(
     const existing = byUrl.get(key);
     if (existing) {
       const useRemoteTest = (line.lastTestAt || 0) >= (existing.lastTestAt || 0);
+      const useRemoteSpeed = (line.lastSpeedTestAt || 0) >= (existing.lastSpeedTestAt || 0);
       byUrl.set(key, {
         ...existing,
         ...line,
@@ -338,6 +469,15 @@ export function mergeBackupLines(
         lastLatencyMs: useRemoteTest ? line.lastLatencyMs : existing.lastLatencyMs,
         lastTestError: useRemoteTest ? line.lastTestError : existing.lastTestError,
         lastTestAt: useRemoteTest ? line.lastTestAt : existing.lastTestAt,
+        lastMaxSpeedBps: useRemoteSpeed ? line.lastMaxSpeedBps : existing.lastMaxSpeedBps,
+        lastAvgSpeedBps: useRemoteSpeed ? line.lastAvgSpeedBps : existing.lastAvgSpeedBps,
+        lastSpeedTestAt: useRemoteSpeed ? line.lastSpeedTestAt : existing.lastSpeedTestAt,
+        lastSpeedSampleTitle: useRemoteSpeed
+          ? line.lastSpeedSampleTitle
+          : existing.lastSpeedSampleTitle,
+        lastSpeedTestError: useRemoteSpeed
+          ? line.lastSpeedTestError
+          : existing.lastSpeedTestError,
       });
     } else {
       byUrl.set(key, line);

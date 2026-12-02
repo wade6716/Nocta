@@ -3,6 +3,7 @@ mod sync;
 mod system;
 mod osd_overlay;
 mod preload;
+mod speedtest;
 mod updater;
 mod image_proxy;
 mod media_session;
@@ -388,6 +389,8 @@ pub fn run() {
             preload::start_stream_relay,
             preload::get_stream_transfer_stats,
             preload::stop_stream_relay,
+            speedtest::run_stream_speed_test,
+            speedtest::cancel_stream_speed_test,
             updater::get_updater_runtime_info,
             updater::check_app_update,
             updater::download_and_install_update,

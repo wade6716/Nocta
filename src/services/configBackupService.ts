@@ -2,8 +2,12 @@
 
 import { useAuthStore, SavedServer } from '../stores/useAuthStore';
 import {
+  DEFAULT_STREAM_SPEED_TEST_CONFIG,
+  StreamSpeedTestConfig,
+  getActiveServerLine,
   getServerPrimaryUrl,
   mergeBackupLines,
+  normalizeStreamSpeedTestConfig,
   reconcileServerLines,
   resolveMergedActiveLineId,
 } from '../utils/serverLines';
@@ -39,6 +43,7 @@ export interface NoctaConfigData {
   activeDanmuServerId: string;
   danmakuSettings: DanmakuSettings;
   globalProxyConfig: ProxyConfig;
+  streamSpeedTestConfig?: StreamSpeedTestConfig;
   engineType: 'mpv' | 'html5';
   videoLayouts: Record<string, VideoLayoutConfig>;
   itemOffsets: Record<string, number>;
@@ -117,6 +122,7 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
     activeDanmuServerId: danmuState.activeServerId,
     danmakuSettings: { ...playerState.danmakuSettings },
     globalProxyConfig: { ...authState.globalProxyConfig },
+    streamSpeedTestConfig: { ...authState.streamSpeedTestConfig },
     engineType: playerState.engineType,
     videoLayouts: { ...playerState.videoLayouts },
     itemOffsets: { ...playerState.itemOffsets },
@@ -232,24 +238,64 @@ export function mergeConfigData(local: NoctaConfigData, remote: NoctaConfigData)
     if (existing) {
       const mergedBackups = mergeBackupLines(existing.backupLines, r.backupLines);
       const preferredActiveId = resolveMergedActiveLineId(existing, r, mergedBackups);
-      serverMap.set(
-        key,
-        reconcileServerLines({
-          ...existing,
-          ...r,
-          primaryUrl: getServerPrimaryUrl(r) || getServerPrimaryUrl(existing),
-          primaryLineName: r.primaryLineName ?? existing.primaryLineName,
-          primaryProxyMode: r.primaryProxyMode ?? existing.primaryProxyMode,
-          backupLines: mergedBackups,
-          activeLineId: preferredActiveId,
-          password: r.password || existing.password,
-          accessToken: r.accessToken || existing.accessToken,
-          userAgent: r.userAgent !== undefined ? r.userAgent : existing.userAgent,
-          directLibrary: r.directLibrary !== undefined ? r.directLibrary : existing.directLibrary,
-          directPlayback: r.directPlayback !== undefined ? r.directPlayback : existing.directPlayback,
-          lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
-        })
-      );
+      const useRemotePrimaryTest = (r.primaryLastTestAt || 0) >= (existing.primaryLastTestAt || 0);
+      const useRemotePrimarySpeed =
+        (r.primaryLastSpeedTestAt || 0) >= (existing.primaryLastSpeedTestAt || 0);
+      const merged = reconcileServerLines({
+        ...existing,
+        ...r,
+        primaryUrl: getServerPrimaryUrl(r) || getServerPrimaryUrl(existing),
+        primaryLineName: r.primaryLineName ?? existing.primaryLineName,
+        primaryProxyMode: r.primaryProxyMode ?? existing.primaryProxyMode,
+        primaryLastTestOk: useRemotePrimaryTest
+          ? r.primaryLastTestOk
+          : existing.primaryLastTestOk,
+        primaryLastLatencyMs: useRemotePrimaryTest
+          ? r.primaryLastLatencyMs
+          : existing.primaryLastLatencyMs,
+        primaryLastTestError: useRemotePrimaryTest
+          ? r.primaryLastTestError
+          : existing.primaryLastTestError,
+        primaryLastTestAt: useRemotePrimaryTest
+          ? r.primaryLastTestAt
+          : existing.primaryLastTestAt,
+        primaryLastMaxSpeedBps: useRemotePrimarySpeed
+          ? r.primaryLastMaxSpeedBps
+          : existing.primaryLastMaxSpeedBps,
+        primaryLastAvgSpeedBps: useRemotePrimarySpeed
+          ? r.primaryLastAvgSpeedBps
+          : existing.primaryLastAvgSpeedBps,
+        primaryLastSpeedTestAt: useRemotePrimarySpeed
+          ? r.primaryLastSpeedTestAt
+          : existing.primaryLastSpeedTestAt,
+        primaryLastSpeedSampleTitle: useRemotePrimarySpeed
+          ? r.primaryLastSpeedSampleTitle
+          : existing.primaryLastSpeedSampleTitle,
+        primaryLastSpeedTestError: useRemotePrimarySpeed
+          ? r.primaryLastSpeedTestError
+          : existing.primaryLastSpeedTestError,
+        backupLines: mergedBackups,
+        activeLineId: preferredActiveId,
+        password: r.password || existing.password,
+        accessToken: r.accessToken || existing.accessToken,
+        userAgent: r.userAgent !== undefined ? r.userAgent : existing.userAgent,
+        directLibrary: r.directLibrary !== undefined ? r.directLibrary : existing.directLibrary,
+        directPlayback: r.directPlayback !== undefined ? r.directPlayback : existing.directPlayback,
+        lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
+      });
+      const mergedActive = getActiveServerLine(merged);
+      serverMap.set(key, {
+        ...merged,
+        lastTestOk: mergedActive?.lastTestOk,
+        lastLatencyMs: mergedActive?.lastLatencyMs,
+        lastTestError: mergedActive?.lastTestError,
+        lastTestAt: mergedActive?.lastTestAt,
+        lastMaxSpeedBps: mergedActive?.lastMaxSpeedBps,
+        lastAvgSpeedBps: mergedActive?.lastAvgSpeedBps,
+        lastSpeedTestAt: mergedActive?.lastSpeedTestAt,
+        lastSpeedSampleTitle: mergedActive?.lastSpeedSampleTitle,
+        lastSpeedTestError: mergedActive?.lastSpeedTestError,
+      });
     } else {
       serverMap.set(key, r);
     }
@@ -317,6 +363,11 @@ export function mergeConfigData(local: NoctaConfigData, remote: NoctaConfigData)
     activeDanmuServerId: local.activeDanmuServerId || remote.activeDanmuServerId,
     danmakuSettings: mergedDanmakuSettings,
     globalProxyConfig: local.globalProxyConfig || remote.globalProxyConfig,
+    streamSpeedTestConfig: normalizeStreamSpeedTestConfig({
+      ...DEFAULT_STREAM_SPEED_TEST_CONFIG,
+      ...(local.streamSpeedTestConfig || {}),
+      ...(remote.streamSpeedTestConfig || {}),
+    }),
     engineType: local.engineType || remote.engineType,
     videoLayouts: mergedLayouts,
     itemOffsets: mergedOffsets,
@@ -377,9 +428,12 @@ export function applyConfigToStores(data: NoctaConfigData, mode: 'merge' | 'repl
       .importHostsByServerKey(data.embyCollectedHosts, latestServers, mode);
   }
 
-  // 2. 恢复代理
+  // 2. 恢复代理与流媒体测速设置
   if (data.globalProxyConfig) {
     authStore.updateGlobalProxyConfig(data.globalProxyConfig);
+  }
+  if (data.streamSpeedTestConfig) {
+    authStore.updateStreamSpeedTestConfig(data.streamSpeedTestConfig);
   }
 
   // 3. 恢复弹幕节点

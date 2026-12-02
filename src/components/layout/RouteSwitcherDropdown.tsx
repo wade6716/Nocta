@@ -201,7 +201,7 @@ export const RouteSwitcherDropdown: React.FC<RouteSwitcherDropdownProps> = React
           <span className="max-w-[96px] truncate font-medium">{activeLine.name}</span>
           {activeLine.proxyMode !== 'follow' && (
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium flex-shrink-0 ${
+              className={`px-1.5 py-[1px] rounded-full text-[10px] font-medium flex-shrink-0 ${
                 activeLine.proxyMode === 'direct'
                   ? overlayMode
                     ? 'bg-emerald-400/25 text-emerald-200'
@@ -283,7 +283,7 @@ export const RouteSwitcherDropdown: React.FC<RouteSwitcherDropdownProps> = React
                             {line.name}
                           </span>
                           {line.isPrimary && (
-                            <span className="px-1.5 py-0.2 rounded bg-primary/15 text-primary text-[10px] font-semibold shrink-0">
+                            <span className="px-1.5 py-[1px] rounded bg-primary/15 text-primary text-[10px] font-semibold shrink-0">
                               主
                             </span>
                           )}

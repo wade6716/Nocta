@@ -182,7 +182,7 @@ export const ServerSwitcherDropdown: React.FC<ServerSwitcherDropdownProps> = Rea
                           const activeLine = getActiveServerLine(server);
                           if (!activeLine) return null;
                           return (
-                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-primary/15 text-primary font-medium flex-shrink-0">
+                            <span className="text-[10px] px-1.5 py-[1px] rounded bg-primary/15 text-primary font-medium flex-shrink-0">
                               {activeLine.name}
                             </span>
                           );

@@ -30,6 +30,8 @@ import {
   mergeBackupLines,
   reconcileServerLines,
   resolveLineProxyPolicy,
+  resolveMergedActiveLineId,
+  resolveServerPlaybackProxyOptions,
 } from '../utils/serverLines';
 
 export type { RouteProxyMode, ServerBackupLine, ResolvedServerLine };
@@ -643,7 +645,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
             const existing = map.get(key);
             if (existing) {
               const mergedBackups = mergeBackupLines(existing.backupLines, imp.backupLines);
-              const preferredActiveId = imp.activeLineId || existing.activeLineId || PRIMARY_LINE_ID;
+              const preferredActiveId = resolveMergedActiveLineId(existing, imp, mergedBackups);
               map.set(
                 key,
                 reconcileServerLines({
@@ -741,18 +743,11 @@ registerPlaybackProxyGetter(() => {
   if (!current) {
     return { directPlayback: false };
   }
-  const activeLine = getActiveServerLine(current);
-  const resolved = resolveLineProxyPolicy(
-    activeLine?.proxyMode,
-    current,
-    state.globalProxyConfig,
-    'playback'
-  );
+  const resolved = resolveServerPlaybackProxyOptions(current, state.globalProxyConfig);
   return {
-    directPlayback: resolved.direct,
+    directPlayback: resolved.directPlayback,
     forceProxy: resolved.forceProxy,
-    proxyConfig:
-      resolved.forceProxy || current.proxyConfig ? resolved.proxyConfig : undefined,
+    proxyConfig: resolved.serverProxyConfig,
   };
 });
 

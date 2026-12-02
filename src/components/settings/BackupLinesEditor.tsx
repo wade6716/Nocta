@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Activity,
   Globe,
@@ -63,6 +63,11 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
     error?: string;
   } | null>(null);
 
+  const backupLinesRef = useRef(backupLines);
+  backupLinesRef.current = backupLines;
+  const primaryUrlRef = useRef(primaryUrl);
+  primaryUrlRef.current = primaryUrl;
+
   const isModal = variant === 'modal';
   const surfaceClass = isModal
     ? 'bg-black/30 border-white/10 rounded-lg'
@@ -77,10 +82,10 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
         ? crypto.randomUUID()
         : `line-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     onBackupLinesChange([
-      ...backupLines,
+      ...backupLinesRef.current,
       {
         id: newId,
-        name: `备用线路 ${backupLines.length + 1}`,
+        name: `备用线路 ${backupLinesRef.current.length + 1}`,
         url: '',
         proxyMode: 'follow',
       },
@@ -89,12 +94,12 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
 
   const handleUpdateLine = (id: string, patch: Partial<ServerBackupLine>) => {
     onBackupLinesChange(
-      backupLines.map((line) => (line.id === id ? { ...line, ...patch } : line))
+      backupLinesRef.current.map((line) => (line.id === id ? { ...line, ...patch } : line))
     );
   };
 
   const handleRemoveLine = (id: string) => {
-    onBackupLinesChange(backupLines.filter((line) => line.id !== id));
+    onBackupLinesChange(backupLinesRef.current.filter((line) => line.id !== id));
   };
 
   const probeSingleLine = async (
@@ -142,31 +147,54 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
   };
 
   const handleTestBackupLine = async (line: ServerBackupLine) => {
+    const probedUrl = line.url;
     setTestingLineIds((prev) => ({ ...prev, [line.id]: true }));
-    const res = await probeSingleLine(line.id, line.url, line.proxyMode);
-    handleUpdateLine(line.id, {
-      lastTestOk: res.ok,
-      lastLatencyMs: res.ok ? res.latencyMs : undefined,
-      lastTestError: res.ok ? undefined : res.error,
-      lastTestAt: Date.now(),
-    });
+    const res = await probeSingleLine(line.id, probedUrl, line.proxyMode);
+    const latest = backupLinesRef.current;
+    // 仅当该线路未被删除且地址未在测速期间被修改时回写测速结果，避免陈旧闭包覆盖编辑
+    if (!latest.some((item) => item.id === line.id && item.url === probedUrl)) {
+      return;
+    }
+    onBackupLinesChange(
+      latest.map((item) =>
+        item.id === line.id
+          ? {
+              ...item,
+              lastTestOk: res.ok,
+              lastLatencyMs: res.ok ? res.latencyMs : undefined,
+              lastTestError: res.ok ? undefined : res.error,
+              lastTestAt: Date.now(),
+            }
+          : item
+      )
+    );
   };
 
   const handleTestPrimaryLine = async () => {
+    const probedPrimaryUrl = primaryUrl;
     setTestingLineIds((prev) => ({ ...prev, [PRIMARY_LINE_ID]: true }));
-    const res = await probeSingleLine(PRIMARY_LINE_ID, primaryUrl, primaryProxyMode);
-    setPrimaryTestState(res);
+    const res = await probeSingleLine(PRIMARY_LINE_ID, probedPrimaryUrl, primaryProxyMode);
+    if (primaryUrlRef.current === probedPrimaryUrl) {
+      setPrimaryTestState(res);
+    }
   };
 
   const handleTestAllLines = async () => {
     if (testingAll) return;
     setTestingAll(true);
     try {
+      const probedPrimaryUrl = primaryUrl;
+      const snapshot = backupLinesRef.current.map((line) => ({
+        id: line.id,
+        url: line.url,
+        proxyMode: line.proxyMode,
+      }));
+
       const nextTesting: Record<string, boolean> = {};
-      if (primaryUrl.trim()) {
+      if (probedPrimaryUrl.trim()) {
         nextTesting[PRIMARY_LINE_ID] = true;
       }
-      for (const line of backupLines) {
+      for (const line of snapshot) {
         if (line.url.trim()) {
           nextTesting[line.id] = true;
         }
@@ -174,37 +202,45 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
       setTestingLineIds((prev) => ({ ...prev, ...nextTesting }));
 
       const [primaryRes, ...backupResults] = await Promise.all([
-        primaryUrl.trim()
-          ? probeSingleLine(PRIMARY_LINE_ID, primaryUrl, primaryProxyMode)
+        probedPrimaryUrl.trim()
+          ? probeSingleLine(PRIMARY_LINE_ID, probedPrimaryUrl, primaryProxyMode)
           : Promise.resolve(null),
-        ...backupLines.map(async (line) => {
-          if (!line.url.trim()) return { id: line.id, res: null };
+        ...snapshot.map(async (line) => {
+          if (!line.url.trim()) return { id: line.id, url: line.url, res: null };
           const res = await probeSingleLine(line.id, line.url, line.proxyMode);
-          return { id: line.id, res };
+          return { id: line.id, url: line.url, res };
         }),
       ]);
 
-      if (primaryRes) {
+      if (primaryRes && primaryUrlRef.current === probedPrimaryUrl) {
         setPrimaryTestState(primaryRes);
       }
 
       const resultById = new Map(
         backupResults
-          .filter((item): item is { id: string; res: { ok: boolean; latencyMs?: number; error?: string } } => Boolean(item.res))
-          .map((item) => [item.id, item.res])
+          .filter(
+            (
+              item
+            ): item is {
+              id: string;
+              url: string;
+              res: { ok: boolean; latencyMs?: number; error?: string };
+            } => Boolean(item.res)
+          )
+          .map((item) => [item.id, item])
       );
 
       if (resultById.size > 0) {
         const now = Date.now();
         onBackupLinesChange(
-          backupLines.map((line) => {
-            const res = resultById.get(line.id);
-            if (!res) return line;
+          backupLinesRef.current.map((line) => {
+            const entry = resultById.get(line.id);
+            if (!entry || line.url !== entry.url) return line;
             return {
               ...line,
-              lastTestOk: res.ok,
-              lastLatencyMs: res.ok ? res.latencyMs : undefined,
-              lastTestError: res.ok ? undefined : res.error,
+              lastTestOk: entry.res.ok,
+              lastLatencyMs: entry.res.ok ? entry.res.latencyMs : undefined,
+              lastTestError: entry.res.ok ? undefined : entry.res.error,
               lastTestAt: now,
             };
           })

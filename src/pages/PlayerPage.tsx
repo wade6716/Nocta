@@ -16,6 +16,7 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { useAuthStore } from '../stores/useAuthStore';
+import { resolveServerPlaybackProxyOptions } from '../utils/serverLines';
 import { usePlayerStore } from '../stores/usePlayerStore';
 import { useDanmuStore } from '../stores/useDanmuStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
@@ -943,6 +944,10 @@ export const PlayerPage: React.FC = () => {
         : undefined;
       isSwitchingEpisodeRef.current = false;
       switchingTargetIdRef.current = null;
+      const playbackProxyOpts = resolveServerPlaybackProxyOptions(
+        liveServer,
+        useAuthStore.getState().globalProxyConfig
+      );
       engineRef.current
         .load({
           url: currentStreamUrl,
@@ -952,7 +957,9 @@ export const PlayerPage: React.FC = () => {
           userAgent: effectiveUserAgent,
           headers: streamHeaders,
           proxyOverride: proxyOverrideRef.current,
-          directPlayback: Boolean(liveServer?.directPlayback),
+          directPlayback: playbackProxyOpts.directPlayback,
+          forceProxy: playbackProxyOpts.forceProxy,
+          serverProxyConfig: playbackProxyOpts.serverProxyConfig,
           preserveStreamTimestamps: preserveTimestamps,
           bufferConfig: {
             bufferDurationSeconds: prefs.bufferDurationSeconds,
@@ -1047,10 +1054,7 @@ export const PlayerPage: React.FC = () => {
         const resolvedProxy = await resolveMpvProxyDetailed(
           targetStreamUrl,
           proxyOverrideRef.current,
-          {
-            directPlayback: Boolean(liveServer?.directPlayback),
-            serverProxyConfig: liveServer?.proxyConfig,
-          }
+          resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
         );
         const report = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
           request: {
@@ -2620,10 +2624,11 @@ export const PlayerPage: React.FC = () => {
         userAgent: liveServer.userAgent,
         serverUrl: liveServer.url,
       });
-      const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current, {
-        directPlayback: Boolean(liveServer?.directPlayback),
-        serverProxyConfig: liveServer?.proxyConfig,
-      });
+      const resolvedProxy = await resolveMpvProxyDetailed(
+        target,
+        proxyOverrideRef.current,
+        resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
+      );
       const started = await invoke<{
         token: string;
         localUrl: string;
@@ -2768,10 +2773,11 @@ export const PlayerPage: React.FC = () => {
           userAgent: liveServer.userAgent,
           serverUrl: liveServer.url,
         });
-        const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current, {
-          directPlayback: Boolean(liveServer?.directPlayback),
-          serverProxyConfig: liveServer?.proxyConfig,
-        });
+        const resolvedProxy = await resolveMpvProxyDetailed(
+          target,
+          proxyOverrideRef.current,
+          resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
+        );
         const report = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
           request: {
             url: target,
@@ -2829,10 +2835,7 @@ export const PlayerPage: React.FC = () => {
             const candidateProxy = await resolveMpvProxyDetailed(
               candidateUrl,
               proxyOverrideRef.current,
-              {
-                directPlayback: Boolean(liveServer?.directPlayback),
-                serverProxyConfig: liveServer?.proxyConfig,
-              }
+              resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
             );
             const altReport = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
               request: {
@@ -2988,10 +2991,11 @@ export const PlayerPage: React.FC = () => {
             userAgent: liveServer.userAgent,
             serverUrl: liveServer.url,
           });
-          const resolvedProxy = await resolveMpvProxyDetailed(target, proxyOverrideRef.current, {
-            directPlayback: Boolean(liveServer?.directPlayback),
-            serverProxyConfig: liveServer?.proxyConfig,
-          });
+          const resolvedProxy = await resolveMpvProxyDetailed(
+            target,
+            proxyOverrideRef.current,
+            resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
+          );
           const probed = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
             request: {
               url: target,

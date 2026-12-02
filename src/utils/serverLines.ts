@@ -267,8 +267,45 @@ export function resolveLineProxyPolicy(
   const effective = server?.proxyConfig || globalProxy;
   return {
     proxyConfig: effective,
-    direct: effective.type === 'direct',
+    direct: server?.proxyConfig?.type === 'direct',
     forceProxy: false,
+  };
+}
+
+/**
+ * 为播放/中转/诊断/预加载统一解析当前激活线路的代理选项，供 resolveMpvProxyDetailed 与 engine.load 复用。
+ */
+export function resolveServerPlaybackProxyOptions(
+  server: ServerLinesLike | null | undefined,
+  globalProxy: ProxyConfig
+): {
+  directPlayback: boolean;
+  forceProxy: boolean;
+  serverProxyConfig?: ProxyConfig;
+} {
+  if (!server) {
+    return { directPlayback: false, forceProxy: false };
+  }
+  const activeLine = getActiveServerLine(server);
+  const resolved = resolveLineProxyPolicy(
+    activeLine?.proxyMode,
+    server,
+    globalProxy,
+    'playback'
+  );
+  // 若线路/服务器要求直连，不强制覆写 serverProxyConfig 为 direct，以便播放器内临时「强制代理」覆写仍可生效
+  const serverProxyConfig = resolved.forceProxy
+    ? resolved.proxyConfig
+    : resolved.direct
+    ? server.proxyConfig && server.proxyConfig.type !== 'direct'
+      ? server.proxyConfig
+      : undefined
+    : server.proxyConfig;
+
+  return {
+    directPlayback: resolved.direct,
+    forceProxy: resolved.forceProxy,
+    serverProxyConfig,
   };
 }
 
@@ -308,6 +345,36 @@ export function mergeBackupLines(
   }
 
   return Array.from(byUrl.values());
+}
+
+/**
+ * 合并本地与远端服务器配置时，将期望的激活线路 ID 映射到合并后的线路列表中：
+ * 若本地与远端对同一 URL 分配了不同的随机 id，按规范化 URL 自动对齐，避免意外回退主线路。
+ */
+export function resolveMergedActiveLineId(
+  existing: ServerLinesLike,
+  incoming: ServerLinesLike,
+  mergedBackups: ServerBackupLine[]
+): string {
+  const preferredId = incoming.activeLineId || existing.activeLineId || PRIMARY_LINE_ID;
+  if (preferredId === PRIMARY_LINE_ID) {
+    return PRIMARY_LINE_ID;
+  }
+  if (mergedBackups.some((line) => line.id === preferredId)) {
+    return preferredId;
+  }
+
+  const sourceServer = incoming.activeLineId ? incoming : existing;
+  const sourceLine = getServerAllLines(sourceServer).find((line) => line.id === preferredId);
+  if (sourceLine && !sourceLine.isPrimary) {
+    const targetUrlLower = sourceLine.url.toLowerCase();
+    const matched = mergedBackups.find((line) => line.url.toLowerCase() === targetUrlLower);
+    if (matched) {
+      return matched.id;
+    }
+  }
+
+  return PRIMARY_LINE_ID;
 }
 
 /**

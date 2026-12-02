@@ -2,10 +2,10 @@
 
 import { useAuthStore, SavedServer } from '../stores/useAuthStore';
 import {
-  PRIMARY_LINE_ID,
   getServerPrimaryUrl,
   mergeBackupLines,
   reconcileServerLines,
+  resolveMergedActiveLineId,
 } from '../utils/serverLines';
 import { useDanmuStore, DanmuServerEntry } from '../stores/useDanmuStore';
 import {
@@ -231,7 +231,7 @@ export function mergeConfigData(local: NoctaConfigData, remote: NoctaConfigData)
     const existing = serverMap.get(key);
     if (existing) {
       const mergedBackups = mergeBackupLines(existing.backupLines, r.backupLines);
-      const preferredActiveId = r.activeLineId || existing.activeLineId || PRIMARY_LINE_ID;
+      const preferredActiveId = resolveMergedActiveLineId(existing, r, mergedBackups);
       serverMap.set(
         key,
         reconcileServerLines({

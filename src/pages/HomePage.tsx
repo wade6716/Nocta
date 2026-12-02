@@ -148,6 +148,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
   const setPlaybackContext = usePlayerStore((s) => s.setPlaybackContext);
   const loadReqIdRef = useRef(0);
   const lastHandledDirtyRef = useRef(playbackDirtyRevision);
+  const reauthAttemptedKeyRef = useRef<string | null>(null);
 
   const fetchCountsForViews = useCallback(
     async (currentViews: EmbyItem[], targetServer: SavedServer, reqId: number) => {
@@ -192,11 +193,15 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
   );
 
   const loadData = useCallback(
-    async (isManualRefresh = false, reauthAttempted = false) => {
+    async (isManualRefresh = false) => {
       const targetServer = currentServer;
       if (!targetServer) return;
 
       const reqId = ++loadReqIdRef.current;
+      const routeKey = `${targetServer.id}|${targetServer.url}`;
+      if (isManualRefresh) {
+        reauthAttemptedKeyRef.current = null;
+      }
       const isStale = () => {
         const latest = useAuthStore.getState().getCurrentServer();
         return (
@@ -227,6 +232,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
           ]);
           if (isStale()) return;
 
+          reauthAttemptedKeyRef.current = null;
           updateResumeAndRecent({
             resumeItems: resResume.Items || [],
             nextUpItems: resNextUp || [],
@@ -278,6 +284,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
         );
         if (isStale()) return;
 
+        reauthAttemptedKeyRef.current = null;
         setMediaData({
           serverId: targetServer.id,
           resumeItems: resResume.Items || [],
@@ -297,10 +304,11 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
           const isAuthError = /\b401\b|unauthorized/i.test(msg);
           if (
             isAuthError &&
-            !reauthAttempted &&
+            reauthAttemptedKeyRef.current !== routeKey &&
             targetServer.username &&
             targetServer.password !== undefined
           ) {
+            reauthAttemptedKeyRef.current = routeKey;
             try {
               const auth = await authenticateByName(
                 targetServer.url,
@@ -309,11 +317,14 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
                 { userAgent: targetServer.userAgent }
               );
               if (!isStale() && auth?.AccessToken) {
+                const tokenChanged = auth.AccessToken !== targetServer.accessToken;
                 useAuthStore.getState().updateServer(targetServer.id, {
                   userId: auth.User?.Id || targetServer.userId,
                   accessToken: auth.AccessToken,
                 });
-                return;
+                if (tokenChanged) {
+                  return;
+                }
               }
             } catch (reauthErr) {
               console.warn('备用线路静默重登失败', reauthErr);

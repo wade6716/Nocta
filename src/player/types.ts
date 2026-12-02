@@ -1,4 +1,5 @@
 import { MappedTrack } from '../api/embyClient';
+import { ProxyConfig } from '../api/http';
 
 export type PlayerState = 'idle' | 'loading' | 'playing' | 'paused' | 'buffering' | 'ended';
 
@@ -76,6 +77,8 @@ export interface PlayerLoadOptions {
   isLive?: boolean;
   proxyOverride?: StreamProxyOverride;
   directPlayback?: boolean;
+  forceProxy?: boolean;
+  serverProxyConfig?: ProxyConfig;
   bufferConfig?: BufferConfigOptions;
   preserveStreamTimestamps?: boolean;
 }

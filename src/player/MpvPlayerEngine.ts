@@ -1062,7 +1062,11 @@ export class MpvPlayerEngine implements IPlayerEngine {
       resolvedProxyInfo = await resolveMpvProxyDetailed(
         proxyTargetUrl,
         options.proxyOverride ?? 'follow',
-        { directPlayback: options.directPlayback }
+        {
+          directPlayback: options.directPlayback,
+          forceProxy: options.forceProxy,
+          serverProxyConfig: options.serverProxyConfig,
+        }
       );
       const isInternalLocalRelay = Boolean(options.upstreamUrl && isLoopbackUrl(options.url));
       mpvEffectiveProxy = isInternalLocalRelay ? '' : resolvedProxyInfo.effectiveProxy;

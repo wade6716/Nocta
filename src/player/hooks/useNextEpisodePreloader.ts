@@ -9,7 +9,10 @@ import {
 } from '../../api/embyClient';
 import { isTauriEnvironment } from '../../api/http';
 import { SavedServer, useAuthStore } from '../../stores/useAuthStore';
-import { getActiveServerLine, resolveLineProxyPolicy } from '../../utils/serverLines';
+import {
+  getActiveServerLine,
+  resolveServerPlaybackProxyOptions,
+} from '../../utils/serverLines';
 import {
   getSkipKey,
   PlayerPreferences,
@@ -388,20 +391,15 @@ export function useNextEpisodePreloader({
         const mediaDurationSec =
           ticksToSeconds(session.item.RunTimeTicks || 0) || latestState.durationSec;
 
-        const linePlaybackPolicy = resolveLineProxyPolicy(
-          getActiveServerLine(currentServer)?.proxyMode,
+        const linePlaybackProxyOpts = resolveServerPlaybackProxyOptions(
           currentServer,
-          useAuthStore.getState().globalProxyConfig,
-          'playback'
+          useAuthStore.getState().globalProxyConfig
         );
-        const proxyInfo = await resolveMpvProxyDetailed(session.streamUrl, proxyOverride, {
-          directPlayback: linePlaybackPolicy.direct,
-          forceProxy: linePlaybackPolicy.forceProxy,
-          serverProxyConfig:
-            linePlaybackPolicy.forceProxy || currentServer.proxyConfig
-              ? linePlaybackPolicy.proxyConfig
-              : undefined,
-        });
+        const proxyInfo = await resolveMpvProxyDetailed(
+          session.streamUrl,
+          proxyOverride,
+          linePlaybackProxyOpts
+        );
         if (seq !== requestSeqRef.current) return;
 
         const initialDto = await invoke<NextEpisodePreloadStatus>('start_next_episode_preload', {

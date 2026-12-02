@@ -9,7 +9,7 @@
 
 ## 一、不可违背的硬性约束 (Hard Rules)
 
-1. **Git 提交身份**：必须使用用户名 `Wade` 与 GitHub 隐私邮箱 `59910348+wade6716@users.noreply.github.com`，严禁使用未授权或真实外部邮箱。
+1. **开源隐私与 Git 提交身份**：当前为开源项目，**严禁在提交的代码、注释、测试、文档、日志或 Commit/PR 内容中涉及任何个人隐私与个人信息**（含真实姓名、外部邮箱、账号密码、私钥/Token、个人服务器地址与本机绝对路径）；Git 提交身份必须使用用户名 `Wade` 与 GitHub 隐私邮箱 `59910348+wade6716@users.noreply.github.com`。
 2. **弹幕客户端纯粹性**：绝不捆绑/打包任何服务端程序（含 `danmu_api`），仅作纯 HTTP 消费者；Token 必须直接包含在 API 地址中，UI 不得增加独立 Token 输入框。
 3. **弹幕测速路由**：节点探测必须使用 `${base}/api/config`（回退 `POST /api/v2/match` 或 `GET /`）；**严禁使用 `/api/v2/version`**（`danmu_api` 中不存在，会 404 误报离线）。
 4. **媒体库视频纯净与剧集合并**：“继续观看”与“最近播放”严禁展示音频/歌单等非视频内容；同剧多集必须经 `mergeMediaBySeries` 合并，仅保留最新单集与进度。

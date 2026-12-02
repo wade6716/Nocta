@@ -775,27 +775,67 @@ export const useAuthStore = create<AuthState>((set, get) => {
             if (existing) {
               const mergedBackups = mergeBackupLines(existing.backupLines, imp.backupLines);
               const preferredActiveId = resolveMergedActiveLineId(existing, imp, mergedBackups);
-              map.set(
-                key,
-                reconcileServerLines({
-                  ...existing,
-                  ...imp,
-                  primaryUrl: getServerPrimaryUrl(imp) || getServerPrimaryUrl(existing),
-                  primaryLineName: imp.primaryLineName ?? existing.primaryLineName,
-                  primaryProxyMode: imp.primaryProxyMode ?? existing.primaryProxyMode,
-                  backupLines: mergedBackups,
-                  activeLineId: preferredActiveId,
-                  // 保留已有密码与令牌（若导入的数据处于脱敏状态）
-                  password: imp.password || existing.password,
-                  accessToken: imp.accessToken || existing.accessToken,
-                  userAgent: imp.userAgent !== undefined ? imp.userAgent : existing.userAgent,
-                  directLibrary:
-                    imp.directLibrary !== undefined ? imp.directLibrary : existing.directLibrary,
-                  directPlayback:
-                    imp.directPlayback !== undefined ? imp.directPlayback : existing.directPlayback,
-                  lastActive: Math.max(existing.lastActive || 0, imp.lastActive || 0),
-                })
-              );
+              const useImpPrimaryTest = (imp.primaryLastTestAt || 0) >= (existing.primaryLastTestAt || 0);
+              const useImpPrimarySpeed =
+                (imp.primaryLastSpeedTestAt || 0) >= (existing.primaryLastSpeedTestAt || 0);
+              const merged = reconcileServerLines({
+                ...existing,
+                ...imp,
+                primaryUrl: getServerPrimaryUrl(imp) || getServerPrimaryUrl(existing),
+                primaryLineName: imp.primaryLineName ?? existing.primaryLineName,
+                primaryProxyMode: imp.primaryProxyMode ?? existing.primaryProxyMode,
+                primaryLastTestOk: useImpPrimaryTest
+                  ? imp.primaryLastTestOk
+                  : existing.primaryLastTestOk,
+                primaryLastLatencyMs: useImpPrimaryTest
+                  ? imp.primaryLastLatencyMs
+                  : existing.primaryLastLatencyMs,
+                primaryLastTestError: useImpPrimaryTest
+                  ? imp.primaryLastTestError
+                  : existing.primaryLastTestError,
+                primaryLastTestAt: useImpPrimaryTest
+                  ? imp.primaryLastTestAt
+                  : existing.primaryLastTestAt,
+                primaryLastMaxSpeedBps: useImpPrimarySpeed
+                  ? imp.primaryLastMaxSpeedBps
+                  : existing.primaryLastMaxSpeedBps,
+                primaryLastAvgSpeedBps: useImpPrimarySpeed
+                  ? imp.primaryLastAvgSpeedBps
+                  : existing.primaryLastAvgSpeedBps,
+                primaryLastSpeedTestAt: useImpPrimarySpeed
+                  ? imp.primaryLastSpeedTestAt
+                  : existing.primaryLastSpeedTestAt,
+                primaryLastSpeedSampleTitle: useImpPrimarySpeed
+                  ? imp.primaryLastSpeedSampleTitle
+                  : existing.primaryLastSpeedSampleTitle,
+                primaryLastSpeedTestError: useImpPrimarySpeed
+                  ? imp.primaryLastSpeedTestError
+                  : existing.primaryLastSpeedTestError,
+                backupLines: mergedBackups,
+                activeLineId: preferredActiveId,
+                // 保留已有密码与令牌（若导入的数据处于脱敏状态）
+                password: imp.password || existing.password,
+                accessToken: imp.accessToken || existing.accessToken,
+                userAgent: imp.userAgent !== undefined ? imp.userAgent : existing.userAgent,
+                directLibrary:
+                  imp.directLibrary !== undefined ? imp.directLibrary : existing.directLibrary,
+                directPlayback:
+                  imp.directPlayback !== undefined ? imp.directPlayback : existing.directPlayback,
+                lastActive: Math.max(existing.lastActive || 0, imp.lastActive || 0),
+              });
+              const mergedActive = getActiveServerLine(merged);
+              map.set(key, {
+                ...merged,
+                lastTestOk: mergedActive?.lastTestOk,
+                lastLatencyMs: mergedActive?.lastLatencyMs,
+                lastTestError: mergedActive?.lastTestError,
+                lastTestAt: mergedActive?.lastTestAt,
+                lastMaxSpeedBps: mergedActive?.lastMaxSpeedBps,
+                lastAvgSpeedBps: mergedActive?.lastAvgSpeedBps,
+                lastSpeedTestAt: mergedActive?.lastSpeedTestAt,
+                lastSpeedSampleTitle: mergedActive?.lastSpeedSampleTitle,
+                lastSpeedTestError: mergedActive?.lastSpeedTestError,
+              });
             } else {
               map.set(key, imp);
             }

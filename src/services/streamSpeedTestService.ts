@@ -19,6 +19,7 @@ import {
   StreamSpeedTestConfig,
   normalizeStreamSpeedTestConfig,
   resolveLineProxyPolicy,
+  resolveServerPlaybackProxyOptions,
 } from '../utils/serverLines';
 
 export interface StreamSpeedTestTarget {
@@ -274,8 +275,13 @@ async function resolveStreamSample(
     }
   }
 
-  if (candidates.length === 0) {
-    candidates = await fetchVideoCandidatesFromEmby(
+  const hasLargeOrMovieCandidate = candidates.some((it) => {
+    if ((it.Type || '').toLowerCase() === 'movie') return true;
+    return (it.MediaSources || []).some((ms) => (ms.Size || 0) >= 100 * 1024 * 1024);
+  });
+
+  if (candidates.length === 0 || !hasLargeOrMovieCandidate) {
+    const remoteCandidates = await fetchVideoCandidatesFromEmby(
       baseUrl,
       target.userId,
       target.accessToken,
@@ -283,6 +289,15 @@ async function resolveStreamSample(
       target.userAgent,
       signal
     );
+    if (remoteCandidates.length > 0) {
+      const seen = new Set(candidates.map((it) => it.Id));
+      for (const it of remoteCandidates) {
+        if (!seen.has(it.Id)) {
+          seen.add(it.Id);
+          candidates.push(it);
+        }
+      }
+    }
   }
 
   if (candidates.length === 0) {
@@ -548,28 +563,18 @@ export async function runStreamSpeedTestForLine(
     }
 
     // 严格复用与真实 MPV 播放一致的线路代理策略解析
-    const playbackPolicy = resolveLineProxyPolicy(
-      target.proxyMode,
+    const playbackProxyOpts = resolveServerPlaybackProxyOptions(
       {
+        url: target.lineUrl,
+        primaryUrl: target.lineUrl,
+        primaryProxyMode: target.proxyMode,
         directPlayback: target.directPlayback,
         proxyConfig: target.serverProxyConfig,
       },
-      authState.globalProxyConfig,
-      'playback'
+      authState.globalProxyConfig
     );
-    const serverProxyForPlayback = playbackPolicy.forceProxy
-      ? playbackPolicy.proxyConfig
-      : playbackPolicy.direct
-      ? target.serverProxyConfig && target.serverProxyConfig.type !== 'direct'
-        ? target.serverProxyConfig
-        : undefined
-      : target.serverProxyConfig;
 
-    const proxyInfo = await resolveMpvProxyDetailed(streamUrl, 'follow', {
-      directPlayback: playbackPolicy.direct,
-      forceProxy: playbackPolicy.forceProxy,
-      serverProxyConfig: serverProxyForPlayback,
-    });
+    const proxyInfo = await resolveMpvProxyDetailed(streamUrl, 'follow', playbackProxyOpts);
 
     const ua = resolveEmbyUserAgent(target.userAgent, target.lineUrl);
     const streamHeaders = buildEmbyStreamHeaders(target.userId, target.accessToken, {

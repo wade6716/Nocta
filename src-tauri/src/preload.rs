@@ -1178,7 +1178,13 @@ pub(crate) fn build_no_redirect_http_client(
         .read_timeout(Duration::from_secs(30));
 
     if let Some(px) = proxy_url.and_then(crate::proxy::normalize_proxy_url) {
-        let proxy = reqwest::Proxy::all(&px).map_err(|e| format!("代理地址无效 ({px}): {e}"))?;
+        let effective_px = if let Some(rest) = px.strip_prefix("socks5://") {
+            format!("socks5h://{rest}")
+        } else {
+            px
+        };
+        let proxy = reqwest::Proxy::all(&effective_px)
+            .map_err(|e| format!("代理地址无效 ({effective_px}): {e}"))?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -1211,9 +1217,35 @@ pub(crate) async fn send_with_safe_redirects(
     range_header: Option<&str>,
     is_head: bool,
 ) -> Result<(reqwest::Response, String), String> {
-    let origin_url = Url::parse(start_url).map_err(|e| format!("流地址格式无效: {e}"))?;
-    let mut current_url = origin_url.clone();
-    crate::proxy::emit_observed_emby_host(start_url, start_url, "stream");
+    send_with_safe_redirects_from_origin(
+        client,
+        start_url,
+        start_url,
+        base_headers,
+        range_header,
+        is_head,
+    )
+    .await
+}
+
+pub(crate) async fn send_with_safe_redirects_from_origin(
+    client: &reqwest::Client,
+    origin_url_str: &str,
+    start_url: &str,
+    base_headers: &HeaderMap,
+    range_header: Option<&str>,
+    is_head: bool,
+) -> Result<(reqwest::Response, String), String> {
+    let origin_url =
+        Url::parse(origin_url_str).map_err(|e| format!("源流地址格式无效: {e}"))?;
+    let mut current_url =
+        Url::parse(start_url).map_err(|e| format!("流地址格式无效: {e}"))?;
+    let initial_category = if same_origin(&origin_url, &current_url) {
+        "stream"
+    } else {
+        "redirect"
+    };
+    crate::proxy::emit_observed_emby_host(origin_url_str, start_url, initial_category);
 
     for step in 0..=MAX_STREAM_REDIRECTS {
         let mut req = if is_head {
@@ -1246,7 +1278,11 @@ pub(crate) async fn send_with_safe_redirects(
                 current_url = current_url
                     .join(loc)
                     .map_err(|e| format!("解析重定向地址失败: {e}"))?;
-                crate::proxy::emit_observed_emby_host(start_url, current_url.as_str(), "redirect");
+                crate::proxy::emit_observed_emby_host(
+                    origin_url_str,
+                    current_url.as_str(),
+                    "redirect",
+                );
                 continue;
             }
         }

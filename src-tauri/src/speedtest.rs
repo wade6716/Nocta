@@ -94,12 +94,19 @@ fn active_tests() -> &'static RwLock<HashMap<String, Arc<CancelToken>>> {
 
 struct ActiveTestGuard {
     test_id: String,
+    token: Arc<CancelToken>,
 }
 
 impl Drop for ActiveTestGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = active_tests().write() {
-            map.remove(&self.test_id);
+            let should_remove = map
+                .get(&self.test_id)
+                .map(|cur| Arc::ptr_eq(cur, &self.token))
+                .unwrap_or(false);
+            if should_remove {
+                map.remove(&self.test_id);
+            }
         }
     }
 }
@@ -238,6 +245,7 @@ pub async fn run_stream_speed_test(
     }
     let _guard = ActiveTestGuard {
         test_id: test_id.clone(),
+        token: token.clone(),
     };
 
     let _ = app.emit(
@@ -293,7 +301,8 @@ pub async fn run_stream_speed_test(
             None => "bytes=0-".to_string(),
         };
 
-        // 首轮从原始 Emby 流地址发起并跟随 302；后续 EOF 续测优先直接复用已解析的最终直链，失败则回退原地址
+        // 首轮从原始 Emby 流地址发起并跟随 302；后续 EOF 续测优先直接复用已解析的最终直链，
+        // 同时仍以原始 Emby 地址作为 origin_url，确保跨域 CDN/网盘节点绝不携带 Emby 鉴权头
         let used_cached_redirect = loop_idx > 0 && final_url != clean_url;
         let req_target = if loop_idx == 0 {
             clean_url.clone()
@@ -301,8 +310,9 @@ pub async fn run_stream_speed_test(
             final_url.clone()
         };
 
-        let send_fut = crate::preload::send_with_safe_redirects(
+        let send_fut = crate::preload::send_with_safe_redirects_from_origin(
             &client,
+            clean_url.as_str(),
             req_target.as_str(),
             &header_map,
             Some(&range_hdr),
@@ -587,5 +597,50 @@ mod tests {
         meter.record(t0 + Duration::from_millis(200), 25 * 1024 * 1024);
         let avg = (25.0 * 1024.0 * 1024.0) / 0.2;
         assert_eq!(meter.finalize_max_bps(avg), avg);
+    }
+
+    #[test]
+    fn test_active_test_guard_does_not_remove_newer_token() {
+        let test_id = "guard-reentry-test".to_string();
+        let t1 = Arc::new(CancelToken::new());
+        let t2 = Arc::new(CancelToken::new());
+
+        {
+            let mut map = active_tests().write().unwrap();
+            map.insert(test_id.clone(), t1.clone());
+        }
+        let guard1 = ActiveTestGuard {
+            test_id: test_id.clone(),
+            token: t1.clone(),
+        };
+
+        {
+            let mut map = active_tests().write().unwrap();
+            let prev = map.insert(test_id.clone(), t2.clone());
+            assert!(prev.is_some());
+            prev.unwrap().cancel();
+        }
+        let guard2 = ActiveTestGuard {
+            test_id: test_id.clone(),
+            token: t2.clone(),
+        };
+
+        assert!(t1.is_cancelled());
+        assert!(!t2.is_cancelled());
+
+        // 释放旧任务 guard 不应移除新任务的 token
+        drop(guard1);
+        {
+            let map = active_tests().read().unwrap();
+            let cur = map.get(&test_id).expect("t2 should remain registered");
+            assert!(Arc::ptr_eq(cur, &t2));
+        }
+
+        // 释放新任务 guard 后才真正移除
+        drop(guard2);
+        {
+            let map = active_tests().read().unwrap();
+            assert!(!map.contains_key(&test_id));
+        }
     }
 }

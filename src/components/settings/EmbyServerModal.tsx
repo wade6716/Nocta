@@ -26,6 +26,7 @@ import {
   RouteProxyMode,
   ServerBackupLine,
   getActiveServerLine,
+  getServerAllLines,
   getServerPrimaryUrl,
   hasBackupLines,
   normalizeRouteProxyMode,
@@ -939,6 +940,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                 const editingSrv = editingId
                   ? servers.find((s) => s.id === editingId)
                   : undefined;
+                const primaryLine = editingSrv ? getServerAllLines(editingSrv)[0] : undefined;
                 return (
                   <BackupLinesEditor
                     variant="modal"
@@ -955,16 +957,10 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                       directPlayback,
                       proxyConfig: editingSrv?.proxyConfig,
                       userAgent: userAgent.trim() || undefined,
-                      primaryLastMaxSpeedBps:
-                        editingSrv?.primaryLastMaxSpeedBps ?? editingSrv?.lastMaxSpeedBps,
-                      primaryLastAvgSpeedBps:
-                        editingSrv?.primaryLastAvgSpeedBps ?? editingSrv?.lastAvgSpeedBps,
-                      primaryLastSpeedSampleTitle:
-                        editingSrv?.primaryLastSpeedSampleTitle ??
-                        editingSrv?.lastSpeedSampleTitle,
-                      primaryLastSpeedTestError:
-                        editingSrv?.primaryLastSpeedTestError ??
-                        editingSrv?.lastSpeedTestError,
+                      primaryLastMaxSpeedBps: primaryLine?.lastMaxSpeedBps,
+                      primaryLastAvgSpeedBps: primaryLine?.lastAvgSpeedBps,
+                      primaryLastSpeedSampleTitle: primaryLine?.lastSpeedSampleTitle,
+                      primaryLastSpeedTestError: primaryLine?.lastSpeedTestError,
                     }}
                   />
                 );

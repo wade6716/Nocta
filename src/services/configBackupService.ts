@@ -4,6 +4,7 @@ import { useAuthStore, SavedServer } from '../stores/useAuthStore';
 import {
   DEFAULT_STREAM_SPEED_TEST_CONFIG,
   StreamSpeedTestConfig,
+  getActiveServerLine,
   getServerPrimaryUrl,
   mergeBackupLines,
   normalizeStreamSpeedTestConfig,
@@ -237,24 +238,64 @@ export function mergeConfigData(local: NoctaConfigData, remote: NoctaConfigData)
     if (existing) {
       const mergedBackups = mergeBackupLines(existing.backupLines, r.backupLines);
       const preferredActiveId = resolveMergedActiveLineId(existing, r, mergedBackups);
-      serverMap.set(
-        key,
-        reconcileServerLines({
-          ...existing,
-          ...r,
-          primaryUrl: getServerPrimaryUrl(r) || getServerPrimaryUrl(existing),
-          primaryLineName: r.primaryLineName ?? existing.primaryLineName,
-          primaryProxyMode: r.primaryProxyMode ?? existing.primaryProxyMode,
-          backupLines: mergedBackups,
-          activeLineId: preferredActiveId,
-          password: r.password || existing.password,
-          accessToken: r.accessToken || existing.accessToken,
-          userAgent: r.userAgent !== undefined ? r.userAgent : existing.userAgent,
-          directLibrary: r.directLibrary !== undefined ? r.directLibrary : existing.directLibrary,
-          directPlayback: r.directPlayback !== undefined ? r.directPlayback : existing.directPlayback,
-          lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
-        })
-      );
+      const useRemotePrimaryTest = (r.primaryLastTestAt || 0) >= (existing.primaryLastTestAt || 0);
+      const useRemotePrimarySpeed =
+        (r.primaryLastSpeedTestAt || 0) >= (existing.primaryLastSpeedTestAt || 0);
+      const merged = reconcileServerLines({
+        ...existing,
+        ...r,
+        primaryUrl: getServerPrimaryUrl(r) || getServerPrimaryUrl(existing),
+        primaryLineName: r.primaryLineName ?? existing.primaryLineName,
+        primaryProxyMode: r.primaryProxyMode ?? existing.primaryProxyMode,
+        primaryLastTestOk: useRemotePrimaryTest
+          ? r.primaryLastTestOk
+          : existing.primaryLastTestOk,
+        primaryLastLatencyMs: useRemotePrimaryTest
+          ? r.primaryLastLatencyMs
+          : existing.primaryLastLatencyMs,
+        primaryLastTestError: useRemotePrimaryTest
+          ? r.primaryLastTestError
+          : existing.primaryLastTestError,
+        primaryLastTestAt: useRemotePrimaryTest
+          ? r.primaryLastTestAt
+          : existing.primaryLastTestAt,
+        primaryLastMaxSpeedBps: useRemotePrimarySpeed
+          ? r.primaryLastMaxSpeedBps
+          : existing.primaryLastMaxSpeedBps,
+        primaryLastAvgSpeedBps: useRemotePrimarySpeed
+          ? r.primaryLastAvgSpeedBps
+          : existing.primaryLastAvgSpeedBps,
+        primaryLastSpeedTestAt: useRemotePrimarySpeed
+          ? r.primaryLastSpeedTestAt
+          : existing.primaryLastSpeedTestAt,
+        primaryLastSpeedSampleTitle: useRemotePrimarySpeed
+          ? r.primaryLastSpeedSampleTitle
+          : existing.primaryLastSpeedSampleTitle,
+        primaryLastSpeedTestError: useRemotePrimarySpeed
+          ? r.primaryLastSpeedTestError
+          : existing.primaryLastSpeedTestError,
+        backupLines: mergedBackups,
+        activeLineId: preferredActiveId,
+        password: r.password || existing.password,
+        accessToken: r.accessToken || existing.accessToken,
+        userAgent: r.userAgent !== undefined ? r.userAgent : existing.userAgent,
+        directLibrary: r.directLibrary !== undefined ? r.directLibrary : existing.directLibrary,
+        directPlayback: r.directPlayback !== undefined ? r.directPlayback : existing.directPlayback,
+        lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
+      });
+      const mergedActive = getActiveServerLine(merged);
+      serverMap.set(key, {
+        ...merged,
+        lastTestOk: mergedActive?.lastTestOk,
+        lastLatencyMs: mergedActive?.lastLatencyMs,
+        lastTestError: mergedActive?.lastTestError,
+        lastTestAt: mergedActive?.lastTestAt,
+        lastMaxSpeedBps: mergedActive?.lastMaxSpeedBps,
+        lastAvgSpeedBps: mergedActive?.lastAvgSpeedBps,
+        lastSpeedTestAt: mergedActive?.lastSpeedTestAt,
+        lastSpeedSampleTitle: mergedActive?.lastSpeedSampleTitle,
+        lastSpeedTestError: mergedActive?.lastSpeedTestError,
+      });
     } else {
       serverMap.set(key, r);
     }

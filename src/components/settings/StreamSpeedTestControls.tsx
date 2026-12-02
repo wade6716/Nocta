@@ -120,7 +120,7 @@ export const StreamSpeedTestSettingsBar: React.FC = React.memo(() => {
                   onClick={() => updateConfig({ maxTrafficMB: mb })}
                   className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
                     active
-                      ? 'bg-sky-500/20 border-sky-500/40 text-sky-300'
+                      ? 'bg-sky-500/20 border-sky-500/40 text-sky-600 dark:text-sky-300'
                       : 'bg-white/5 border-white/10 text-gray-300 hover:bg-white/10 hover:text-white'
                   }`}
                 >
@@ -174,7 +174,7 @@ export const BatchServersSpeedTestButton: React.FC<{ servers: SavedServer[] }> =
         }}
         className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition cursor-pointer ${
           isRunningAny
-            ? 'bg-red-500/15 hover:bg-red-500/25 border-red-500/30 text-red-300'
+            ? 'bg-red-500/15 hover:bg-red-500/25 border-red-500/30 text-red-600 dark:text-red-300'
             : 'bg-white/5 hover:bg-white/10 border-white/10 text-gray-200 hover:text-white'
         }`}
         title={
@@ -193,7 +193,7 @@ export const BatchServersSpeedTestButton: React.FC<{ servers: SavedServer[] }> =
           </>
         ) : (
           <>
-            <Gauge className="w-3.5 h-3.5 text-sky-400" />
+            <Gauge className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400" />
             <span>全部测网速</span>
           </>
         )}
@@ -224,15 +224,15 @@ export const ActiveServersSpeedBanner: React.FC = React.memo(() => {
     <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2 min-w-0">
-          <Gauge className="w-4 h-4 text-sky-400 animate-pulse shrink-0" />
-          <span className="font-medium text-sky-200 truncate">
+          <Gauge className="w-4 h-4 text-sky-500 dark:text-sky-400 animate-pulse shrink-0" />
+          <span className="font-medium text-sky-700 dark:text-sky-200 truncate">
             正在测试「{targetServer?.name || active.label}」
             {active.label && targetServer && active.label !== targetServer.name
               ? ` · ${active.label}`
               : ''}
           </span>
           {progress.sampleTitle && (
-            <span className="text-[11px] text-gray-400 truncate max-w-[220px]">
+            <span className="text-[11px] text-gray-500 dark:text-gray-400 truncate max-w-[220px]">
               样本：《{progress.sampleTitle}》
             </span>
           )}
@@ -240,16 +240,16 @@ export const ActiveServersSpeedBanner: React.FC = React.memo(() => {
         <button
           type="button"
           onClick={() => void stopActiveTest()}
-          className="px-2 py-0.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-500/30 text-red-300 text-[11px] font-medium transition cursor-pointer flex items-center gap-1"
+          className="px-2 py-0.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-500/30 text-red-600 dark:text-red-300 text-[11px] font-medium transition cursor-pointer flex items-center gap-1"
         >
           <Square className="w-2.5 h-2.5 fill-current" />
           <span>停止</span>
         </button>
       </div>
 
-      <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+      <div className="h-1.5 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
         <div
-          className="h-full bg-sky-400 transition-all duration-200"
+          className="h-full bg-sky-500 dark:bg-sky-400 transition-all duration-200"
           style={{ width: `${Math.max(3, Math.round(progress.progress * 100))}%` }}
         />
       </div>

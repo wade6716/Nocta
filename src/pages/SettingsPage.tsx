@@ -68,6 +68,7 @@ import {
   RouteProxyMode,
   ServerBackupLine,
   getActiveServerLine,
+  getServerAllLines,
   getServerPrimaryUrl,
   hasBackupLines,
   normalizeRouteProxyMode,
@@ -1258,35 +1259,34 @@ export const SettingsPage: React.FC = () => {
                     </div>
                   </div>
 
-                  <BackupLinesEditor
-                    variant="settings"
-                    primaryUrl={embyFormUrl}
-                    primaryProxyMode={embyFormPrimaryProxyMode}
-                    onPrimaryProxyModeChange={setEmbyFormPrimaryProxyMode}
-                    backupLines={embyFormBackupLines}
-                    onBackupLinesChange={setEmbyFormBackupLines}
-                    serverContext={{
-                      serverId: editingEmbyServer?.id,
-                      userId: editingEmbyServer?.userId,
-                      accessToken: editingEmbyServer?.accessToken,
-                      directLibrary: embyFormDirectLibrary,
-                      directPlayback: embyFormDirectPlayback,
-                      proxyConfig: editingEmbyServer?.proxyConfig,
-                      userAgent: embyFormUserAgent.trim() || undefined,
-                      primaryLastMaxSpeedBps:
-                        editingEmbyServer?.primaryLastMaxSpeedBps ??
-                        editingEmbyServer?.lastMaxSpeedBps,
-                      primaryLastAvgSpeedBps:
-                        editingEmbyServer?.primaryLastAvgSpeedBps ??
-                        editingEmbyServer?.lastAvgSpeedBps,
-                      primaryLastSpeedSampleTitle:
-                        editingEmbyServer?.primaryLastSpeedSampleTitle ??
-                        editingEmbyServer?.lastSpeedSampleTitle,
-                      primaryLastSpeedTestError:
-                        editingEmbyServer?.primaryLastSpeedTestError ??
-                        editingEmbyServer?.lastSpeedTestError,
-                    }}
-                  />
+                  {(() => {
+                    const primaryLine = editingEmbyServer
+                      ? getServerAllLines(editingEmbyServer)[0]
+                      : undefined;
+                    return (
+                      <BackupLinesEditor
+                        variant="settings"
+                        primaryUrl={embyFormUrl}
+                        primaryProxyMode={embyFormPrimaryProxyMode}
+                        onPrimaryProxyModeChange={setEmbyFormPrimaryProxyMode}
+                        backupLines={embyFormBackupLines}
+                        onBackupLinesChange={setEmbyFormBackupLines}
+                        serverContext={{
+                          serverId: editingEmbyServer?.id,
+                          userId: editingEmbyServer?.userId,
+                          accessToken: editingEmbyServer?.accessToken,
+                          directLibrary: embyFormDirectLibrary,
+                          directPlayback: embyFormDirectPlayback,
+                          proxyConfig: editingEmbyServer?.proxyConfig,
+                          userAgent: embyFormUserAgent.trim() || undefined,
+                          primaryLastMaxSpeedBps: primaryLine?.lastMaxSpeedBps,
+                          primaryLastAvgSpeedBps: primaryLine?.lastAvgSpeedBps,
+                          primaryLastSpeedSampleTitle: primaryLine?.lastSpeedSampleTitle,
+                          primaryLastSpeedTestError: primaryLine?.lastSpeedTestError,
+                        }}
+                      />
+                    );
+                  })()}
 
                   {embyFormTestResult && (
                     <div

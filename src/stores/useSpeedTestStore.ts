@@ -41,6 +41,17 @@ interface SpeedTestState {
 }
 
 let batchRunSeq = 0;
+let externalSpeedTestCanceller: (() => Promise<void> | void) | null = null;
+
+/**
+ * 允许弹窗/表单内局部测速与全局测速池共享单任务互斥：
+ * 启动局部测速前调用 stopActiveTest()，并注册当前局部测速的取消器，确保全局任意时刻最多 1 条测速流。
+ */
+export function registerExternalSpeedTestCanceller(
+  canceller: (() => Promise<void> | void) | null
+): void {
+  externalSpeedTestCanceller = canceller;
+}
 
 function createTestId(): string {
   return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -139,29 +150,51 @@ export const useSpeedTestStore = create<SpeedTestState>((set, get) => {
     stopActiveTest: async () => {
       batchRunSeq += 1;
       const activeTestId = get().active?.testId;
+      const extCanceller = externalSpeedTestCanceller;
       set({
         isBatchRunning: false,
         batchScope: null,
         batchIndex: 0,
         batchTotal: 0,
       });
+      const tasks: Array<Promise<unknown>> = [];
       if (activeTestId) {
-        await cancelStreamSpeedTestById(activeTestId);
+        tasks.push(cancelStreamSpeedTestById(activeTestId));
+      }
+      if (extCanceller) {
+        tasks.push(Promise.resolve(extCanceller()));
+      }
+      if (tasks.length > 0) {
+        await Promise.allSettled(tasks);
       }
     },
 
     runSingleLineTest: async (server, line) => {
-      // 若已有其他测速任务运行中，先中止旧任务确保带宽不被抢占
-      if (get().active || get().isBatchRunning) {
+      // 先中止任何既有后台或编辑器测速，并用递增序号防快速双击并发启动
+      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
         await get().stopActiveTest();
       }
+      const seq = ++batchRunSeq;
       const testId = createTestId();
+      if (seq !== batchRunSeq) {
+        return {
+          testId,
+          ok: false,
+          cancelled: true,
+          ttfbMs: 0,
+          transferMs: 0,
+          downloadedBytes: 0,
+          avgBytesPerSec: 0,
+          maxBytesPerSec: 0,
+          redirected: false,
+        };
+      }
       return executeSingle(server, line, testId);
     },
 
     runBatchLinesTest: async (server, lines) => {
       if (lines.length === 0) return;
-      if (get().active || get().isBatchRunning) {
+      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
         await get().stopActiveTest();
       }
       const seq = ++batchRunSeq;
@@ -206,7 +239,7 @@ export const useSpeedTestStore = create<SpeedTestState>((set, get) => {
         );
       if (validTargets.length === 0) return;
 
-      if (get().active || get().isBatchRunning) {
+      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
         await get().stopActiveTest();
       }
       const seq = ++batchRunSeq;

@@ -20,12 +20,17 @@ import {
 } from '../../services/streamSpeedTestService';
 import { useAuthStore } from '../../stores/useAuthStore';
 import {
+  registerExternalSpeedTestCanceller,
+  useSpeedTestStore,
+} from '../../stores/useSpeedTestStore';
+import {
   PRIMARY_LINE_ID,
   RouteProxyMode,
   ServerBackupLine,
   formatDownloadedBytes,
   formatSpeedBytesPerSec,
   formatSpeedMbps,
+  getServerAllLines,
   getSpeedTier,
   normalizeLineUrl,
   resolveLineProxyPolicy,
@@ -142,6 +147,7 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
       if (activeSpeedTestIdRef.current) {
         void cancelStreamSpeedTestById(activeSpeedTestIdRef.current);
         activeSpeedTestIdRef.current = null;
+        registerExternalSpeedTestCanceller(null);
       }
     };
   }, []);
@@ -342,6 +348,28 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
     if (id) {
       await cancelStreamSpeedTestById(id);
     }
+    registerExternalSpeedTestCanceller(null);
+  };
+
+  /**
+   * 仅当编辑器内线路的规范化 URL 与 proxyMode 均与已持久化服务器记录完全一致时，
+   * 才即时同步写回 useAuthStore；若用户改了未保存的 URL 则只更新表单本地态，避免取消编辑时污染旧数据。
+   */
+  const canSyncSpeedResultToSavedServer = (
+    serverId: string | undefined,
+    lineId: string,
+    cleanUrl: string,
+    proxyMode: RouteProxyMode
+  ): boolean => {
+    if (!serverId) return false;
+    const saved = useAuthStore.getState().servers.find((s) => s.id === serverId);
+    if (!saved) return false;
+    const savedLine = getServerAllLines(saved).find((l) => l.id === lineId);
+    if (!savedLine) return false;
+    return (
+      normalizeLineUrl(savedLine.url).toLowerCase() === cleanUrl.toLowerCase() &&
+      savedLine.proxyMode === proxyMode
+    );
   };
 
   const runSingleEditorSpeedTest = async (
@@ -355,11 +383,18 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
     const cleanUrl = normalizeLineUrl(rawUrl);
     if (!cleanUrl) return { cancelled: false };
 
+    // 若全局顶栏/设置页后台正在跑测速，先中止以防双流并发抢占带宽
+    const globalSpeedState = useSpeedTestStore.getState();
+    if (globalSpeedState.active || globalSpeedState.isBatchRunning) {
+      await globalSpeedState.stopActiveTest();
+    }
+
     const testId =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : `ed-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     activeSpeedTestIdRef.current = testId;
+    registerExternalSpeedTestCanceller(() => stopEditorSpeedTest());
     setActiveSpeedLineId(lineId);
     setSpeedProgress({
       testId,
@@ -399,7 +434,15 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
       activeSpeedTestIdRef.current = null;
       setActiveSpeedLineId(null);
       setSpeedProgress(null);
+      registerExternalSpeedTestCanceller(null);
     }
+
+    const shouldPersistToStore = canSyncSpeedResultToSavedServer(
+      serverContext.serverId,
+      lineId,
+      cleanUrl,
+      proxyMode
+    );
 
     if (lineId === PRIMARY_LINE_ID) {
       if (primaryUrlRef.current === rawUrl) {
@@ -410,7 +453,7 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
             sampleTitle: outcome.sampleTitle,
             error: undefined,
           });
-          if (serverContext.serverId) {
+          if (shouldPersistToStore && serverContext.serverId) {
             updateServerLineSpeedResult(serverContext.serverId, PRIMARY_LINE_ID, {
               ok: true,
               maxSpeedBps: outcome.maxBytesPerSec,
@@ -441,7 +484,7 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
                 : item
             )
           );
-          if (serverContext.serverId) {
+          if (shouldPersistToStore && serverContext.serverId) {
             updateServerLineSpeedResult(serverContext.serverId, lineId, {
               ok: true,
               maxSpeedBps: outcome.maxBytesPerSec,
@@ -480,6 +523,12 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
     if (activeSpeedLineId) {
       await stopEditorSpeedTest();
     }
+    const seq = ++speedBatchSeqRef.current;
+    const globalSpeedState = useSpeedTestStore.getState();
+    if (globalSpeedState.active || globalSpeedState.isBatchRunning) {
+      await globalSpeedState.stopActiveTest();
+    }
+    if (seq !== speedBatchSeqRef.current) return;
     void runSingleEditorSpeedTest(lineId, rawUrl, proxyMode);
   };
 
@@ -504,6 +553,10 @@ export const BackupLinesEditor: React.FC<BackupLinesEditorProps> = ({
     if (targets.length === 0) return;
 
     const seq = ++speedBatchSeqRef.current;
+    const globalSpeedState = useSpeedTestStore.getState();
+    if (globalSpeedState.active || globalSpeedState.isBatchRunning) {
+      await globalSpeedState.stopActiveTest();
+    }
     try {
       for (let i = 0; i < targets.length; i++) {
         if (seq !== speedBatchSeqRef.current) break;

@@ -29,13 +29,20 @@ import {
   getActiveServerLine,
   getServerAllLines,
   getServerPrimaryUrl,
-  mergeBackupLines,
   normalizeStreamSpeedTestConfig,
   reconcileServerLines,
   resolveLineProxyPolicy,
-  resolveMergedActiveLineId,
   resolveServerPlaybackProxyOptions,
+  sanitizeBackupLines,
 } from '../utils/serverLines';
+import {
+  clearDeletedTombstone,
+  isApplyingSyncedConfig,
+  notifyLocalConfigMutated,
+  recordDeletedTombstone,
+  touchConfigSection,
+} from '../services/configSyncMeta';
+import { getEmbyServerSemanticKey, mergeEmbyServerLists } from '../services/configMerge';
 
 export type {
   RouteProxyMode,
@@ -110,6 +117,14 @@ export interface SavedServer {
   lastSpeedSampleTitle?: string;
   /** 最近一次流媒体下载测速错误信息 */
   lastSpeedTestError?: string;
+  /** 凭据（username / password / accessToken / userId）最后修改时间戳（ms） */
+  credentialsUpdatedAt?: number;
+  /** 基础配置（名称 / 主线路 / UA / 代理 / 直连策略）最后修改时间戳（ms） */
+  configUpdatedAt?: number;
+  /** 备用线路列表（增删改）最后修改时间戳（ms） */
+  linesUpdatedAt?: number;
+  /** 当前激活线路切换时间戳（ms） */
+  activeLineUpdatedAt?: number;
   lastActive: number;
 }
 
@@ -360,6 +375,33 @@ function buildAndSyncRuntimeProxy(
   });
 }
 
+function bumpMonotonicTs(prev: number | undefined, now: number): number {
+  return Math.max(now, (prev || 0) + 1);
+}
+
+function backupLinesStructurallyEqual(
+  a?: ServerBackupLine[],
+  b?: ServerBackupLine[]
+): boolean {
+  const cleanA = sanitizeBackupLines(a);
+  const cleanB = sanitizeBackupLines(b);
+  if (cleanA.length !== cleanB.length) return false;
+  for (let i = 0; i < cleanA.length; i++) {
+    if (
+      cleanA[i].url !== cleanB[i].url ||
+      cleanA[i].name !== cleanB[i].name ||
+      cleanA[i].proxyMode !== cleanB[i].proxyMode
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function proxyConfigEqual(a?: ProxyConfig, b?: ProxyConfig): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
 export const useAuthStore = create<AuthState>((set, get) => {
   const initialServers = loadInitialServers();
   const initialDanmu = loadInitialDanmu();
@@ -388,13 +430,64 @@ export const useAuthStore = create<AuthState>((set, get) => {
     imageProxyRevision: 1,
 
     addOrUpdateServer: (serverData, options) => {
-      const reconciled = reconcileServerLines<SavedServer>({
-        ...serverData,
-        primaryUrl: serverData.primaryUrl || serverData.url,
-        lastActive: Date.now(),
-      });
+      const now = Date.now();
+      let savedSnapshot: SavedServer | null = null;
       set((state) => {
-        const existingIdx = state.servers.findIndex((s) => s.id === reconciled.id);
+        const existingIdx = state.servers.findIndex((s) => s.id === serverData.id);
+        const prev = existingIdx >= 0 ? state.servers[existingIdx] : undefined;
+
+        const baseReconciled = reconcileServerLines<SavedServer>({
+          ...serverData,
+          primaryUrl: serverData.primaryUrl || serverData.url,
+          lastActive: now,
+        });
+
+        let reconciled = baseReconciled;
+        if (!isApplyingSyncedConfig()) {
+          const credChanged =
+            !prev ||
+            prev.username !== baseReconciled.username ||
+            prev.password !== baseReconciled.password ||
+            prev.accessToken !== baseReconciled.accessToken ||
+            prev.userId !== baseReconciled.userId;
+          const cfgChanged =
+            !prev ||
+            prev.name !== baseReconciled.name ||
+            getServerPrimaryUrl(prev) !== getServerPrimaryUrl(baseReconciled) ||
+            prev.primaryLineName !== baseReconciled.primaryLineName ||
+            prev.primaryProxyMode !== baseReconciled.primaryProxyMode ||
+            prev.userAgent !== baseReconciled.userAgent ||
+            !proxyConfigEqual(prev.proxyConfig, baseReconciled.proxyConfig) ||
+            Boolean(prev.directLibrary) !== Boolean(baseReconciled.directLibrary) ||
+            Boolean(prev.directPlayback) !== Boolean(baseReconciled.directPlayback);
+          const linesChanged =
+            (!prev && (baseReconciled.backupLines?.length || 0) > 0) ||
+            (Boolean(prev) && !backupLinesStructurallyEqual(prev?.backupLines, baseReconciled.backupLines));
+          const activeLineChanged =
+            Boolean(prev) &&
+            (prev?.activeLineId || PRIMARY_LINE_ID) !==
+              (baseReconciled.activeLineId || PRIMARY_LINE_ID);
+
+          reconciled = {
+            ...baseReconciled,
+            credentialsUpdatedAt:
+              serverData.credentialsUpdatedAt ??
+              (credChanged ? bumpMonotonicTs(prev?.credentialsUpdatedAt, now) : prev?.credentialsUpdatedAt),
+            configUpdatedAt:
+              serverData.configUpdatedAt ??
+              (cfgChanged ? bumpMonotonicTs(prev?.configUpdatedAt, now) : prev?.configUpdatedAt),
+            linesUpdatedAt:
+              serverData.linesUpdatedAt ??
+              (linesChanged ? bumpMonotonicTs(prev?.linesUpdatedAt, now) : prev?.linesUpdatedAt),
+            activeLineUpdatedAt:
+              serverData.activeLineUpdatedAt ??
+              (activeLineChanged
+                ? bumpMonotonicTs(prev?.activeLineUpdatedAt, now)
+                : prev?.activeLineUpdatedAt),
+          };
+        }
+
+        savedSnapshot = reconciled;
 
         let newServers: SavedServer[];
         if (existingIdx >= 0) {
@@ -427,9 +520,17 @@ export const useAuthStore = create<AuthState>((set, get) => {
           currentServerId: nextCurrentId,
         };
       });
-      const hostsStore = useEmbyHostsStore.getState();
-      for (const line of getServerAllLines(reconciled)) {
-        hostsStore.recordUrl(reconciled.id, line.url, 'api');
+      if (savedSnapshot) {
+        const finalServer: SavedServer = savedSnapshot;
+        const hostsStore = useEmbyHostsStore.getState();
+        for (const line of getServerAllLines(finalServer)) {
+          hostsStore.recordUrl(finalServer.id, line.url, 'api');
+        }
+        clearDeletedTombstone('servers', {
+          id: finalServer.id,
+          key: getEmbyServerSemanticKey(finalServer),
+        });
+        notifyLocalConfigMutated('emby_server_upsert');
       }
       syncWithOptionalRevision(true);
     },
@@ -440,7 +541,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
      */
     updateServer: (id, updates) => {
       let changed = false;
+      let syncRelevantChanged = false;
       let updatedSnapshot: SavedServer | null = null;
+      const now = Date.now();
       set((state) => {
         if (!state.servers.some((s) => s.id === id)) return state;
         changed = true;
@@ -453,11 +556,62 @@ export const useAuthStore = create<AuthState>((set, get) => {
               : updates.url !== undefined && isPrimaryActive
               ? updates.url
               : s.primaryUrl || s.url;
-          const merged = reconcileServerLines<SavedServer>({
+          let merged = reconcileServerLines<SavedServer>({
             ...s,
             ...updates,
             primaryUrl: nextPrimaryUrl,
           });
+
+          if (!isApplyingSyncedConfig()) {
+            const credChanged =
+              (updates.username !== undefined && updates.username !== s.username) ||
+              (updates.password !== undefined && updates.password !== s.password) ||
+              (updates.accessToken !== undefined && updates.accessToken !== s.accessToken) ||
+              (updates.userId !== undefined && updates.userId !== s.userId);
+            const cfgChanged =
+              (updates.name !== undefined && updates.name !== s.name) ||
+              getServerPrimaryUrl(merged) !== getServerPrimaryUrl(s) ||
+              (updates.primaryLineName !== undefined &&
+                updates.primaryLineName !== s.primaryLineName) ||
+              (updates.primaryProxyMode !== undefined &&
+                merged.primaryProxyMode !== s.primaryProxyMode) ||
+              ('userAgent' in updates && updates.userAgent !== s.userAgent) ||
+              ('proxyConfig' in updates && !proxyConfigEqual(updates.proxyConfig, s.proxyConfig)) ||
+              (updates.directLibrary !== undefined &&
+                Boolean(updates.directLibrary) !== Boolean(s.directLibrary)) ||
+              (updates.directPlayback !== undefined &&
+                Boolean(updates.directPlayback) !== Boolean(s.directPlayback));
+            const linesChanged =
+              updates.backupLines !== undefined &&
+              !backupLinesStructurallyEqual(s.backupLines, merged.backupLines);
+            const activeLineChanged =
+              updates.activeLineId !== undefined &&
+              (merged.activeLineId || PRIMARY_LINE_ID) !== (s.activeLineId || PRIMARY_LINE_ID);
+
+            if (credChanged || cfgChanged || linesChanged || activeLineChanged) {
+              syncRelevantChanged = true;
+              merged = {
+                ...merged,
+                credentialsUpdatedAt:
+                  updates.credentialsUpdatedAt ??
+                  (credChanged
+                    ? bumpMonotonicTs(s.credentialsUpdatedAt, now)
+                    : s.credentialsUpdatedAt),
+                configUpdatedAt:
+                  updates.configUpdatedAt ??
+                  (cfgChanged ? bumpMonotonicTs(s.configUpdatedAt, now) : s.configUpdatedAt),
+                linesUpdatedAt:
+                  updates.linesUpdatedAt ??
+                  (linesChanged ? bumpMonotonicTs(s.linesUpdatedAt, now) : s.linesUpdatedAt),
+                activeLineUpdatedAt:
+                  updates.activeLineUpdatedAt ??
+                  (activeLineChanged
+                    ? bumpMonotonicTs(s.activeLineUpdatedAt, now)
+                    : s.activeLineUpdatedAt),
+              };
+            }
+          }
+
           updatedSnapshot = merged;
           return merged;
         });
@@ -472,9 +626,17 @@ export const useAuthStore = create<AuthState>((set, get) => {
       });
       if (changed) {
         if (updatedSnapshot) {
+          const finalServer: SavedServer = updatedSnapshot;
           const hostsStore = useEmbyHostsStore.getState();
-          for (const line of getServerAllLines(updatedSnapshot)) {
+          for (const line of getServerAllLines(finalServer)) {
             hostsStore.recordUrl(id, line.url, 'api');
+          }
+          if (syncRelevantChanged) {
+            clearDeletedTombstone('servers', {
+              id: finalServer.id,
+              key: getEmbyServerSemanticKey(finalServer),
+            });
+            notifyLocalConfigMutated('emby_server_update');
           }
         }
         syncWithOptionalRevision(true);
@@ -482,7 +644,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     removeServer: (id: string) => {
+      let removedTarget: SavedServer | undefined;
       set((state) => {
+        removedTarget = state.servers.find((s) => s.id === id);
         const newServers = state.servers.filter((s) => s.id !== id);
         const nextId =
           state.currentServerId === id
@@ -507,6 +671,13 @@ export const useAuthStore = create<AuthState>((set, get) => {
           currentServerId: nextId,
         };
       });
+      if (removedTarget) {
+        recordDeletedTombstone('servers', {
+          id: removedTarget.id,
+          key: getEmbyServerSemanticKey(removedTarget),
+        });
+        notifyLocalConfigMutated('emby_server_remove');
+      }
       useEmbyHostsStore.getState().removeServer(id);
       syncWithOptionalRevision(true);
     },
@@ -533,6 +704,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
     switchServerLine: (serverId: string, lineId: string) => {
       let switchedUrl: string | null = null;
+      let lineActuallyChanged = false;
+      const now = Date.now();
       set((state) => {
         const target = state.servers.find((s) => s.id === serverId);
         if (!target) return state;
@@ -545,6 +718,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         if (!nextLine) return state;
 
         switchedUrl = nextLine.url;
+        lineActuallyChanged = (target.activeLineId || PRIMARY_LINE_ID) !== nextLine.id;
         const newServers = state.servers.map((s) => {
           if (s.id !== serverId) return s;
           return reconcileServerLines<SavedServer>({
@@ -561,6 +735,10 @@ export const useAuthStore = create<AuthState>((set, get) => {
             lastSpeedTestAt: nextLine.lastSpeedTestAt,
             lastSpeedSampleTitle: nextLine.lastSpeedSampleTitle,
             lastSpeedTestError: nextLine.lastSpeedTestError,
+            activeLineUpdatedAt:
+              lineActuallyChanged && !isApplyingSyncedConfig()
+                ? bumpMonotonicTs(s.activeLineUpdatedAt, now)
+                : s.activeLineUpdatedAt,
           });
         });
 
@@ -573,6 +751,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
       });
       if (switchedUrl) {
         useEmbyHostsStore.getState().recordUrl(serverId, switchedUrl, 'api');
+        if (lineActuallyChanged) {
+          notifyLocalConfigMutated('emby_server_switch_line');
+        }
         syncWithOptionalRevision(true);
       }
     },
@@ -705,6 +886,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
         }
         return { streamSpeedTestConfig: next };
       });
+      touchConfigSection('streamSpeedTestConfig');
+      notifyLocalConfigMutated('stream_speed_test_config');
     },
 
     updateGlobalProxyConfig: (config) => {
@@ -714,6 +897,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
       } catch (e) {
         console.error(e);
       }
+      touchConfigSection('globalProxyConfig');
+      notifyLocalConfigMutated('global_proxy_config');
       syncWithOptionalRevision(true);
     },
 
@@ -763,85 +948,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         if (mode === 'replace') {
           newServers = [...normalizedImported];
         } else {
-          const map = new Map<string, SavedServer>();
-          state.servers.forEach((s) => {
-            const key = `${getServerPrimaryUrl(s).toLowerCase()}___${s.username.trim().toLowerCase()}`;
-            map.set(key, reconcileServerLines(s));
-          });
-
-          normalizedImported.forEach((imp) => {
-            const key = `${getServerPrimaryUrl(imp).toLowerCase()}___${imp.username.trim().toLowerCase()}`;
-            const existing = map.get(key);
-            if (existing) {
-              const mergedBackups = mergeBackupLines(existing.backupLines, imp.backupLines);
-              const preferredActiveId = resolveMergedActiveLineId(existing, imp, mergedBackups);
-              const useImpPrimaryTest = (imp.primaryLastTestAt || 0) >= (existing.primaryLastTestAt || 0);
-              const useImpPrimarySpeed =
-                (imp.primaryLastSpeedTestAt || 0) >= (existing.primaryLastSpeedTestAt || 0);
-              const merged = reconcileServerLines({
-                ...existing,
-                ...imp,
-                primaryUrl: getServerPrimaryUrl(imp) || getServerPrimaryUrl(existing),
-                primaryLineName: imp.primaryLineName ?? existing.primaryLineName,
-                primaryProxyMode: imp.primaryProxyMode ?? existing.primaryProxyMode,
-                primaryLastTestOk: useImpPrimaryTest
-                  ? imp.primaryLastTestOk
-                  : existing.primaryLastTestOk,
-                primaryLastLatencyMs: useImpPrimaryTest
-                  ? imp.primaryLastLatencyMs
-                  : existing.primaryLastLatencyMs,
-                primaryLastTestError: useImpPrimaryTest
-                  ? imp.primaryLastTestError
-                  : existing.primaryLastTestError,
-                primaryLastTestAt: useImpPrimaryTest
-                  ? imp.primaryLastTestAt
-                  : existing.primaryLastTestAt,
-                primaryLastMaxSpeedBps: useImpPrimarySpeed
-                  ? imp.primaryLastMaxSpeedBps
-                  : existing.primaryLastMaxSpeedBps,
-                primaryLastAvgSpeedBps: useImpPrimarySpeed
-                  ? imp.primaryLastAvgSpeedBps
-                  : existing.primaryLastAvgSpeedBps,
-                primaryLastSpeedTestAt: useImpPrimarySpeed
-                  ? imp.primaryLastSpeedTestAt
-                  : existing.primaryLastSpeedTestAt,
-                primaryLastSpeedSampleTitle: useImpPrimarySpeed
-                  ? imp.primaryLastSpeedSampleTitle
-                  : existing.primaryLastSpeedSampleTitle,
-                primaryLastSpeedTestError: useImpPrimarySpeed
-                  ? imp.primaryLastSpeedTestError
-                  : existing.primaryLastSpeedTestError,
-                backupLines: mergedBackups,
-                activeLineId: preferredActiveId,
-                // 保留已有密码与令牌（若导入的数据处于脱敏状态）
-                password: imp.password || existing.password,
-                accessToken: imp.accessToken || existing.accessToken,
-                userAgent: imp.userAgent !== undefined ? imp.userAgent : existing.userAgent,
-                directLibrary:
-                  imp.directLibrary !== undefined ? imp.directLibrary : existing.directLibrary,
-                directPlayback:
-                  imp.directPlayback !== undefined ? imp.directPlayback : existing.directPlayback,
-                lastActive: Math.max(existing.lastActive || 0, imp.lastActive || 0),
-              });
-              const mergedActive = getActiveServerLine(merged);
-              map.set(key, {
-                ...merged,
-                lastTestOk: mergedActive?.lastTestOk,
-                lastLatencyMs: mergedActive?.lastLatencyMs,
-                lastTestError: mergedActive?.lastTestError,
-                lastTestAt: mergedActive?.lastTestAt,
-                lastMaxSpeedBps: mergedActive?.lastMaxSpeedBps,
-                lastAvgSpeedBps: mergedActive?.lastAvgSpeedBps,
-                lastSpeedTestAt: mergedActive?.lastSpeedTestAt,
-                lastSpeedSampleTitle: mergedActive?.lastSpeedSampleTitle,
-                lastSpeedTestError: mergedActive?.lastSpeedTestError,
-              });
-            } else {
-              map.set(key, imp);
-            }
-          });
-
-          newServers = Array.from(map.values());
+          newServers = mergeEmbyServerLists(state.servers, normalizedImported).servers;
         }
 
         newServers.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
@@ -855,6 +962,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
           if (nextCurrentId) {
             localStorage.setItem(CURRENT_SERVER_KEY, nextCurrentId);
+          } else {
+            localStorage.removeItem(CURRENT_SERVER_KEY);
           }
         } catch (e) {
           console.error(e);

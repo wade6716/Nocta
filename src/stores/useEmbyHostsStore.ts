@@ -10,6 +10,7 @@ import {
   normalizeEmbyServerSyncKey,
   upsertCollectedHost,
 } from '../services/embyHostCollector';
+import { notifyLocalConfigMutated, touchConfigSection } from '../services/configSyncMeta';
 
 const STORAGE_KEY = 'emby_collected_hosts_v1';
 
@@ -268,6 +269,8 @@ export const useEmbyHostsStore = create<EmbyHostsState>((set, get) => ({
     const nextSettings = { ...state.settings, enabled };
     set({ settings: nextSettings });
     persistImmediate({ settings: nextSettings, hostsByServerId: state.hostsByServerId });
+    touchConfigSection('embyHostCollectorSettings');
+    notifyLocalConfigMutated('emby_host_collector_settings');
   },
 
   setProbePlaybackRedirects: (probePlaybackRedirects) => {
@@ -275,6 +278,8 @@ export const useEmbyHostsStore = create<EmbyHostsState>((set, get) => ({
     const nextSettings = { ...state.settings, probePlaybackRedirects };
     set({ settings: nextSettings });
     persistImmediate({ settings: nextSettings, hostsByServerId: state.hostsByServerId });
+    touchConfigSection('embyHostCollectorSettings');
+    notifyLocalConfigMutated('emby_host_collector_settings');
   },
 
   setSettings: (partial) => {
@@ -282,6 +287,8 @@ export const useEmbyHostsStore = create<EmbyHostsState>((set, get) => ({
     const nextSettings = { ...state.settings, ...partial };
     set({ settings: nextSettings });
     persistImmediate({ settings: nextSettings, hostsByServerId: state.hostsByServerId });
+    touchConfigSection('embyHostCollectorSettings');
+    notifyLocalConfigMutated('emby_host_collector_settings');
   },
 
   exportHostsByServerKey: (servers) => {

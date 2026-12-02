@@ -1,6 +1,12 @@
 import { create } from 'zustand';
 import { httpClient } from '../api/http';
 import { recordServerFailure, recordServerSuccess } from '../api/danmuServerHealth';
+import {
+  clearDeletedTombstone,
+  isApplyingSyncedConfig,
+  notifyLocalConfigMutated,
+  recordDeletedTombstone,
+} from '../services/configSyncMeta';
 
 export interface DanmuServerEntry {
   id: string;
@@ -11,6 +17,8 @@ export interface DanmuServerEntry {
   latency?: number; // ms
   status?: 'ok' | 'error' | 'idle' | 'testing';
   errorMessage?: string;
+  /** 节点配置（名称 / 地址 / 偏好平台 / 令牌）最后修改时间戳（ms） */
+  updatedAt?: number;
 }
 
 interface DanmuState {
@@ -43,6 +51,10 @@ const DEFAULT_SERVER: DanmuServerEntry = {
   preferredPlatform: '',
   status: 'idle',
 };
+
+function normalizeDanmuKey(baseUrl: string): string {
+  return (baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+}
 
 function loadInitialServers(): DanmuServerEntry[] {
   try {
@@ -126,30 +138,69 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
     activeServerId: initialActiveId,
 
     addServer: (data) => {
-      const newId = `danmu-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      const now = Date.now();
+      const newId = `danmu-${now}-${Math.random().toString(36).substring(2, 7)}`;
       const newEntry: DanmuServerEntry = {
         ...data,
         id: newId,
         status: 'idle',
+        updatedAt: isApplyingSyncedConfig() ? data.updatedAt : data.updatedAt ?? now,
       };
       set((state) => {
         const next = [...state.servers, newEntry];
         persist(next, state.activeServerId);
         return { servers: next };
       });
+      clearDeletedTombstone('danmuServers', {
+        id: newId,
+        key: normalizeDanmuKey(newEntry.baseUrl),
+      });
+      notifyLocalConfigMutated('danmu_server_add');
       return newId;
     },
 
     updateServer: (id, updates) => {
+      let configChanged = false;
+      let updatedBaseUrl = '';
+      const now = Date.now();
       set((state) => {
-        const next = state.servers.map((s) => (s.id === id ? { ...s, ...updates } : s));
+        const next = state.servers.map((s) => {
+          if (s.id !== id) return s;
+          const isConfigMutation =
+            !isApplyingSyncedConfig() &&
+            ((updates.name !== undefined && updates.name !== s.name) ||
+              (updates.baseUrl !== undefined && updates.baseUrl !== s.baseUrl) ||
+              (updates.token !== undefined && updates.token !== s.token) ||
+              (updates.preferredPlatform !== undefined &&
+                updates.preferredPlatform !== s.preferredPlatform));
+          if (isConfigMutation) {
+            configChanged = true;
+            updatedBaseUrl = updates.baseUrl ?? s.baseUrl;
+          }
+          return {
+            ...s,
+            ...updates,
+            updatedAt: isConfigMutation
+              ? Math.max(now, (s.updatedAt || 0) + 1)
+              : updates.updatedAt ?? s.updatedAt,
+          };
+        });
         persist(next);
         return { servers: next };
       });
+      if (configChanged) {
+        clearDeletedTombstone('danmuServers', {
+          id,
+          key: normalizeDanmuKey(updatedBaseUrl),
+        });
+        notifyLocalConfigMutated('danmu_server_update');
+      }
     },
 
     removeServer: (id) => {
+      let removedTarget: DanmuServerEntry | undefined;
       set((state) => {
+        removedTarget = state.servers.find((s) => s.id === id);
         const next = state.servers.filter((s) => s.id !== id);
         const resolvedList = next.length > 0 ? next : [DEFAULT_SERVER];
         let nextActive = state.activeServerId;
@@ -159,6 +210,13 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
         persist(resolvedList, nextActive);
         return { servers: resolvedList, activeServerId: nextActive };
       });
+      if (removedTarget) {
+        recordDeletedTombstone('danmuServers', {
+          id: removedTarget.id,
+          key: normalizeDanmuKey(removedTarget.baseUrl),
+        });
+        notifyLocalConfigMutated('danmu_server_remove');
+      }
     },
 
     setActiveServer: (id) => {

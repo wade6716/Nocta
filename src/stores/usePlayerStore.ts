@@ -8,6 +8,11 @@ import {
   DEFAULT_SUBTITLE_COLOR,
   normalizeHexColor,
 } from '../player/subtitleStyleUtils';
+import {
+  notifyLocalConfigMutated,
+  touchConfigMapEntry,
+  touchConfigSection,
+} from '../services/configSyncMeta';
 
 export type DanmakuColorMode = 'vibrant' | 'monochrome' | 'blocked';
 
@@ -728,6 +733,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(SETTINGS_KEY, updated);
       return { danmakuSettings: updated };
     });
+    touchConfigSection('danmakuSettings');
+    notifyLocalConfigMutated('danmaku_settings');
   },
 
   setItemOffset: (itemId, offset) => {
@@ -736,6 +743,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(OFFSETS_KEY, updated);
       return { itemOffsets: updated };
     });
+    touchConfigMapEntry('itemOffsets', itemId);
+    notifyLocalConfigMutated('item_offset');
   },
 
   setSeriesOffset: (seriesId, offset) => {
@@ -756,6 +765,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageImmediate(BINDINGS_KEY, updated);
       return { danmakuBindings: updated };
     });
+    notifyLocalConfigMutated('danmaku_binding');
   },
 
   unbindDanmaku: (itemId) => {
@@ -765,6 +775,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageImmediate(BINDINGS_KEY, updated);
       return { danmakuBindings: updated };
     });
+    notifyLocalConfigMutated('danmaku_unbind');
   },
 
   bindSeriesDanmaku: (seriesId, binding) => {
@@ -792,6 +803,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(VIDEO_LAYOUTS_KEY, updated);
       return { videoLayouts: updated };
     });
+    touchConfigMapEntry('videoLayouts', key);
+    notifyLocalConfigMutated('video_layout');
   },
 
   resetVideoLayout: (key) => {
@@ -801,6 +814,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(VIDEO_LAYOUTS_KEY, updated);
       return { videoLayouts: updated };
     });
+    touchConfigMapEntry('videoLayouts', key);
+    notifyLocalConfigMutated('video_layout_reset');
   },
 
   updatePlayerPreferences: (prefs) => {
@@ -809,6 +824,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(PREFERENCES_KEY, updated);
       return { playerPreferences: updated };
     });
+    touchConfigSection('playerPreferences');
+    notifyLocalConfigMutated('player_preferences');
   },
 
   resetVideoEnhancements: () => {
@@ -823,6 +840,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(PREFERENCES_KEY, updated);
       return { playerPreferences: updated };
     });
+    touchConfigSection('playerPreferences');
+    notifyLocalConfigMutated('player_preferences');
   },
 
   setSkipSegment: (key, patch) => {
@@ -837,6 +856,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageImmediate(SKIP_SEGMENTS_KEY, updated);
       return { skipSegments: updated };
     });
+    notifyLocalConfigMutated('skip_segment');
   },
 
   clearSkipSegment: (key, field) => {
@@ -864,6 +884,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageImmediate(SKIP_SEGMENTS_KEY, updated);
       return { skipSegments: updated };
     });
+    notifyLocalConfigMutated('skip_segment_clear');
   },
 
   updateSkipSettings: (settings) => {
@@ -872,11 +893,15 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(SKIP_SETTINGS_KEY, updated);
       return { skipSettings: updated };
     });
+    touchConfigSection('skipSettings');
+    notifyLocalConfigMutated('skip_settings');
   },
 
   setEngineType: (type) => {
     saveStorageImmediate(ENGINE_TYPE_KEY, type);
     set({ engineType: type });
+    touchConfigSection('engineType');
+    notifyLocalConfigMutated('engine_type');
   },
 
   resetPlayer: () => {

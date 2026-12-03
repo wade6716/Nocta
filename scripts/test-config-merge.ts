@@ -780,3 +780,54 @@ test('activeLineId LWW 与激活备用线路被删除后安全回退主线路', 
   assert.equal(report.merged.servers[0].activeLineId, 'primary');
   assert.equal(report.merged.servers[0].url, 'https://emby.example.com');
 });
+
+test('playbackSyncSettings 分节 LWW 合并与多端 serverModes 字典合并', () => {
+  const local = makeConfig({
+    playbackSyncSettings: {
+      enabled: true,
+      serverModes: {
+        'https://a.example.com___u1': 'both',
+        'https://b.example.com___u1': 'source_only',
+      },
+      syncEpisodes: true,
+      syncMovies: true,
+      syncOnStop: true,
+      syncOnPause: true,
+      syncOnSeek: true,
+      heartbeatIntervalSec: 90,
+      pullMode: 'prompt',
+      allowLegacyStoppedFallback: false,
+    },
+    sectionUpdatedAt: { playbackSyncSettings: 2000 },
+  });
+
+  const remote = makeConfig({
+    playbackSyncSettings: {
+      enabled: true,
+      serverModes: {
+        'https://b.example.com___u1': 'off',
+        'https://c.example.com___u1': 'both',
+      },
+      syncEpisodes: true,
+      syncMovies: false,
+      syncOnStop: true,
+      syncOnPause: false,
+      syncOnSeek: true,
+      heartbeatIntervalSec: 180,
+      pullMode: 'auto',
+      allowLegacyStoppedFallback: false,
+    },
+    sectionUpdatedAt: { playbackSyncSettings: 5000 },
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now: 6000 });
+  assert.equal(report.merged.playbackSyncSettings?.pullMode, 'auto');
+  assert.equal(report.merged.playbackSyncSettings?.heartbeatIntervalSec, 180);
+  assert.equal(report.merged.playbackSyncSettings?.syncMovies, false);
+  // 远端较新胜出，覆盖 b 服权限，同时保留本机新增的 a 服权限与远端新增的 c 服权限
+  assert.deepEqual(report.merged.playbackSyncSettings?.serverModes, {
+    'https://a.example.com___u1': 'both',
+    'https://b.example.com___u1': 'off',
+    'https://c.example.com___u1': 'both',
+  });
+});

@@ -99,6 +99,12 @@ import {
   computeEffectiveSubPos,
   DEFAULT_SAFE_MAX_SUB_POS,
 } from '../player/subtitleStyleUtils';
+import { usePlaybackSyncStore } from '../stores/usePlaybackSyncStore';
+import { type PlaybackProgressSnapshot } from '../services/crossServerProgressMatcher';
+import {
+  applyPulledProgressToCurrentServer,
+  pullLatestProgressFromOtherServers,
+} from '../services/crossServerProgressSync';
 
 type ActivePanelType =
   | 'none'
@@ -531,6 +537,165 @@ export const PlayerPage: React.FC = () => {
     lastValidTimeRef,
     engineRef,
   });
+
+  // 跨 Emby 服务器更新进度轻提示 / 自动续播（首帧就绪后静默拉取，不阻塞起播）
+  const playbackSyncSettings = usePlaybackSyncStore((s) => s.settings);
+  const savedServerCount = useAuthStore((s) => s.servers.length);
+  const [crossServerSyncPrompt, setCrossServerSyncPrompt] = useState<{
+    itemId: string;
+    winner: PlaybackProgressSnapshot;
+    autoApplied?: boolean;
+  } | null>(null);
+  const crossServerCheckedSessionRef = useRef<string | null>(null);
+  const crossServerPromptTimerRef = useRef<number | null>(null);
+  const crossServerMountedRef = useRef(true);
+  const crossServerServerRef = useRef(currentServer);
+  const crossServerItemRef = useRef(item);
+  const crossServerActiveSessionRef = useRef<string>('');
+
+  crossServerServerRef.current = currentServer;
+  crossServerItemRef.current = item;
+  crossServerActiveSessionRef.current =
+    currentServer?.id && item?.Id && playSessionId
+      ? `${currentServer.id}::${item.Id}::${playSessionId}`
+      : '';
+
+  useEffect(() => {
+    crossServerMountedRef.current = true;
+    return () => {
+      crossServerMountedRef.current = false;
+      if (crossServerPromptTimerRef.current) {
+        window.clearTimeout(crossServerPromptTimerRef.current);
+        crossServerPromptTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setCrossServerSyncPrompt(null);
+    if (crossServerPromptTimerRef.current) {
+      window.clearTimeout(crossServerPromptTimerRef.current);
+      crossServerPromptTimerRef.current = null;
+    }
+  }, [item?.Id, playSessionId]);
+
+  const currentServerIdForSync = currentServer?.id;
+  const currentItemIdForSync = item?.Id;
+  const hasVideoErrorForSync = Boolean(videoError);
+
+  useEffect(() => {
+    if (
+      isLoadingVideo ||
+      hasVideoErrorForSync ||
+      !currentServerIdForSync ||
+      !currentItemIdForSync ||
+      !playSessionId ||
+      !playbackSyncSettings.enabled ||
+      playbackSyncSettings.pullMode === 'off' ||
+      savedServerCount < 2
+    ) {
+      return;
+    }
+
+    const liveServer = crossServerServerRef.current;
+    const liveItem = crossServerItemRef.current;
+    if (!liveServer || !liveItem) return;
+
+    const sessionTag = `${currentServerIdForSync}::${currentItemIdForSync}::${playSessionId}`;
+    if (crossServerCheckedSessionRef.current === sessionTag) return;
+
+    let cancelled = false;
+    void pullLatestProgressFromOtherServers(liveServer, liveItem, {
+      timeoutMs: 2200,
+    }).then(async (result) => {
+      if (cancelled || !crossServerMountedRef.current) return;
+      crossServerCheckedSessionRef.current = sessionTag;
+      if (!result?.resolution.hasNewerRemote) return;
+      const winner = result.resolution.winner;
+      const liveSec = Math.max(lastValidTimeRef.current || 0, initialTimeRef.current || 0);
+
+      // 若当前播放位置已接近目标进度（例如刚从详情页「同步并续播」进入），不再重复打扰
+      if (!winner.played && Math.abs(liveSec - winner.positionSeconds) < 15) {
+        return;
+      }
+
+      if (
+        playbackSyncSettings.pullMode === 'auto' &&
+        !winner.played &&
+        winner.positionSeconds > liveSec + 15
+      ) {
+        const applied = await applyPulledProgressToCurrentServer(liveServer, liveItem, winner);
+        if (
+          cancelled ||
+          !crossServerMountedRef.current ||
+          crossServerActiveSessionRef.current !== sessionTag
+        ) {
+          return;
+        }
+        seekRef.current(applied.effectiveSeconds);
+        setCrossServerSyncPrompt({
+          itemId: liveItem.Id,
+          winner: { ...winner, positionSeconds: applied.effectiveSeconds },
+          autoApplied: true,
+        });
+        if (crossServerPromptTimerRef.current) {
+          window.clearTimeout(crossServerPromptTimerRef.current);
+        }
+        crossServerPromptTimerRef.current = window.setTimeout(() => {
+          setCrossServerSyncPrompt(null);
+        }, 5000);
+        return;
+      }
+
+      setCrossServerSyncPrompt({
+        itemId: liveItem.Id,
+        winner,
+        autoApplied: false,
+      });
+      if (crossServerPromptTimerRef.current) {
+        window.clearTimeout(crossServerPromptTimerRef.current);
+      }
+      crossServerPromptTimerRef.current = window.setTimeout(() => {
+        setCrossServerSyncPrompt(null);
+      }, 12000);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isLoadingVideo,
+    hasVideoErrorForSync,
+    currentServerIdForSync,
+    currentItemIdForSync,
+    playSessionId,
+    playbackSyncSettings.enabled,
+    playbackSyncSettings.pullMode,
+    savedServerCount,
+  ]);
+
+  const handleApplyPlayerCrossServerPrompt = useCallback(async () => {
+    const liveServer = crossServerServerRef.current;
+    const liveItem = crossServerItemRef.current;
+    if (!liveServer || !liveItem || !crossServerSyncPrompt) return;
+    const capturedSession = crossServerActiveSessionRef.current;
+    const { winner } = crossServerSyncPrompt;
+    setCrossServerSyncPrompt(null);
+    if (crossServerPromptTimerRef.current) {
+      window.clearTimeout(crossServerPromptTimerRef.current);
+      crossServerPromptTimerRef.current = null;
+    }
+    const applied = await applyPulledProgressToCurrentServer(liveServer, liveItem, winner);
+    if (
+      !crossServerMountedRef.current ||
+      crossServerActiveSessionRef.current !== capturedSession
+    ) {
+      return;
+    }
+    if (!applied.completed && applied.effectiveSeconds > 0) {
+      seekRef.current(applied.effectiveSeconds);
+    }
+  }, [crossServerSyncPrompt]);
 
   // 领域 Hook 3：片头/片尾跳过控制与倒计时
   const {
@@ -4669,6 +4834,56 @@ export const PlayerPage: React.FC = () => {
       )}
 
       <SkipNoticeToast message={osdOverlayActive ? null : skipNotice} />
+
+      {/* 跨服更新进度轻量提示条（遵循 Windows 透明 WebView2 高不透明底无大阴影规范） */}
+      {!osdOverlayActive &&
+        crossServerSyncPrompt &&
+        crossServerSyncPrompt.itemId === item?.Id && (
+          <div className="fixed bottom-24 left-6 z-40 max-w-md bg-[#0B0E17]/95 border border-white/15 text-white text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2">
+            <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <div className="min-w-0 leading-snug">
+              {crossServerSyncPrompt.autoApplied ? (
+                <span className="text-white/90">
+                  已从「{crossServerSyncPrompt.winner.serverName}」续播至{' '}
+                  <strong className="font-mono text-white">
+                    {formatTime(crossServerSyncPrompt.winner.positionSeconds)}
+                  </strong>
+                </span>
+              ) : (
+                <span className="text-white/90">
+                  「{crossServerSyncPrompt.winner.serverName}」
+                  {crossServerSyncPrompt.winner.played ? (
+                    <strong className="text-white mx-0.5">已标记看完</strong>
+                  ) : (
+                    <>
+                      看到{' '}
+                      <strong className="font-mono text-white mx-0.5">
+                        {formatTime(crossServerSyncPrompt.winner.positionSeconds)}
+                      </strong>
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
+            {!crossServerSyncPrompt.autoApplied && (
+              <button
+                type="button"
+                onClick={() => void handleApplyPlayerCrossServerPrompt()}
+                className="px-2.5 py-1 rounded-lg bg-white text-[#1D1D1F] hover:bg-white/90 font-semibold transition cursor-pointer shrink-0"
+              >
+                {crossServerSyncPrompt.winner.played ? '同步已看' : '跳至进度'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setCrossServerSyncPrompt(null)}
+              title="忽略"
+              className="p-1 rounded-md text-white/60 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
       {/* 时长偏差提示 Banner */}
       {durationAlert && (

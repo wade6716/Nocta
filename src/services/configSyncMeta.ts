@@ -8,7 +8,8 @@ export type ConfigSectionKey =
   | 'engineType'
   | 'skipSettings'
   | 'playerPreferences'
-  | 'embyHostCollectorSettings';
+  | 'embyHostCollectorSettings'
+  | 'playbackSyncSettings';
 
 export type ConfigSectionTimestamps = Partial<Record<ConfigSectionKey, number>>;
 
@@ -123,6 +124,7 @@ export function sanitizeSectionTimestamps(
     'skipSettings',
     'playerPreferences',
     'embyHostCollectorSettings',
+    'playbackSyncSettings',
   ];
   for (const k of keys) {
     const ts = sanitizeTimestamp(raw[k]);

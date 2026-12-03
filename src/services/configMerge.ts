@@ -34,6 +34,11 @@ import {
   type EmbyHostCollectorSettings,
 } from './embyHostCollector';
 import {
+  DEFAULT_PLAYBACK_SYNC_SETTINGS,
+  normalizePlaybackSyncSettings,
+  type PlaybackSyncSettings,
+} from './crossServerProgressMatcher';
+import {
   TOMBSTONE_TTL_MS,
   sanitizeMapEntryTimestamps,
   sanitizeSectionTimestamps,
@@ -62,6 +67,7 @@ export interface NoctaConfigData {
   playerPreferences?: Partial<PlayerPreferences>;
   embyCollectedHosts?: Record<string, CollectedHostEntry[]>;
   embyHostCollectorSettings?: EmbyHostCollectorSettings;
+  playbackSyncSettings?: PlaybackSyncSettings;
   /** 导出时是否脱敏清除了密码与访问令牌 */
   secretsRedacted?: boolean;
   /** 各全局配置分节的最后修改时间戳（ms） */
@@ -1079,6 +1085,34 @@ export function mergeConfigDataWithReport(
         ...(local.embyHostCollectorSettings || {}),
       };
 
+  const hasPlaybackSyncSettings = Boolean(
+    local.playbackSyncSettings || remote.playbackSyncSettings
+  );
+  const useRemotePlaybackSyncSettings = pickSection('playbackSyncSettings');
+  const mergedPlaybackSyncSettings: PlaybackSyncSettings | undefined = hasPlaybackSyncSettings
+    ? normalizePlaybackSyncSettings(
+        useRemotePlaybackSyncSettings
+          ? {
+              ...DEFAULT_PLAYBACK_SYNC_SETTINGS,
+              ...(local.playbackSyncSettings || {}),
+              ...(remote.playbackSyncSettings || {}),
+              serverModes: {
+                ...(local.playbackSyncSettings?.serverModes || {}),
+                ...(remote.playbackSyncSettings?.serverModes || {}),
+              },
+            }
+          : {
+              ...DEFAULT_PLAYBACK_SYNC_SETTINGS,
+              ...(remote.playbackSyncSettings || {}),
+              ...(local.playbackSyncSettings || {}),
+              serverModes: {
+                ...(remote.playbackSyncSettings?.serverModes || {}),
+                ...(local.playbackSyncSettings?.serverModes || {}),
+              },
+            }
+      )
+    : undefined;
+
   // 9. 已收集域名列表合并（按 lastSeenAt 合并）
   const mergedCollectedHosts: Record<string, CollectedHostEntry[]> = {};
   const hostKeys = new Set([
@@ -1144,6 +1178,7 @@ export function mergeConfigDataWithReport(
     playerPreferences: mergedPlayerPrefs,
     embyCollectedHosts: mergedCollectedHosts,
     embyHostCollectorSettings: mergedCollectorSettings,
+    ...(mergedPlaybackSyncSettings ? { playbackSyncSettings: mergedPlaybackSyncSettings } : {}),
     ...(Object.keys(mergedSecTs).length > 0 ? { sectionUpdatedAt: mergedSecTs } : {}),
     ...(Object.keys(mergedMapEntryTs).length > 0 ? { mapEntryUpdatedAt: mergedMapEntryTs } : {}),
     ...(Object.keys(mergedTombstones).length > 0 ? { tombstones: mergedTombstones } : {}),

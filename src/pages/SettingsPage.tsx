@@ -63,6 +63,7 @@ import {
   ServerRowSpeedButton,
   StreamSpeedTestSettingsBar,
 } from '../components/settings/StreamSpeedTestControls';
+import { CrossServerSyncPanel } from '../components/settings/CrossServerSyncPanel';
 import { InfoHint } from '../components/common/InfoHint';
 import {
   RouteProxyMode,
@@ -2733,7 +2734,7 @@ export const SettingsPage: React.FC = () => {
                   <span>配置同步与备份</span>
                 </h2>
                 <p className="text-xs text-gray-400 mt-0.5">
-                  导出或导入本地备份文件，或通过云端与 NAS 在多台设备间同步配置。
+                  导出或导入本地备份文件、通过云端与 NAS 在多台设备间同步配置，以及在多个 Emby 服务器之间同步同剧集播放进度。
                 </p>
               </div>
 
@@ -3467,6 +3468,9 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {/* 模块 3：跨 Emby 服务器播放进度同步 */}
+              <CrossServerSyncPanel />
             </div>
           )}
 

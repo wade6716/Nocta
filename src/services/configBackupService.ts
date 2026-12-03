@@ -5,6 +5,7 @@ import { useDanmuStore } from '../stores/useDanmuStore';
 import { usePlayerStore } from '../stores/usePlayerStore';
 import { useMediaStore } from '../stores/useMediaStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
+import { usePlaybackSyncStore } from '../stores/usePlaybackSyncStore';
 import { isTauriEnvironment } from '../api/http';
 import { invoke } from '@tauri-apps/api/core';
 import { encryptData, decryptData } from '../utils/crypto';
@@ -92,6 +93,7 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
   const danmuServers = danmuState.servers.map((s) => ({ ...s }));
 
   const embyHostsState = useEmbyHostsStore.getState();
+  const playbackSyncState = usePlaybackSyncStore.getState();
   const sectionUpdatedAt = getSectionTimestampsSnapshot();
   const mapEntryUpdatedAt = getMapEntryTimestampsSnapshot();
   const tombstones = getTombstonesSnapshot();
@@ -113,6 +115,10 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
     playerPreferences: { ...playerState.playerPreferences },
     embyCollectedHosts: embyHostsState.exportHostsByServerKey(servers),
     embyHostCollectorSettings: { ...embyHostsState.settings },
+    playbackSyncSettings: {
+      ...playbackSyncState.settings,
+      serverModes: { ...playbackSyncState.settings.serverModes },
+    },
     ...(!includeSecrets ? { secretsRedacted: true } : {}),
     ...(Object.keys(sectionUpdatedAt).length > 0 ? { sectionUpdatedAt } : {}),
     ...(Object.keys(mapEntryUpdatedAt).length > 0 ? { mapEntryUpdatedAt } : {}),
@@ -231,6 +237,11 @@ function applyResolvedSnapshotToStores(
       useEmbyHostsStore
         .getState()
         .importHostsByServerKey(resolved.embyCollectedHosts, latestServers, 'replace');
+    }
+
+    // 1.6 恢复跨服播放进度同步设置
+    if (resolved.playbackSyncSettings) {
+      usePlaybackSyncStore.getState().replaceSettings(resolved.playbackSyncSettings);
     }
 
     // 2. 恢复代理与流媒体测速设置

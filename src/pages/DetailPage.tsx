@@ -6,10 +6,13 @@ import {
   Layers,
   Loader2,
   Play,
+  RefreshCw,
   Star,
+  X,
 } from 'lucide-react';
 import { useAuthStore } from '../stores/useAuthStore';
 import { findCachedItemById, useMediaStore } from '../stores/useMediaStore';
+import { usePlaybackSyncStore } from '../stores/usePlaybackSyncStore';
 import { usePlayerStore } from '../stores/usePlayerStore';
 import {
   DetailPageSkeleton,
@@ -38,11 +41,40 @@ import {
   formatMediaSourceMeta,
   sortMediaSourcesByQuality,
 } from '../player/playbackSessionService';
+import { type PlaybackProgressSnapshot } from '../services/crossServerProgressMatcher';
+import {
+  applyPulledProgressToCurrentServer,
+  getEffectiveServerSyncMode,
+  pullLatestProgressFromOtherServers,
+  scheduleCrossServerProgressPush,
+} from '../services/crossServerProgressSync';
 import { EpisodeGrid } from '../components/media/EpisodeGrid';
 import { CastRail } from '../components/media/CastRail';
 import { MediaRail } from '../components/media/MediaRail';
 import { MediaCard } from '../components/media/MediaCard';
 import { DetailAboutSection } from '../components/media/DetailAboutSection';
+
+function formatSyncClock(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+function formatRelativeSyncTime(tsMs?: number): string {
+  if (!tsMs || tsMs <= 0) return '';
+  const diffMin = Math.floor((Date.now() - tsMs) / 60_000);
+  if (diffMin < 1) return '刚刚';
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  return `${diffDay} 天前`;
+}
 
 interface DetailedSourceSpecs {
   resolution?: string;
@@ -149,8 +181,11 @@ export const DetailPage: React.FC = () => {
   const location = useLocation();
 
   const currentServer = useAuthStore((s) => s.getCurrentServer());
+  const serverCount = useAuthStore((s) => s.servers.length);
+  const playbackSyncSettings = usePlaybackSyncStore((s) => s.settings);
   const setPlaybackContext = usePlayerStore((s) => s.setPlaybackContext);
   const playbackDirtyRevision = useMediaStore((s) => s.playbackDirtyRevision);
+  const markPlaybackDirty = useMediaStore((s) => s.markPlaybackDirty);
 
   const cachedPlayerItem = usePlayerStore((s) => s.item);
   const routePreview = (location.state as { previewItem?: EmbyItem } | null)?.previewItem ?? null;
@@ -185,9 +220,27 @@ export const DetailPage: React.FC = () => {
   );
   const [loadingEpisodeDetail, setLoadingEpisodeDetail] = useState(false);
   const [selectedMediaSourceId, setSelectedMediaSourceId] = useState<string | undefined>(undefined);
+  const [crossServerPrompt, setCrossServerPrompt] = useState<{
+    itemId: string;
+    winner: PlaybackProgressSnapshot;
+  } | null>(null);
+  const [crossServerSyncError, setCrossServerSyncError] = useState<string | null>(null);
+  const [applyingCrossServerSync, setApplyingCrossServerSync] = useState(false);
+  const [manualPushNotice, setManualPushNotice] = useState<string | null>(null);
   const loadReqIdRef = useRef(0);
   const episodeDetailReqIdRef = useRef(0);
+  const crossServerPullReqIdRef = useRef(0);
+  const manualPushTimerRef = useRef<number | null>(null);
   const prevVersionItemIdRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (manualPushTimerRef.current) {
+        window.clearTimeout(manualPushTimerRef.current);
+        manualPushTimerRef.current = null;
+      }
+    };
+  }, []);
   const prevRouteKeyRef = useRef<string | null>(
     currentServer?.id && itemId ? `${currentServer.id}::${itemId}` : null
   );
@@ -204,6 +257,52 @@ export const DetailPage: React.FC = () => {
     () => sortMediaSourcesByQuality(activePlayableItem?.MediaSources || []),
     [activePlayableItem?.MediaSources]
   );
+
+  // 详情页静默拉取其他已启用 Emby 服务器的同集最新进度（用于轻提示条）
+  useEffect(() => {
+    setCrossServerPrompt(null);
+    setCrossServerSyncError(null);
+    if (
+      !currentServer ||
+      !activePlayableItem ||
+      (activePlayableItem.Type !== 'Episode' && activePlayableItem.Type !== 'Movie') ||
+      !playbackSyncSettings.enabled ||
+      playbackSyncSettings.pullMode === 'off' ||
+      serverCount < 2
+    ) {
+      return;
+    }
+
+    const reqId = ++crossServerPullReqIdRef.current;
+    const targetItem = activePlayableItem;
+    const parent = seriesItem || (item?.Type === 'Series' ? item : null);
+
+    void pullLatestProgressFromOtherServers(currentServer, targetItem, {
+      parentSeries: parent,
+      timeoutMs: 2500,
+    }).then((result) => {
+      if (reqId !== crossServerPullReqIdRef.current) return;
+      if (result?.resolution.hasNewerRemote) {
+        setCrossServerPrompt({
+          itemId: targetItem.Id,
+          winner: result.resolution.winner,
+        });
+      }
+    });
+
+    return () => {
+      crossServerPullReqIdRef.current += 1;
+    };
+  }, [
+    currentServer?.id,
+    activePlayableItem?.Id,
+    activePlayableItem?.UserData?.PlaybackPositionTicks,
+    activePlayableItem?.UserData?.Played,
+    seriesItem?.Id,
+    playbackSyncSettings.enabled,
+    playbackSyncSettings.pullMode,
+    serverCount,
+  ]);
 
   useEffect(() => {
     const itemChanged = prevVersionItemIdRef.current !== activePlayableItem?.Id;
@@ -633,7 +732,11 @@ export const DetailPage: React.FC = () => {
   };
 
   // Launch Playback for an item (movie or episode)
-  const startPlayback = async (targetItem: EmbyItem, preferredMediaSourceId?: string) => {
+  const startPlayback = async (
+    targetItem: EmbyItem,
+    preferredMediaSourceId?: string,
+    overrideInitialTimeSeconds?: number
+  ) => {
     if (!currentServer) return;
     try {
       setStartingPlay(true);
@@ -646,6 +749,14 @@ export const DetailPage: React.FC = () => {
         preferredMediaSourceId
       );
 
+      if (
+        overrideInitialTimeSeconds !== undefined &&
+        Number.isFinite(overrideInitialTimeSeconds) &&
+        overrideInitialTimeSeconds >= 0
+      ) {
+        session.initialTime = overrideInitialTimeSeconds;
+      }
+
       setPlaybackContext(session);
       navigate(`/player/${targetItem.Id}`);
     } catch (err: any) {
@@ -653,6 +764,105 @@ export const DetailPage: React.FC = () => {
     } finally {
       setStartingPlay(false);
     }
+  };
+
+  const handleApplyCrossServerProgress = async (andPlay: boolean) => {
+    if (!currentServer || !activePlayableItem || !crossServerPrompt) return;
+    const { winner } = crossServerPrompt;
+    setApplyingCrossServerSync(true);
+    setCrossServerSyncError(null);
+    try {
+      const applied = await applyPulledProgressToCurrentServer(
+        currentServer,
+        activePlayableItem,
+        winner
+      );
+
+      if (applied.ok) {
+        const nextTicks = Math.round(applied.effectiveSeconds * 10_000_000);
+        const nextUserData: EmbyItem['UserData'] = {
+          ...(activePlayableItem.UserData || {}),
+          PlaybackPositionTicks: nextTicks,
+          Played: applied.completed,
+          LastPlayedDate: new Date(winner.lastPlayedAtMs || Date.now()).toISOString(),
+        };
+        const patchedItem: EmbyItem = {
+          ...activePlayableItem,
+          UserData: nextUserData,
+        };
+
+        if (selectedEpisode?.Id === activePlayableItem.Id) {
+          setSelectedEpisode(patchedItem);
+        }
+        if (item?.Id === activePlayableItem.Id) {
+          setItem(patchedItem);
+        }
+        setEpisodes((prev) =>
+          prev.map((ep) =>
+            ep.Id === activePlayableItem.Id ? { ...ep, UserData: nextUserData } : ep
+          )
+        );
+        setCrossServerPrompt(null);
+        markPlaybackDirty();
+
+        if (andPlay) {
+          await startPlayback(
+            patchedItem,
+            selectedMediaSourceId,
+            applied.completed ? 0 : applied.effectiveSeconds
+          );
+        }
+        return;
+      }
+
+      if (andPlay && !applied.completed) {
+        // 当前服为只读（仅作源）或暂时写入失败时，仍可直接按该进度起播，不伪造本地已同步状态
+        setCrossServerPrompt(null);
+        await startPlayback(
+          activePlayableItem,
+          selectedMediaSourceId,
+          applied.effectiveSeconds
+        );
+        return;
+      }
+
+      setCrossServerSyncError(
+        applied.writeSkippedByMode
+          ? '当前服务器已设为「仅作源」，未写入进度'
+          : '写入当前服务器失败，请稍后重试'
+      );
+    } finally {
+      setApplyingCrossServerSync(false);
+    }
+  };
+
+  const handleManualCrossServerPush = () => {
+    if (!currentServer || !activePlayableItem) return;
+    const posSec = ticksToSeconds(activePlayableItem.UserData?.PlaybackPositionTicks || 0);
+    const durSec = activePlayableItem.RunTimeTicks
+      ? ticksToSeconds(activePlayableItem.RunTimeTicks)
+      : undefined;
+    const played = Boolean(activePlayableItem.UserData?.Played);
+    if (!played && posSec < 5) return;
+
+    scheduleCrossServerProgressPush({
+      sourceServer: currentServer,
+      item: activePlayableItem,
+      parentSeries: seriesItem || (item?.Type === 'Series' ? item : null),
+      positionSeconds: played ? durSec || posSec : posSec,
+      durationSeconds: durSec,
+      completed: played,
+      reason: 'manual',
+      forceOverwritePlayed: true,
+    });
+    setManualPushNotice('已发起跨服进度同步');
+    if (manualPushTimerRef.current) {
+      window.clearTimeout(manualPushTimerRef.current);
+    }
+    manualPushTimerRef.current = window.setTimeout(() => {
+      manualPushTimerRef.current = null;
+      setManualPushNotice((prev) => (prev === '已发起跨服进度同步' ? null : prev));
+    }, 2600);
   };
 
   if (loading || !item) {
@@ -1059,14 +1269,39 @@ export const DetailPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     if (!activePlayableItem) return;
+                    if (
+                      playbackSyncSettings.pullMode === 'auto' &&
+                      crossServerPrompt &&
+                      crossServerPrompt.itemId === activePlayableItem.Id &&
+                      !crossServerPrompt.winner.played
+                    ) {
+                      void handleApplyCrossServerProgress(true);
+                      return;
+                    }
                     startPlayback(activePlayableItem, selectedMediaSourceId);
                   }}
-                  disabled={startingPlay || !activePlayableItem}
+                  disabled={startingPlay || applyingCrossServerSync || !activePlayableItem}
                   className="px-8 py-2.5 rounded-full bg-white hover:bg-white/90 text-[#1D1D1F] font-semibold text-sm shadow-[0_8px_24px_rgba(0,0,0,0.3)] transition cursor-pointer inline-flex items-center gap-2 disabled:opacity-50 shrink-0"
                 >
                   <Play className="w-4 h-4 fill-current" />
                   <span>{primaryPlayLabel}</span>
                 </button>
+
+                {playbackSyncSettings.enabled &&
+                  serverCount > 1 &&
+                  activePlayableItem &&
+                  (ticksToSeconds(activePlayableItem.UserData?.PlaybackPositionTicks || 0) >= 5 ||
+                    Boolean(activePlayableItem.UserData?.Played)) && (
+                    <button
+                      type="button"
+                      onClick={handleManualCrossServerPush}
+                      title="将当前集观看进度立即推送到其他已启用的 Emby 服务器"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/[0.10] hover:bg-white/[0.18] border border-white/[0.16] text-white/90 text-xs font-medium transition cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>{manualPushNotice || '同步到其他服'}</span>
+                    </button>
+                  )}
 
                 {sortedItemMediaSources.length > 1 && (
                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -1125,6 +1360,88 @@ export const DetailPage: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {/* 跨服更新进度轻量提示条 */}
+              {crossServerPrompt &&
+                crossServerPrompt.itemId === activePlayableItem?.Id &&
+                (() => {
+                  const canWriteCurrentServer =
+                    currentServer != null &&
+                    getEffectiveServerSyncMode(currentServer, playbackSyncSettings) === 'both';
+                  return (
+                    <div className="pt-1 space-y-1">
+                      <div className="inline-flex flex-wrap items-center gap-2.5 px-3.5 py-2 rounded-xl bg-white/[0.10] border border-white/[0.18] text-white text-xs max-w-full">
+                        <RefreshCw className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                        <span className="text-white/90">
+                          「{crossServerPrompt.winner.serverName}」有更新进度：
+                          <strong className="font-semibold text-white mx-1 font-mono">
+                            {crossServerPrompt.winner.played
+                              ? '已标记看完'
+                              : formatSyncClock(crossServerPrompt.winner.positionSeconds)}
+                          </strong>
+                          {crossServerPrompt.winner.lastPlayedAtMs ? (
+                            <span className="text-white/60">
+                              · {formatRelativeSyncTime(crossServerPrompt.winner.lastPlayedAtMs)}
+                            </span>
+                          ) : null}
+                        </span>
+                        <div className="inline-flex items-center gap-1.5">
+                          {!crossServerPrompt.winner.played ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={applyingCrossServerSync}
+                                onClick={() => void handleApplyCrossServerProgress(true)}
+                                className="px-2.5 py-1 rounded-lg bg-white text-[#1D1D1F] hover:bg-white/90 font-semibold transition cursor-pointer disabled:opacity-50"
+                              >
+                                {applyingCrossServerSync
+                                  ? '同步中...'
+                                  : canWriteCurrentServer
+                                  ? '同步并续播'
+                                  : '按此进度续播'}
+                              </button>
+                              {canWriteCurrentServer && (
+                                <button
+                                  type="button"
+                                  disabled={applyingCrossServerSync}
+                                  onClick={() => void handleApplyCrossServerProgress(false)}
+                                  className="px-2.5 py-1 rounded-lg bg-white/[0.14] hover:bg-white/[0.22] text-white transition cursor-pointer disabled:opacity-50"
+                                >
+                                  仅同步
+                                </button>
+                              )}
+                            </>
+                          ) : canWriteCurrentServer ? (
+                            <button
+                              type="button"
+                              disabled={applyingCrossServerSync}
+                              onClick={() => void handleApplyCrossServerProgress(false)}
+                              className="px-2.5 py-1 rounded-lg bg-white text-[#1D1D1F] hover:bg-white/90 font-semibold transition cursor-pointer disabled:opacity-50"
+                            >
+                              {applyingCrossServerSync ? '同步中...' : '同步已看状态'}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCrossServerPrompt(null);
+                              setCrossServerSyncError(null);
+                            }}
+                            title="忽略本次提示"
+                            className="p-1 rounded-md text-white/60 hover:text-white hover:bg-white/[0.12] transition cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      {crossServerSyncError && (
+                        <div className="text-[11px] text-amber-300 pl-1">
+                          {crossServerSyncError}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
             </div>
           </div>
         </div>

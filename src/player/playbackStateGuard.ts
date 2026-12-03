@@ -40,6 +40,7 @@ export interface ComputeDeltaSeekParams {
   now: number;
   isSeeking?: boolean;
   sessionWindowMs?: number;
+  seekingWindowMs?: number;
 }
 
 export interface ComputeDeltaSeekResult {
@@ -207,18 +208,21 @@ export function computeNextDeltaSeekState(
 ): ComputeDeltaSeekResult {
   const { prev, delta, liveTime, duration, now, isSeeking = false } = params;
   const windowMs = params.sessionWindowMs ?? 800;
+  const seekingWindowMs = params.seekingWindowMs ?? 5000;
   const safeLive = Number.isFinite(liveTime) && liveTime >= 0 ? liveTime : 0;
   const clamp = (sec: number) =>
     Math.max(0, duration > 0 && Number.isFinite(duration) ? Math.min(duration, sec) : sec);
 
   const withinWindow = prev.lastTapAt > 0 && now - prev.lastTapAt < windowMs;
+  const withinSeekingWindow = prev.lastTapAt > 0 && now - prev.lastTapAt < seekingWindowMs;
 
   let baseTime: number;
   if (prev.queuedTarget !== null) {
     baseTime = prev.queuedTarget;
   } else if (
     prev.anchorTarget !== null &&
-    (isSeeking || (withinWindow && Math.abs(safeLive - prev.anchorTarget) > 1.5))
+    ((isSeeking && withinSeekingWindow) ||
+      (withinWindow && Math.abs(safeLive - prev.anchorTarget) > 1.5))
   ) {
     baseTime = prev.anchorTarget;
   } else {

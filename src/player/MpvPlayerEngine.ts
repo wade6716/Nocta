@@ -1212,19 +1212,25 @@ export class MpvPlayerEngine implements IPlayerEngine {
   async seek(targetSeconds: number): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
     try {
+      const prevTime = this._currentTime;
       const effectiveBufferedEnd = Math.max(
         this._telemetry.bufferedEnd ?? 0,
         this._telemetry.cacheDuration && this._telemetry.cacheDuration > 0
-          ? this._currentTime + this._telemetry.cacheDuration
+          ? prevTime + this._telemetry.cacheDuration
           : 0
       );
       const seekMode = resolveMpvSeekMode({
-        currentTime: this._currentTime,
+        currentTime: prevTime,
         targetSeconds,
-        bufferedEnd: effectiveBufferedEnd > 0 ? effectiveBufferedEnd : undefined,
+        bufferedEnd:
+          !this._isSeeking && effectiveBufferedEnd > 0 ? effectiveBufferedEnd : undefined,
       });
       await command('seek', [targetSeconds, seekMode]);
       this._currentTime = targetSeconds;
+      if (targetSeconds < prevTime || (effectiveBufferedEnd > 0 && targetSeconds > effectiveBufferedEnd)) {
+        this._telemetry.bufferedEnd = 0;
+        this._telemetry.cacheDuration = 0;
+      }
       if (this._pausedForCache) {
         this.bufferingFreezeTimePos = targetSeconds;
       }

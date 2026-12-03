@@ -250,6 +250,36 @@ test('computeNextDeltaSeekState accumulates rapid taps on anchor target despite 
   });
   assert.equal(tapExpired.target, 3600);
   assert.equal(tapExpired.totalDelta, 5);
+
+  // Within seekingWindowMs (5000ms) while still seeking, recent anchorTarget is still honored
+  const recentAnchorState = {
+    queuedTarget: null,
+    anchorTarget: 105,
+    lastTapAt: 10_000,
+    accumDelta: 5,
+  };
+  const tapStillSeeking = computeNextDeltaSeekState({
+    prev: recentAnchorState,
+    delta: 5,
+    liveTime: 100.5,
+    duration: 3600,
+    now: 12_000,
+    isSeeking: true,
+  });
+  assert.equal(tapStillSeeking.target, 110);
+
+  // Beyond seekingWindowMs (e.g. 13 minutes later during unrelated frame-step / A-B loop seek),
+  // stale anchorTarget MUST NOT pull playback backward
+  const tapUnrelatedSeek = computeNextDeltaSeekState({
+    prev: recentAnchorState,
+    delta: 5,
+    liveTime: 900,
+    duration: 3600,
+    now: 800_000,
+    isSeeking: true,
+  });
+  assert.equal(tapUnrelatedSeek.target, 905);
+  assert.equal(tapUnrelatedSeek.totalDelta, 5);
 });
 
 test('computeClampedBridgeElapsed caps runaway extrapolation without time-pos heartbeats', () => {

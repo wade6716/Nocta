@@ -752,6 +752,17 @@ export const PlayerPage: React.FC = () => {
         return;
       }
       lastValidTimeRef.current = cur;
+      const activeAnchor = deltaSeekSessionRef.current.anchorTarget;
+      if (
+        activeAnchor !== null &&
+        !telemetryRef.current.isSeeking &&
+        Math.abs(cur - activeAnchor) <= 1.5
+      ) {
+        deltaSeekSessionRef.current = {
+          ...deltaSeekSessionRef.current,
+          anchorTarget: null,
+        };
+      }
       const pendingSeek = pendingSeekRef.current;
       if (
         pendingSeek &&
@@ -844,6 +855,7 @@ export const PlayerPage: React.FC = () => {
           syncBridgePlaybackState();
           break;
         case 'ended':
+          resetDeltaSeekSession();
           setLoadingState(false);
           updateBuffering(false);
           pausedRef.current = true;
@@ -931,6 +943,7 @@ export const PlayerPage: React.FC = () => {
 
     return () => {
       active = false;
+      resetDeltaSeekSession();
       unlistenTime();
       unlistenState();
       unlistenError();
@@ -943,11 +956,19 @@ export const PlayerPage: React.FC = () => {
       engine.destroy();
       engineRef.current = null;
     };
-  }, [engineType, setFirstFrameState, setLoadingState, syncBridgePlaybackState, updateBuffering]);
+  }, [
+    engineType,
+    resetDeltaSeekSession,
+    setFirstFrameState,
+    setLoadingState,
+    syncBridgePlaybackState,
+    updateBuffering,
+  ]);
 
   // Sync streamUrl / reloadToken into active engine
   useEffect(() => {
     if (currentStreamUrl && engineRef.current) {
+      resetDeltaSeekSession();
       const preserveTimestamps = preserveStreamTimestampsRef.current;
       const preserveInitialTimeOnce = preserveInitialTimeOnceRef.current;
       preserveInitialTimeOnceRef.current = false;
@@ -997,7 +1018,7 @@ export const PlayerPage: React.FC = () => {
           applyAllPreferencesToEngine(engineRef.current);
         });
     }
-  }, [currentStreamUrl, reloadToken, resolveInitialPlaybackTime]);
+  }, [currentStreamUrl, reloadToken, resetDeltaSeekSession, resolveInitialPlaybackTime]);
 
   // 收集当前播放涉及的视频直链、.strm 路径、外挂字幕（静态 URL 立即记录，302 并发探测延后至首帧就绪后避免干扰起播）
   useEffect(() => {
@@ -1495,6 +1516,7 @@ export const PlayerPage: React.FC = () => {
       engineType,
       navigate,
       reportStoppedNow,
+      resetDeltaSeekSession,
       consumePreloadedSession,
       setPlaybackContext,
       setFirstFrameState,
@@ -1890,7 +1912,14 @@ export const PlayerPage: React.FC = () => {
   // 轻量无打扰 Seek（累加锚点 + 140ms 短窗口合并防抖，避免连按方向键被旧 time-pos 覆盖造成原地抽搐）
   const handleSeekDelta = useCallback(
     (delta: number) => {
-      if (isSwitchingEpisodeRef.current || !Number.isFinite(delta) || delta === 0) {
+      if (
+        isSwitchingEpisodeRef.current ||
+        isLoadingVideoRef.current ||
+        !hasFirstFrameRef.current ||
+        Boolean(videoErrorRef.current) ||
+        !Number.isFinite(delta) ||
+        delta === 0
+      ) {
         return;
       }
       const liveTime = lastValidTimeRef.current ?? usePlayerStore.getState().currentTime;
@@ -2119,13 +2148,14 @@ export const PlayerPage: React.FC = () => {
   const handleFrameStep = useCallback(
     (direction: 'forward' | 'backward') => {
       if (isLoadingVideo || engineType !== 'mpv') return;
+      resetDeltaSeekSession();
       engineRef.current?.frameStep?.(direction);
       showMiniHud({
         icon: direction === 'forward' ? 'seek-forward' : 'seek-backward',
         label: direction === 'forward' ? '下一帧' : '上一帧',
       });
     },
-    [isLoadingVideo, engineType, showMiniHud]
+    [isLoadingVideo, engineType, resetDeltaSeekSession, showMiniHud]
   );
 
   const handleToggleDanmakuWithHud = useCallback(() => {
@@ -2823,6 +2853,7 @@ export const PlayerPage: React.FC = () => {
     });
   }, [
     currentStreamUrl,
+    resetDeltaSeekSession,
     setFirstFrameState,
     setLoadingState,
     showMiniHud,

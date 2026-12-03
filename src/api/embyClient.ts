@@ -531,18 +531,13 @@ export async function authenticateByName(
 export async function getUserViews(
   serverUrl: string,
   userId: string,
-  accessToken: string,
-  options?: { timeoutMs?: number }
+  accessToken: string
 ): Promise<{ Items: EmbyItem[]; TotalRecordCount: number }> {
   const base = normalizeServerUrl(serverUrl);
-  const res = await fetchWithTimeout(
-    `${base}/emby/Users/${userId}/Views`,
-    {
-      method: 'GET',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    },
-    options?.timeoutMs
-  );
+  const res = await httpClient(`${base}/emby/Users/${userId}/Views`, {
+    method: 'GET',
+    headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
+  });
   if (!res.ok) throw new Error(`获取媒体库分类失败: ${res.status}`);
   return res.json();
 }
@@ -779,19 +774,14 @@ export async function getItemDetail(
   serverUrl: string,
   userId: string,
   itemId: string,
-  accessToken: string,
-  options?: { timeoutMs?: number }
+  accessToken: string
 ): Promise<EmbyItem> {
   const base = normalizeServerUrl(serverUrl);
   const url = `${base}/emby/Users/${userId}/Items/${itemId}?Fields=Overview,MediaSources,MediaStreams,Path,People,Genres,Chapters,Studios,OriginalTitle,ProductionLocations,Taglines,OfficialRating,DateCreated,ProviderIds,ParentBackdropImageTags,ImageTags,BackdropImageTags`;
-  const res = await fetchWithTimeout(
-    url,
-    {
-      method: 'GET',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    },
-    options?.timeoutMs
-  );
+  const res = await httpClient(url, {
+    method: 'GET',
+    headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
+  });
   if (!res.ok) throw new Error(`获取条目详情失败: ${res.status}`);
   return res.json();
 }
@@ -1757,368 +1747,6 @@ export async function reportPlaybackStopped(
   });
 }
 
-const CROSS_SERVER_SYNC_FIELDS =
-  'ProviderIds,UserData,RunTimeTicks,ProductionYear,PremiereDate,OriginalTitle,ParentIndexNumber,IndexNumber,IndexNumberEnd,SeriesId,SeriesName';
-
-async function fetchWithTimeout(
-  url: string,
-  init: Parameters<typeof httpClient>[1],
-  timeoutMs?: number
-): Promise<Response> {
-  if (!timeoutMs || timeoutMs <= 0) {
-    return httpClient(url, init);
-  }
-  const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await httpClient(url, {
-      ...init,
-      signal: controller.signal,
-    });
-  } finally {
-    globalThis.clearTimeout(timer);
-  }
-}
-
-function normalizeSyncItemIds(items: EmbyItem[]): EmbyItem[] {
-  return items
-    .filter((it) => it && it.Id !== undefined && it.Id !== null)
-    .map((it) => ({
-      ...it,
-      Id: String(it.Id),
-      SeriesId:
-        it.SeriesId !== undefined && it.SeriesId !== null ? String(it.SeriesId) : undefined,
-      SeasonId:
-        it.SeasonId !== undefined && it.SeasonId !== null ? String(it.SeasonId) : undefined,
-    }))
-    .filter(isVideoMedia);
-}
-
-/**
- * 跨服轻量读取单个条目 UserData 与基础元信息
- * 返回 status 供调用方区分 404（缓存失效）、401/403（凭据失效）与网络错误
- */
-export async function getItemUserDataLite(
-  serverUrl: string,
-  userId: string,
-  itemId: string,
-  accessToken: string,
-  options?: { timeoutMs?: number }
-): Promise<{ item: EmbyItem | null; status: number }> {
-  const base = normalizeServerUrl(serverUrl);
-  const url = `${base}/emby/Users/${userId}/Items/${encodeURIComponent(itemId)}?Fields=${CROSS_SERVER_SYNC_FIELDS}`;
-  const res = await fetchWithTimeout(
-    url,
-    {
-      method: 'GET',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    },
-    options?.timeoutMs
-  );
-  if (!res.ok) {
-    return { item: null, status: res.status };
-  }
-  const data = (await res.json()) as EmbyItem;
-  const [normalized] = normalizeSyncItemIds([data]);
-  return { item: normalized || null, status: res.status };
-}
-
-/**
- * 按外部 ProviderIds（AnyProviderIdEquals）跨服精准定位影视/剧集/单集
- * 全局未命中时可选自动穿透「从全局搜索排除」的媒体库（ParentId）
- */
-export async function findItemsByProviderIds(
-  serverUrl: string,
-  userId: string,
-  accessToken: string,
-  params: {
-    anyProviderIdEquals: string;
-    includeItemTypes: string;
-    limit?: number;
-    penetrateViews?: boolean;
-    timeoutMs?: number;
-  }
-): Promise<EmbyItem[]> {
-  const queryValue = params.anyProviderIdEquals.trim();
-  if (!queryValue) return [];
-
-  const base = normalizeServerUrl(serverUrl);
-  const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
-  const limit = params.limit ?? 15;
-  const encodedIds = encodeURIComponent(queryValue);
-  const encodedTypes = encodeURIComponent(params.includeItemTypes);
-
-  const assertSyncQueryOk = (res: Response): boolean => {
-    if (res.ok) return true;
-    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    return false;
-  };
-
-  const fetchList = async (parentId?: string): Promise<EmbyItem[]> => {
-    const parentQuery = parentId ? `&ParentId=${encodeURIComponent(parentId)}` : '';
-    const url = `${base}/emby/Users/${userId}/Items?AnyProviderIdEquals=${encodedIds}&IncludeItemTypes=${encodedTypes}&Recursive=true&Limit=${limit}${parentQuery}&Fields=${CROSS_SERVER_SYNC_FIELDS}`;
-    const res = await fetchWithTimeout(url, { method: 'GET', headers }, params.timeoutMs);
-    if (!assertSyncQueryOk(res)) return [];
-    const data = await res.json();
-    return normalizeSyncItemIds(Array.isArray(data?.Items) ? data.Items : []);
-  };
-
-  const byId = new Map<string, EmbyItem>();
-  const globalItems = await fetchList();
-  for (const it of globalItems) {
-    byId.set(it.Id, it);
-  }
-
-  if (byId.size === 0 && params.penetrateViews !== false) {
-    const views = await getCachedSearchViews(serverUrl, userId, accessToken, params.timeoutMs);
-    if (views.length > 0) {
-      const results = await Promise.allSettled(views.map((v) => fetchList(String(v.Id))));
-      let firstError: unknown = null;
-      let anyFulfilled = false;
-      for (const r of results) {
-        if (r.status === 'fulfilled') {
-          anyFulfilled = true;
-          for (const it of r.value) {
-            if (!byId.has(it.Id)) {
-              byId.set(it.Id, it);
-            }
-          }
-        } else if (!firstError) {
-          firstError = r.reason;
-        }
-      }
-      if (!anyFulfilled && firstError) {
-        throw firstError;
-      }
-    }
-  }
-
-  return Array.from(byId.values());
-}
-
-/**
- * 跨服标题兜底检索（带 ProviderIds / OriginalTitle / ProductionYear / UserData 字段并支持媒体库穿透）
- */
-export async function searchSyncCandidatesByTitle(
-  serverUrl: string,
-  userId: string,
-  accessToken: string,
-  params: {
-    keyword: string;
-    includeItemTypes: 'Series' | 'Movie';
-    limit?: number;
-    timeoutMs?: number;
-  }
-): Promise<EmbyItem[]> {
-  const cleanTerm = params.keyword.trim();
-  if (!cleanTerm) return [];
-
-  const base = normalizeServerUrl(serverUrl);
-  const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
-  const limit = params.limit ?? 20;
-  const encodedTerm = encodeURIComponent(cleanTerm);
-
-  const assertSyncQueryOk = (res: Response): boolean => {
-    if (res.ok) return true;
-    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    return false;
-  };
-
-  const fetchList = async (parentId?: string): Promise<EmbyItem[]> => {
-    const parentQuery = parentId ? `&ParentId=${encodeURIComponent(parentId)}` : '';
-    const url = `${base}/emby/Users/${userId}/Items?SearchTerm=${encodedTerm}&IncludeItemTypes=${params.includeItemTypes}&Recursive=true&Limit=${limit}${parentQuery}&Fields=${CROSS_SERVER_SYNC_FIELDS}`;
-    const res = await fetchWithTimeout(url, { method: 'GET', headers }, params.timeoutMs);
-    if (!assertSyncQueryOk(res)) return [];
-    const data = await res.json();
-    return normalizeSyncItemIds(Array.isArray(data?.Items) ? data.Items : []);
-  };
-
-  const byId = new Map<string, EmbyItem>();
-  const globalItems = await fetchList();
-  for (const it of globalItems) {
-    byId.set(it.Id, it);
-  }
-
-  if (byId.size === 0) {
-    const views = await getCachedSearchViews(serverUrl, userId, accessToken, params.timeoutMs);
-    if (views.length > 0) {
-      const results = await Promise.allSettled(views.map((v) => fetchList(String(v.Id))));
-      let firstError: unknown = null;
-      let anyFulfilled = false;
-      for (const r of results) {
-        if (r.status === 'fulfilled') {
-          anyFulfilled = true;
-          for (const it of r.value) {
-            if (!byId.has(it.Id)) {
-              byId.set(it.Id, it);
-            }
-          }
-        } else if (!firstError) {
-          firstError = r.reason;
-        }
-      }
-      if (!anyFulfilled && firstError) {
-        throw firstError;
-      }
-    }
-  }
-
-  return Array.from(byId.values());
-}
-
-/**
- * 跨服拉取剧集指定季（或全剧）分集列表用于同集对齐与整季缓存预热
- */
-export async function getSeriesEpisodesForSync(
-  serverUrl: string,
-  userId: string,
-  seriesId: string,
-  accessToken: string,
-  options?: { seasonNumber?: number; timeoutMs?: number }
-): Promise<EmbyItem[]> {
-  const base = normalizeServerUrl(serverUrl);
-  const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
-
-  const assertSyncQueryOk = (res: Response): boolean => {
-    if (res.ok) return true;
-    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    return false;
-  };
-
-  const fetchEpisodes = async (seasonId?: string): Promise<EmbyItem[]> => {
-    const seasonQuery = seasonId ? `&SeasonId=${encodeURIComponent(seasonId)}` : '';
-    const url = `${base}/emby/Shows/${encodeURIComponent(seriesId)}/Episodes?UserId=${userId}${seasonQuery}&Fields=${CROSS_SERVER_SYNC_FIELDS}`;
-    const res = await fetchWithTimeout(url, { method: 'GET', headers }, options?.timeoutMs);
-    if (!assertSyncQueryOk(res)) return [];
-    const data = await res.json();
-    return normalizeSyncItemIds(Array.isArray(data?.Items) ? data.Items : []);
-  };
-
-  if (options?.seasonNumber !== undefined && Number.isFinite(options.seasonNumber)) {
-    const seasonsUrl = `${base}/emby/Shows/${encodeURIComponent(seriesId)}/Seasons?UserId=${userId}`;
-    const seasonsRes = await fetchWithTimeout(
-      seasonsUrl,
-      { method: 'GET', headers },
-      options.timeoutMs
-    );
-    if (assertSyncQueryOk(seasonsRes)) {
-      const seasonsData = await seasonsRes.json();
-      const seasons: EmbyItem[] = Array.isArray(seasonsData?.Items) ? seasonsData.Items : [];
-      const matchedSeasons = seasons.filter(
-        (s) => s.IndexNumber === options.seasonNumber && s.Id !== undefined && s.Id !== null
-      );
-      if (matchedSeasons.length > 0) {
-        const epBatches = await Promise.allSettled(
-          matchedSeasons.map((s) => fetchEpisodes(String(s.Id)))
-        );
-        const merged: EmbyItem[] = [];
-        const seen = new Set<string>();
-        let firstError: unknown = null;
-        let anyFulfilled = false;
-        for (const batch of epBatches) {
-          if (batch.status === 'fulfilled') {
-            anyFulfilled = true;
-            for (const ep of batch.value) {
-              if (!seen.has(ep.Id)) {
-                seen.add(ep.Id);
-                merged.push(ep);
-              }
-            }
-          } else if (!firstError) {
-            firstError = batch.reason;
-          }
-        }
-        if (merged.length > 0) return merged;
-        if (!anyFulfilled && firstError) throw firstError;
-      }
-    }
-  }
-
-  return fetchEpisodes();
-}
-
-/**
- * 零播放会话写入条目 UserData（POST /emby/Users/{UserId}/Items/{ItemId}/UserData）
- * 不在服务端产生 Active Session，避免触发多设备同时播放风控
- */
-export async function updateItemUserData(
-  serverUrl: string,
-  userId: string,
-  itemId: string,
-  accessToken: string,
-  payload: {
-    playbackPositionTicks?: number;
-    played?: boolean;
-    lastPlayedDate?: string;
-  },
-  options?: { timeoutMs?: number }
-): Promise<{ ok: boolean; status: number; unsupported?: boolean; error?: string }> {
-  const base = normalizeServerUrl(serverUrl);
-  const body: Record<string, unknown> = {};
-  if (payload.playbackPositionTicks !== undefined) {
-    body.PlaybackPositionTicks = Math.max(0, Math.floor(payload.playbackPositionTicks));
-  }
-  if (payload.played !== undefined) {
-    body.Played = payload.played;
-  }
-  if (payload.lastPlayedDate) {
-    body.LastPlayedDate = payload.lastPlayedDate;
-  }
-
-  const res = await fetchWithTimeout(
-    `${base}/emby/Users/${userId}/Items/${encodeURIComponent(itemId)}/UserData`,
-    {
-      method: 'POST',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-      body: JSON.stringify(body),
-    },
-    options?.timeoutMs
-  );
-
-  if (res.ok) {
-    return { ok: true, status: res.status };
-  }
-  const unsupported = res.status === 405 || res.status === 501;
-  return {
-    ok: false,
-    status: res.status,
-    unsupported,
-    error: `HTTP ${res.status}`,
-  };
-}
-
-/**
- * 标记条目为已观看（POST /emby/Users/{UserId}/PlayedItems/{ItemId}）
- * 兼容所有历史版本 Emby / Jellyfin，且不创建在线播放会话
- */
-export async function markItemPlayed(
-  serverUrl: string,
-  userId: string,
-  itemId: string,
-  accessToken: string,
-  options?: { timeoutMs?: number }
-): Promise<{ ok: boolean; status: number; error?: string }> {
-  const base = normalizeServerUrl(serverUrl);
-  const res = await fetchWithTimeout(
-    `${base}/emby/Users/${userId}/PlayedItems/${encodeURIComponent(itemId)}`,
-    {
-      method: 'POST',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    },
-    options?.timeoutMs
-  );
-  if (res.ok) {
-    return { ok: true, status: res.status };
-  }
-  return { ok: false, status: res.status, error: `HTTP ${res.status}` };
-}
-
 export interface ViewCounts {
   movieCount?: number;
   seriesCount?: number;
@@ -2202,8 +1830,7 @@ const userViewsCache = new Map<string, { views: EmbyItem[]; fetchedAt: number }>
 async function getCachedSearchViews(
   serverUrl: string,
   userId: string,
-  accessToken: string,
-  timeoutMs?: number
+  accessToken: string
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   const cacheKey = `${base}::${userId}`;
@@ -2213,7 +1840,7 @@ async function getCachedSearchViews(
   }
 
   try {
-    const viewsRes = await getUserViews(serverUrl, userId, accessToken, { timeoutMs });
+    const viewsRes = await getUserViews(serverUrl, userId, accessToken);
     const valid = (viewsRes.Items || []).filter(
       (v) => v.CollectionType !== 'music' && v.CollectionType !== 'photos'
     );

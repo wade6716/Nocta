@@ -17,7 +17,8 @@ export type ConfigMapName =
   | 'videoLayouts'
   | 'itemOffsets'
   | 'danmakuBindings'
-  | 'skipSegments';
+  | 'skipSegments'
+  | 'watchHistory';
 
 export interface ConfigMapEntryTimestamps {
   videoLayouts?: Record<string, number>;
@@ -26,6 +27,8 @@ export interface ConfigMapEntryTimestamps {
   danmakuBindings?: Record<string, number>;
   /** 清空片头片尾（clearSkipSegment）的删除时间戳，防止多端合并复活 */
   skipSegments?: Record<string, number>;
+  /** 删除本地观影账本记录的删除时间戳，防止多端 WebDAV 合并复活 */
+  watchHistory?: Record<string, number>;
 }
 
 export interface DeletedItemTombstone {
@@ -56,6 +59,7 @@ const ALL_MAP_NAMES: ConfigMapName[] = [
   'itemOffsets',
   'danmakuBindings',
   'skipSegments',
+  'watchHistory',
 ];
 
 type MutationListener = (reason: string) => void;
@@ -145,7 +149,8 @@ export function sanitizeMapEntryTimestamps(
   for (const mapName of ALL_MAP_NAMES) {
     const source = raw[mapName];
     if (!source || typeof source !== 'object') continue;
-    const isDeleteOnlyMap = mapName === 'danmakuBindings' || mapName === 'skipSegments';
+    const isDeleteOnlyMap =
+      mapName === 'danmakuBindings' || mapName === 'skipSegments' || mapName === 'watchHistory';
     const cleanMap: Record<string, number> = {};
     for (const [entryKey, tsRaw] of Object.entries(source)) {
       const ts = sanitizeTimestamp(tsRaw);

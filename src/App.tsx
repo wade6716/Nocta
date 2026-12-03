@@ -35,9 +35,6 @@ import {
 } from './stores/useShellScrollStore';
 import { isTauriEnvironment, registerHttpResponseObserver } from './api/http';
 import { type EmbyHostCategory } from './services/embyHostCollector';
-import { isOsdOverlayWindow } from './services/configSyncMeta';
-import { flushPendingCrossServerQueue } from './services/crossServerProgressSync';
-import { usePlaybackSyncStore } from './stores/usePlaybackSyncStore';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -344,23 +341,6 @@ export const App: React.FC = () => {
       disposed = true;
       registerHttpResponseObserver(null);
       if (unlisten) unlisten();
-    };
-  }, []);
-
-  // 应用启动与网络恢复时静默补传跨 Emby 服务器离线待同步进度队列（严禁在 OSD 浮层触发）
-  useEffect(() => {
-    if (isOsdOverlayWindow()) return;
-    const triggerFlush = () => {
-      const state = usePlaybackSyncStore.getState();
-      if (state.settings.enabled && state.pendingTasks.length > 0) {
-        void flushPendingCrossServerQueue();
-      }
-    };
-    const timer = window.setTimeout(triggerFlush, 4000);
-    window.addEventListener('online', triggerFlush);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('online', triggerFlush);
     };
   }, []);
 

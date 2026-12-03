@@ -100,11 +100,14 @@ import {
   DEFAULT_SAFE_MAX_SUB_POS,
 } from '../player/subtitleStyleUtils';
 import { usePlaybackSyncStore } from '../stores/usePlaybackSyncStore';
-import { type PlaybackProgressSnapshot } from '../services/crossServerProgressMatcher';
 import {
-  applyPulledProgressToCurrentServer,
-  pullLatestProgressFromOtherServers,
-} from '../services/crossServerProgressSync';
+  evaluatePlayerResumeSuggestion,
+  extractCanonicalProviderIds,
+  extractYearFromItem,
+  findMatchingWatchRecord,
+  type PlayerResumeSuggestion,
+} from '../services/watchHistoryLedger';
+import { getOrFetchSeriesDetailForLedger } from '../services/watchHistoryRecorder';
 
 type ActivePanelType =
   | 'none'
@@ -538,164 +541,159 @@ export const PlayerPage: React.FC = () => {
     engineRef,
   });
 
-  // 跨 Emby 服务器更新进度轻提示 / 自动续播（首帧就绪后静默拉取，不阻塞起播）
+  // 本地观影账本 0ms 续播轻提示 / 自动续播（零跨服网络请求，StrictMode 与切集安全）
   const playbackSyncSettings = usePlaybackSyncStore((s) => s.settings);
-  const savedServerCount = useAuthStore((s) => s.servers.length);
-  const [crossServerSyncPrompt, setCrossServerSyncPrompt] = useState<{
+  const [ledgerResumePrompt, setLedgerResumePrompt] = useState<{
     itemId: string;
-    winner: PlaybackProgressSnapshot;
+    suggestion: PlayerResumeSuggestion;
     autoApplied?: boolean;
   } | null>(null);
-  const crossServerCheckedSessionRef = useRef<string | null>(null);
-  const crossServerPromptTimerRef = useRef<number | null>(null);
-  const crossServerMountedRef = useRef(true);
-  const crossServerServerRef = useRef(currentServer);
-  const crossServerItemRef = useRef(item);
-  const crossServerActiveSessionRef = useRef<string>('');
+  const ledgerCheckedSessionRef = useRef<string | null>(null);
+  const ledgerPromptTimerRef = useRef<number | null>(null);
+  const ledgerMountedRef = useRef(true);
+  const ledgerServerRef = useRef(currentServer);
+  const ledgerItemRef = useRef(item);
+  const ledgerDurationRef = useRef(effectiveDuration);
 
-  crossServerServerRef.current = currentServer;
-  crossServerItemRef.current = item;
-  crossServerActiveSessionRef.current =
-    currentServer?.id && item?.Id && playSessionId
-      ? `${currentServer.id}::${item.Id}::${playSessionId}`
-      : '';
+  ledgerServerRef.current = currentServer;
+  ledgerItemRef.current = item;
+  ledgerDurationRef.current = effectiveDuration;
 
   useEffect(() => {
-    crossServerMountedRef.current = true;
+    ledgerMountedRef.current = true;
     return () => {
-      crossServerMountedRef.current = false;
-      if (crossServerPromptTimerRef.current) {
-        window.clearTimeout(crossServerPromptTimerRef.current);
-        crossServerPromptTimerRef.current = null;
+      ledgerMountedRef.current = false;
+      if (ledgerPromptTimerRef.current) {
+        window.clearTimeout(ledgerPromptTimerRef.current);
+        ledgerPromptTimerRef.current = null;
       }
     };
   }, []);
 
   useEffect(() => {
-    setCrossServerSyncPrompt(null);
-    if (crossServerPromptTimerRef.current) {
-      window.clearTimeout(crossServerPromptTimerRef.current);
-      crossServerPromptTimerRef.current = null;
+    setLedgerResumePrompt(null);
+    if (ledgerPromptTimerRef.current) {
+      window.clearTimeout(ledgerPromptTimerRef.current);
+      ledgerPromptTimerRef.current = null;
     }
   }, [item?.Id, playSessionId]);
 
-  const currentServerIdForSync = currentServer?.id;
-  const currentItemIdForSync = item?.Id;
-  const hasVideoErrorForSync = Boolean(videoError);
+  const ledgerServerId = currentServer?.id;
+  const ledgerItemId = item?.Id;
+  const ledgerHasError = Boolean(videoError);
 
   useEffect(() => {
     if (
       isLoadingVideo ||
-      hasVideoErrorForSync ||
-      !currentServerIdForSync ||
-      !currentItemIdForSync ||
+      ledgerHasError ||
+      !ledgerServerId ||
+      !ledgerItemId ||
       !playSessionId ||
       !playbackSyncSettings.enabled ||
-      playbackSyncSettings.pullMode === 'off' ||
-      savedServerCount < 2
+      playbackSyncSettings.promptMode === 'off'
     ) {
       return;
     }
 
-    const liveServer = crossServerServerRef.current;
-    const liveItem = crossServerItemRef.current;
+    const liveServer = ledgerServerRef.current;
+    const liveItem = ledgerItemRef.current;
     if (!liveServer || !liveItem) return;
+    if (liveItem.Type !== 'Episode' && liveItem.Type !== 'Movie') return;
+    if (liveItem.Type === 'Episode' && !playbackSyncSettings.syncEpisodes) return;
+    if (liveItem.Type === 'Movie' && !playbackSyncSettings.syncMovies) return;
 
-    const sessionTag = `${currentServerIdForSync}::${currentItemIdForSync}::${playSessionId}`;
-    if (crossServerCheckedSessionRef.current === sessionTag) return;
+    const sessionTag = `${ledgerServerId}::${ledgerItemId}::${playSessionId}`;
+    if (ledgerCheckedSessionRef.current === sessionTag) return;
 
     let cancelled = false;
-    void pullLatestProgressFromOtherServers(liveServer, liveItem, {
-      timeoutMs: 2200,
-    }).then(async (result) => {
-      if (cancelled || !crossServerMountedRef.current) return;
-      crossServerCheckedSessionRef.current = sessionTag;
-      if (!result?.resolution.hasNewerRemote) return;
-      const winner = result.resolution.winner;
+    const resolveAndEvaluate = async () => {
+      const parentSeries =
+        liveItem.Type === 'Episode' && liveItem.SeriesId
+          ? await getOrFetchSeriesDetailForLedger(liveServer, liveItem.SeriesId)
+          : null;
+      if (cancelled || !ledgerMountedRef.current) return;
+      ledgerCheckedSessionRef.current = sessionTag;
+
+      const records = usePlaybackSyncStore.getState().records;
+      const entity = liveItem.Type === 'Episode' ? parentSeries : liveItem;
+      const matched = findMatchingWatchRecord(records, {
+        mediaKind: liveItem.Type === 'Episode' ? 'Episode' : 'Movie',
+        providerIds: extractCanonicalProviderIds(entity?.ProviderIds),
+        title: entity?.Name || (liveItem.Type === 'Episode' ? liveItem.SeriesName : liveItem.Name),
+        originalTitle: entity?.OriginalTitle,
+        productionYear: extractYearFromItem(entity) ?? extractYearFromItem(liveItem),
+      });
+      if (!matched) return;
+
       const liveSec = Math.max(lastValidTimeRef.current || 0, initialTimeRef.current || 0);
+      const suggestion = evaluatePlayerResumeSuggestion({
+        record: matched,
+        currentItem: liveItem,
+        liveSeconds: liveSec,
+        liveDurationSeconds: ledgerDurationRef.current,
+      });
+      if (!suggestion) return;
 
-      // 若当前播放位置已接近目标进度（例如刚从详情页「同步并续播」进入），不再重复打扰
-      if (!winner.played && Math.abs(liveSec - winner.positionSeconds) < 15) {
-        return;
-      }
-
-      if (
-        playbackSyncSettings.pullMode === 'auto' &&
-        !winner.played &&
-        winner.positionSeconds > liveSec + 15
-      ) {
-        const applied = await applyPulledProgressToCurrentServer(liveServer, liveItem, winner);
-        if (
-          cancelled ||
-          !crossServerMountedRef.current ||
-          crossServerActiveSessionRef.current !== sessionTag
-        ) {
-          return;
-        }
-        seekRef.current(applied.effectiveSeconds);
-        setCrossServerSyncPrompt({
+      if (playbackSyncSettings.promptMode === 'auto') {
+        seekRef.current(suggestion.resumeSeconds);
+        setLedgerResumePrompt({
           itemId: liveItem.Id,
-          winner: { ...winner, positionSeconds: applied.effectiveSeconds },
+          suggestion,
           autoApplied: true,
         });
-        if (crossServerPromptTimerRef.current) {
-          window.clearTimeout(crossServerPromptTimerRef.current);
+        if (ledgerPromptTimerRef.current) {
+          window.clearTimeout(ledgerPromptTimerRef.current);
         }
-        crossServerPromptTimerRef.current = window.setTimeout(() => {
-          setCrossServerSyncPrompt(null);
+        ledgerPromptTimerRef.current = window.setTimeout(() => {
+          ledgerPromptTimerRef.current = null;
+          setLedgerResumePrompt(null);
         }, 5000);
         return;
       }
 
-      setCrossServerSyncPrompt({
+      setLedgerResumePrompt({
         itemId: liveItem.Id,
-        winner,
+        suggestion,
         autoApplied: false,
       });
-      if (crossServerPromptTimerRef.current) {
-        window.clearTimeout(crossServerPromptTimerRef.current);
+      if (ledgerPromptTimerRef.current) {
+        window.clearTimeout(ledgerPromptTimerRef.current);
       }
-      crossServerPromptTimerRef.current = window.setTimeout(() => {
-        setCrossServerSyncPrompt(null);
+      ledgerPromptTimerRef.current = window.setTimeout(() => {
+        ledgerPromptTimerRef.current = null;
+        setLedgerResumePrompt(null);
       }, 12000);
-    });
+    };
+
+    void resolveAndEvaluate();
 
     return () => {
       cancelled = true;
     };
   }, [
     isLoadingVideo,
-    hasVideoErrorForSync,
-    currentServerIdForSync,
-    currentItemIdForSync,
+    ledgerHasError,
+    ledgerServerId,
+    ledgerItemId,
     playSessionId,
     playbackSyncSettings.enabled,
-    playbackSyncSettings.pullMode,
-    savedServerCount,
+    playbackSyncSettings.promptMode,
+    playbackSyncSettings.syncEpisodes,
+    playbackSyncSettings.syncMovies,
   ]);
 
-  const handleApplyPlayerCrossServerPrompt = useCallback(async () => {
-    const liveServer = crossServerServerRef.current;
-    const liveItem = crossServerItemRef.current;
-    if (!liveServer || !liveItem || !crossServerSyncPrompt) return;
-    const capturedSession = crossServerActiveSessionRef.current;
-    const { winner } = crossServerSyncPrompt;
-    setCrossServerSyncPrompt(null);
-    if (crossServerPromptTimerRef.current) {
-      window.clearTimeout(crossServerPromptTimerRef.current);
-      crossServerPromptTimerRef.current = null;
+  const handleApplyLedgerResume = useCallback(() => {
+    if (!ledgerResumePrompt) return;
+    const targetSec = ledgerResumePrompt.suggestion.resumeSeconds;
+    setLedgerResumePrompt(null);
+    if (ledgerPromptTimerRef.current) {
+      window.clearTimeout(ledgerPromptTimerRef.current);
+      ledgerPromptTimerRef.current = null;
     }
-    const applied = await applyPulledProgressToCurrentServer(liveServer, liveItem, winner);
-    if (
-      !crossServerMountedRef.current ||
-      crossServerActiveSessionRef.current !== capturedSession
-    ) {
-      return;
+    if (targetSec > 0) {
+      seekRef.current(targetSec);
     }
-    if (!applied.completed && applied.effectiveSeconds > 0) {
-      seekRef.current(applied.effectiveSeconds);
-    }
-  }, [crossServerSyncPrompt]);
+  }, [ledgerResumePrompt]);
 
   // 领域 Hook 3：片头/片尾跳过控制与倒计时
   const {
@@ -4835,48 +4833,41 @@ export const PlayerPage: React.FC = () => {
 
       <SkipNoticeToast message={osdOverlayActive ? null : skipNotice} />
 
-      {/* 跨服更新进度轻量提示条（遵循 Windows 透明 WebView2 高不透明底无大阴影规范） */}
+      {/* 本地观影账本续播轻量提示条（遵循 Windows 透明 WebView2 高不透明底无大阴影规范） */}
       {!osdOverlayActive &&
-        crossServerSyncPrompt &&
-        crossServerSyncPrompt.itemId === item?.Id && (
+        ledgerResumePrompt &&
+        ledgerResumePrompt.itemId === item?.Id && (
           <div className="fixed bottom-24 left-6 z-40 max-w-md bg-[#0B0E17]/95 border border-white/15 text-white text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2">
             <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <div className="min-w-0 leading-snug">
-              {crossServerSyncPrompt.autoApplied ? (
+              {ledgerResumePrompt.autoApplied ? (
                 <span className="text-white/90">
-                  已从「{crossServerSyncPrompt.winner.serverName}」续播至{' '}
+                  已按「{ledgerResumePrompt.suggestion.record.sourceServerName}」进度续播至{' '}
                   <strong className="font-mono text-white">
-                    {formatTime(crossServerSyncPrompt.winner.positionSeconds)}
+                    {formatTime(ledgerResumePrompt.suggestion.resumeSeconds)}
                   </strong>
                 </span>
               ) : (
                 <span className="text-white/90">
-                  「{crossServerSyncPrompt.winner.serverName}」
-                  {crossServerSyncPrompt.winner.played ? (
-                    <strong className="text-white mx-0.5">已标记看完</strong>
-                  ) : (
-                    <>
-                      看到{' '}
-                      <strong className="font-mono text-white mx-0.5">
-                        {formatTime(crossServerSyncPrompt.winner.positionSeconds)}
-                      </strong>
-                    </>
-                  )}
+                  上次在「{ledgerResumePrompt.suggestion.record.sourceServerName}」看到{' '}
+                  <strong className="font-mono text-white mx-0.5">
+                    {formatTime(ledgerResumePrompt.suggestion.resumeSeconds)}
+                  </strong>
                 </span>
               )}
             </div>
-            {!crossServerSyncPrompt.autoApplied && (
+            {!ledgerResumePrompt.autoApplied && (
               <button
                 type="button"
-                onClick={() => void handleApplyPlayerCrossServerPrompt()}
+                onClick={handleApplyLedgerResume}
                 className="px-2.5 py-1 rounded-lg bg-white text-[#1D1D1F] hover:bg-white/90 font-semibold transition cursor-pointer shrink-0"
               >
-                {crossServerSyncPrompt.winner.played ? '同步已看' : '跳至进度'}
+                跳至进度
               </button>
             )}
             <button
               type="button"
-              onClick={() => setCrossServerSyncPrompt(null)}
+              onClick={() => setLedgerResumePrompt(null)}
               title="忽略"
               className="p-1 rounded-md text-white/60 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
             >

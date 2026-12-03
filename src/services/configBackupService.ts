@@ -13,6 +13,7 @@ import {
   getMapEntryTimestampsSnapshot,
   getSectionTimestampsSnapshot,
   getTombstonesSnapshot,
+  notifyLocalConfigMutated,
   replaceSyncMetaSnapshots,
   runWithSyncApplySuppression,
 } from './configSyncMeta';
@@ -94,8 +95,16 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
 
   const embyHostsState = useEmbyHostsStore.getState();
   const playbackSyncState = usePlaybackSyncStore.getState();
+  const includeWatchHistory = playbackSyncState.settings.syncViaCloud !== false;
   const sectionUpdatedAt = getSectionTimestampsSnapshot();
-  const mapEntryUpdatedAt = getMapEntryTimestampsSnapshot();
+  const rawMapEntryUpdatedAt = getMapEntryTimestampsSnapshot();
+  const mapEntryUpdatedAt = includeWatchHistory
+    ? rawMapEntryUpdatedAt
+    : (() => {
+        const cloned = { ...rawMapEntryUpdatedAt };
+        delete cloned.watchHistory;
+        return cloned;
+      })();
   const tombstones = getTombstonesSnapshot();
 
   return {
@@ -115,10 +124,8 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
     playerPreferences: { ...playerState.playerPreferences },
     embyCollectedHosts: embyHostsState.exportHostsByServerKey(servers),
     embyHostCollectorSettings: { ...embyHostsState.settings },
-    playbackSyncSettings: {
-      ...playbackSyncState.settings,
-      serverModes: { ...playbackSyncState.settings.serverModes },
-    },
+    playbackSyncSettings: { ...playbackSyncState.settings },
+    ...(includeWatchHistory ? { watchHistoryLedger: { ...playbackSyncState.records } } : {}),
     ...(!includeSecrets ? { secretsRedacted: true } : {}),
     ...(Object.keys(sectionUpdatedAt).length > 0 ? { sectionUpdatedAt } : {}),
     ...(Object.keys(mapEntryUpdatedAt).length > 0 ? { mapEntryUpdatedAt } : {}),
@@ -222,6 +229,12 @@ function applyResolvedSnapshotToStores(
   const danmuStore = useDanmuStore.getState();
   const playerStore = usePlayerStore.getState();
 
+  const prevPlaybackSync = usePlaybackSyncStore.getState();
+  const prevSyncViaCloud = prevPlaybackSync.settings.syncViaCloud !== false;
+  const prevLocalRecordCount = Object.keys(prevPlaybackSync.records).length;
+  const prevLocalWatchHistoryTs = getMapEntryTimestampsSnapshot().watchHistory;
+  let shouldNotifyWatchLedgerUpload = false;
+
   runWithSyncApplySuppression(() => {
     // 1. 恢复 Emby 服务器（已通过 mergeConfigData 或 replace 模式得到权威列表，单次写入避免二次合并复活）
     if (Array.isArray(resolved.servers)) {
@@ -239,9 +252,26 @@ function applyResolvedSnapshotToStores(
         .importHostsByServerKey(resolved.embyCollectedHosts, latestServers, 'replace');
     }
 
-    // 1.6 恢复跨服播放进度同步设置
+    // 1.6 恢复跨服本地观影进度同步设置与观影进度账本
     if (resolved.playbackSyncSettings) {
       usePlaybackSyncStore.getState().replaceSettings(resolved.playbackSyncSettings);
+    }
+    const nextSyncViaCloud = usePlaybackSyncStore.getState().settings.syncViaCloud !== false;
+    if (nextSyncViaCloud) {
+      if (!prevSyncViaCloud && prevLocalRecordCount > 0) {
+        // 由关闭云同步切换为开启时，必须合并保留本机离线期间积累的观影记录，绝不直接清空覆盖
+        usePlaybackSyncStore
+          .getState()
+          .importRecords(resolved.watchHistoryLedger || {}, 'merge');
+        shouldNotifyWatchLedgerUpload = true;
+      } else if (
+        resolved.watchHistoryLedger !== undefined ||
+        resolved.mapEntryUpdatedAt?.watchHistory
+      ) {
+        usePlaybackSyncStore
+          .getState()
+          .importRecords(resolved.watchHistoryLedger || {}, 'replace');
+      }
     }
 
     // 2. 恢复代理与流媒体测速设置
@@ -273,12 +303,24 @@ function applyResolvedSnapshotToStores(
     );
 
     // 5. 同步落盘合并后的分节时间戳、字典条目时间戳与删除墓碑
+    const nextMapEntryUpdatedAt = { ...(resolved.mapEntryUpdatedAt ?? {}) };
+    if (!nextSyncViaCloud) {
+      if (prevLocalWatchHistoryTs && Object.keys(prevLocalWatchHistoryTs).length > 0) {
+        nextMapEntryUpdatedAt.watchHistory = prevLocalWatchHistoryTs;
+      } else {
+        delete nextMapEntryUpdatedAt.watchHistory;
+      }
+    }
     replaceSyncMetaSnapshots({
       sectionUpdatedAt: resolved.sectionUpdatedAt ?? {},
-      mapEntryUpdatedAt: resolved.mapEntryUpdatedAt ?? {},
+      mapEntryUpdatedAt: nextMapEntryUpdatedAt,
       tombstones: resolved.tombstones ?? {},
     });
   });
+
+  if (shouldNotifyWatchLedgerUpload) {
+    notifyLocalConfigMutated('watch_history_ledger');
+  }
 
   // 按需清除媒体库缓存以触发当前服务器更新
   if (shouldClearMediaCache) {

@@ -1,120 +1,54 @@
 // src/stores/usePlaybackSyncStore.ts
-// 跨 Emby 服务器播放进度同步状态 Store（零循环依赖：不导入 useAuthStore；严格拦截 ?osd=1 浮层写盘）
+// 本地通用观影进度账本与同步配置 Store（零循环依赖：不导入 useAuthStore；严格拦截 ?osd=1 浮层写盘）
 
 import { create } from 'zustand';
 import {
   DEFAULT_PLAYBACK_SYNC_SETTINGS,
+  MAX_WATCH_LEDGER_RECORDS,
+  collectCanonicalRecordKeys,
+  collectCanonicalTombstoneCheckKeys,
+  mergeWatchHistoryLedgers,
   normalizePlaybackSyncSettings,
-  type CrossServerSyncMode,
+  pruneWatchLedger,
+  sanitizeWatchRecord,
+  upsertWatchRecordInLedger,
+  type CanonicalWatchRecord,
   type PlaybackSyncSettings,
-  type SourceMediaIdentity,
-} from '../services/crossServerProgressMatcher';
+} from '../services/watchHistoryLedger';
 import {
+  clearConfigMapEntry,
   isOsdOverlayWindow,
   notifyLocalConfigMutated,
+  touchConfigMapEntry,
   touchConfigSection,
 } from '../services/configSyncMeta';
 
-export type CrossServerMatchMethod =
-  | 'cache'
-  | 'provider_id'
-  | 'series_provider_id'
-  | 'title_year';
-
-export interface CachedCrossServerMapping {
-  targetItemIds: string[];
-  matchedBy: CrossServerMatchMethod;
-  updatedAt: number;
-}
-
-export interface ServerWriteCapability {
-  userDataApiSupported: boolean;
-  checkedAt: number;
-}
-
-export interface PendingCrossServerSyncTask {
-  id: string;
-  sourceServerKey: string;
-  sourceServerName: string;
-  targetServerKey: string;
-  targetServerName: string;
-  sourceIdentity: SourceMediaIdentity;
-  positionSeconds: number;
-  durationSeconds?: number;
-  completed: boolean;
-  timestampMs: number;
-  attempts: number;
-  lastError?: string;
-}
-
-export interface CrossServerSyncLogEntry {
-  id: string;
-  at: number;
-  direction: 'push' | 'pull';
-  mediaTitle: string;
-  episodeTag?: string;
-  sourceServerName: string;
-  targetServerName: string;
-  positionSeconds: number;
-  completed: boolean;
-  matchedBy?: CrossServerMatchMethod;
-  status: 'success' | 'skipped' | 'queued' | 'failed';
-  detail?: string;
-}
-
-interface PersistedRuntimeState {
-  itemMappings: Record<string, CachedCrossServerMapping>;
-  serverCapabilities: Record<string, ServerWriteCapability>;
-  pendingTasks: PendingCrossServerSyncTask[];
-  recentLogs: CrossServerSyncLogEntry[];
-}
-
 interface PlaybackSyncStoreState {
   settings: PlaybackSyncSettings;
-  itemMappings: Record<string, CachedCrossServerMapping>;
-  serverCapabilities: Record<string, ServerWriteCapability>;
-  pendingTasks: PendingCrossServerSyncTask[];
-  recentLogs: CrossServerSyncLogEntry[];
-  isFlushingQueue: boolean;
+  /** 按规范媒体键索引的本地观影进度账本（单剧/单片一条最新记录，最多 500 条） */
+  records: Record<string, CanonicalWatchRecord>;
 
-  // User-facing settings mutations (trigger config sync meta)
+  // 配置变更（触发配置同步元数据）
   setEnabled: (enabled: boolean) => void;
-  setServerMode: (serverKey: string, mode: CrossServerSyncMode) => void;
   updateSettings: (partial: Partial<PlaybackSyncSettings>) => void;
   replaceSettings: (settings: PlaybackSyncSettings) => void;
 
-  // Runtime cache & telemetry mutations (local only, never trigger cloud config sync)
-  getMapping: (cacheKey: string) => CachedCrossServerMapping | null;
-  setMapping: (cacheKey: string, mapping: Omit<CachedCrossServerMapping, 'updatedAt'>) => void;
-  setMappingsBatch: (
-    entries: Array<{ key: string; targetItemIds: string[]; matchedBy: CrossServerMatchMethod }>
+  // 观影进度账本变更
+  upsertRecord: (
+    record: CanonicalWatchRecord,
+    options?: { triggerCloudSync?: boolean }
   ) => void;
-  deleteMapping: (cacheKey: string) => void;
-  clearAllMappings: () => void;
-
-  setServerCapability: (serverKey: string, userDataApiSupported: boolean) => void;
-  upsertPendingTask: (task: PendingCrossServerSyncTask) => void;
-  removePendingTask: (taskId: string) => void;
-  removePendingTasksForPair: (
-    sourceServerKey: string,
-    targetServerKey: string,
-    sourceItemId: string,
-    upToTimestampMs: number
+  removeRecord: (key: string) => void;
+  clearAllRecords: () => void;
+  importRecords: (
+    records: Record<string, CanonicalWatchRecord>,
+    mode?: 'replace' | 'merge'
   ) => void;
-  clearPendingTasks: () => void;
-  setFlushingQueue: (flushing: boolean) => void;
-
-  appendLog: (entry: Omit<CrossServerSyncLogEntry, 'id' | 'at'> & { at?: number }) => void;
-  clearLogs: () => void;
 }
 
-const SETTINGS_STORAGE_KEY = 'nocta_playback_sync_settings_v1';
-const RUNTIME_STORAGE_KEY = 'nocta_playback_sync_runtime_v1';
-const MAPPING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_MAPPINGS = 2000;
-const PENDING_TTL_MS = 72 * 60 * 60 * 1000;
-const MAX_PENDING_TASKS = 50;
-const MAX_LOGS = 50;
+const SETTINGS_STORAGE_KEY = 'nocta_playback_sync_settings_v2';
+const LEGACY_SETTINGS_KEY = 'nocta_playback_sync_settings_v1';
+const LEDGER_STORAGE_KEY = 'nocta_watch_history_ledger_v1';
 
 function hasLocalStorage(): boolean {
   try {
@@ -126,74 +60,36 @@ function hasLocalStorage(): boolean {
 
 function loadInitialSettings(): PlaybackSyncSettings {
   if (!hasLocalStorage()) {
-    return normalizePlaybackSyncSettings(DEFAULT_PLAYBACK_SYNC_SETTINGS);
+    return { ...DEFAULT_PLAYBACK_SYNC_SETTINGS };
   }
   try {
-    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return normalizePlaybackSyncSettings(DEFAULT_PLAYBACK_SYNC_SETTINGS);
+    const raw =
+      window.localStorage.getItem(SETTINGS_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_PLAYBACK_SYNC_SETTINGS };
     return normalizePlaybackSyncSettings(JSON.parse(raw));
   } catch {
-    return normalizePlaybackSyncSettings(DEFAULT_PLAYBACK_SYNC_SETTINGS);
+    return { ...DEFAULT_PLAYBACK_SYNC_SETTINGS };
   }
 }
 
-function loadInitialRuntime(): PersistedRuntimeState {
-  const empty: PersistedRuntimeState = {
-    itemMappings: {},
-    serverCapabilities: {},
-    pendingTasks: [],
-    recentLogs: [],
-  };
-  if (!hasLocalStorage()) return empty;
+function loadInitialRecords(): Record<string, CanonicalWatchRecord> {
+  if (!hasLocalStorage()) return {};
   try {
-    const raw = window.localStorage.getItem(RUNTIME_STORAGE_KEY);
-    if (!raw) return empty;
-    const parsed = JSON.parse(raw) as Partial<PersistedRuntimeState>;
-    const now = Date.now();
-
-    const itemMappings: Record<string, CachedCrossServerMapping> = {};
-    if (parsed.itemMappings && typeof parsed.itemMappings === 'object') {
-      for (const [k, v] of Object.entries(parsed.itemMappings)) {
-        if (
-          v &&
-          Array.isArray(v.targetItemIds) &&
-          v.targetItemIds.length > 0 &&
-          typeof v.updatedAt === 'number' &&
-          now - v.updatedAt < MAPPING_TTL_MS
-        ) {
-          itemMappings[k] = v;
-        }
+    const raw = window.localStorage.getItem(LEDGER_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, CanonicalWatchRecord> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const rec = sanitizeWatchRecord(v, k, 0);
+      if (rec) {
+        clean[rec.key] = rec;
       }
     }
-
-    const serverCapabilities: Record<string, ServerWriteCapability> = {};
-    if (parsed.serverCapabilities && typeof parsed.serverCapabilities === 'object') {
-      for (const [k, v] of Object.entries(parsed.serverCapabilities)) {
-        if (v && typeof v.userDataApiSupported === 'boolean' && typeof v.checkedAt === 'number') {
-          serverCapabilities[k] = v;
-        }
-      }
-    }
-
-    const pendingTasks = Array.isArray(parsed.pendingTasks)
-      ? parsed.pendingTasks
-          .filter(
-            (t) =>
-              t &&
-              typeof t.id === 'string' &&
-              typeof t.timestampMs === 'number' &&
-              now - t.timestampMs < PENDING_TTL_MS
-          )
-          .slice(0, MAX_PENDING_TASKS)
-      : [];
-
-    const recentLogs = Array.isArray(parsed.recentLogs)
-      ? parsed.recentLogs.slice(0, MAX_LOGS)
-      : [];
-
-    return { itemMappings, serverCapabilities, pendingTasks, recentLogs };
+    return pruneWatchLedger(clean, MAX_WATCH_LEDGER_RECORDS);
   } catch {
-    return empty;
+    return {};
   }
 }
 
@@ -206,49 +102,18 @@ function persistSettings(settings: PlaybackSyncSettings): void {
   }
 }
 
-let runtimePersistTimer: ReturnType<typeof setTimeout> | null = null;
-
-function schedulePersistRuntime(getState: () => PlaybackSyncStoreState): void {
+function persistRecordsImmediate(records: Record<string, CanonicalWatchRecord>): void {
   if (!hasLocalStorage() || isOsdOverlayWindow()) return;
-  if (runtimePersistTimer) return;
-  runtimePersistTimer = setTimeout(() => {
-    runtimePersistTimer = null;
-    try {
-      const s = getState();
-      const payload: PersistedRuntimeState = {
-        itemMappings: s.itemMappings,
-        serverCapabilities: s.serverCapabilities,
-        pendingTasks: s.pendingTasks,
-        recentLogs: s.recentLogs,
-      };
-      window.localStorage.setItem(RUNTIME_STORAGE_KEY, JSON.stringify(payload));
-    } catch (e) {
-      console.warn('[usePlaybackSyncStore] 写入运行态缓存失败:', e);
-    }
-  }, 400);
-}
-
-function pruneMappings(
-  map: Record<string, CachedCrossServerMapping>,
-  now: number
-): Record<string, CachedCrossServerMapping> {
-  const entries = Object.entries(map).filter(([, v]) => now - v.updatedAt < MAPPING_TTL_MS);
-  if (entries.length <= MAX_MAPPINGS) {
-    return Object.fromEntries(entries);
+  try {
+    window.localStorage.setItem(LEDGER_STORAGE_KEY, JSON.stringify(records));
+  } catch (e) {
+    console.warn('[usePlaybackSyncStore] 写入观影进度账本失败:', e);
   }
-  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-  return Object.fromEntries(entries.slice(0, MAX_MAPPINGS));
 }
-
-const initialRuntime = loadInitialRuntime();
 
 export const usePlaybackSyncStore = create<PlaybackSyncStoreState>((set, get) => ({
   settings: loadInitialSettings(),
-  itemMappings: initialRuntime.itemMappings,
-  serverCapabilities: initialRuntime.serverCapabilities,
-  pendingTasks: initialRuntime.pendingTasks,
-  recentLogs: initialRuntime.recentLogs,
-  isFlushingQueue: false,
+  records: loadInitialRecords(),
 
   setEnabled: (enabled) => {
     const prev = get().settings;
@@ -260,33 +125,9 @@ export const usePlaybackSyncStore = create<PlaybackSyncStoreState>((set, get) =>
     notifyLocalConfigMutated('playback_sync_settings');
   },
 
-  setServerMode: (serverKey, mode) => {
-    const cleanKey = serverKey.trim().toLowerCase();
-    if (!cleanKey) return;
-    const prev = get().settings;
-    const next = normalizePlaybackSyncSettings({
-      ...prev,
-      serverModes: {
-        ...prev.serverModes,
-        [cleanKey]: mode,
-      },
-    });
-    if (JSON.stringify(prev) === JSON.stringify(next)) return;
-    set({ settings: next });
-    persistSettings(next);
-    touchConfigSection('playbackSyncSettings');
-    notifyLocalConfigMutated('playback_sync_settings');
-  },
-
   updateSettings: (partial) => {
     const prev = get().settings;
-    const next = normalizePlaybackSyncSettings({
-      ...prev,
-      ...partial,
-      serverModes: partial.serverModes
-        ? { ...prev.serverModes, ...partial.serverModes }
-        : prev.serverModes,
-    });
+    const next = normalizePlaybackSyncSettings({ ...prev, ...partial });
     if (JSON.stringify(prev) === JSON.stringify(next)) return;
     set({ settings: next });
     persistSettings(next);
@@ -302,139 +143,86 @@ export const usePlaybackSyncStore = create<PlaybackSyncStoreState>((set, get) =>
     notifyLocalConfigMutated('playback_sync_settings');
   },
 
-  getMapping: (cacheKey) => {
-    const entry = get().itemMappings[cacheKey];
-    if (!entry) return null;
-    if (Date.now() - entry.updatedAt >= MAPPING_TTL_MS) {
-      return null;
+  upsertRecord: (record, options) => {
+    if (isOsdOverlayWindow()) return;
+    const state = get();
+    const { next, finalKey, replacedKey } = upsertWatchRecordInLedger(
+      state.records,
+      record,
+      MAX_WATCH_LEDGER_RECORDS
+    );
+    set({ records: next });
+    persistRecordsImmediate(next);
+
+    const savedRec = next[finalKey];
+    const keysToClear = savedRec ? collectCanonicalTombstoneCheckKeys(savedRec) : [finalKey];
+    if (replacedKey) keysToClear.push(replacedKey);
+    for (const k of keysToClear) {
+      clearConfigMapEntry('watchHistory', k);
     }
-    return entry;
-  },
 
-  setMapping: (cacheKey, mapping) => {
-    if (!cacheKey || mapping.targetItemIds.length === 0) return;
-    const now = Date.now();
-    const next = pruneMappings(
-      {
-        ...get().itemMappings,
-        [cacheKey]: {
-          targetItemIds: Array.from(new Set(mapping.targetItemIds)),
-          matchedBy: mapping.matchedBy,
-          updatedAt: now,
-        },
-      },
-      now
-    );
-    set({ itemMappings: next });
-    schedulePersistRuntime(get);
-  },
-
-  setMappingsBatch: (entries) => {
-    if (entries.length === 0) return;
-    const now = Date.now();
-    const merged: Record<string, CachedCrossServerMapping> = { ...get().itemMappings };
-    for (const entry of entries) {
-      if (!entry.key || entry.targetItemIds.length === 0) continue;
-      merged[entry.key] = {
-        targetItemIds: Array.from(new Set(entry.targetItemIds)),
-        matchedBy: entry.matchedBy,
-        updatedAt: now,
-      };
+    if (options?.triggerCloudSync && state.settings.syncViaCloud) {
+      notifyLocalConfigMutated('watch_history_ledger');
     }
-    set({ itemMappings: pruneMappings(merged, now) });
-    schedulePersistRuntime(get);
   },
 
-  deleteMapping: (cacheKey) => {
-    const cur = get().itemMappings;
-    if (!(cacheKey in cur)) return;
-    const next = { ...cur };
-    delete next[cacheKey];
-    set({ itemMappings: next });
-    schedulePersistRuntime(get);
+  removeRecord: (key) => {
+    if (isOsdOverlayWindow()) return;
+    const state = get();
+    const removed = state.records[key];
+    if (!removed) return;
+    const next = { ...state.records };
+    delete next[key];
+    set({ records: next });
+    persistRecordsImmediate(next);
+
+    // 仅开启云同步时才写删除墓碑并触发云同步，防止本地关闭云同步时的清理操作误删远端记录
+    if (state.settings.syncViaCloud) {
+      const now = Date.now();
+      for (const derivedKey of collectCanonicalRecordKeys(removed)) {
+        touchConfigMapEntry('watchHistory', derivedKey, now);
+      }
+      notifyLocalConfigMutated('watch_history_ledger');
+    }
   },
 
-  clearAllMappings: () => {
-    set({ itemMappings: {} });
-    schedulePersistRuntime(get);
+  clearAllRecords: () => {
+    if (isOsdOverlayWindow()) return;
+    const state = get();
+    const allRecs = Object.values(state.records);
+    if (allRecs.length === 0) return;
+
+    set({ records: {} });
+    persistRecordsImmediate({});
+
+    if (state.settings.syncViaCloud) {
+      const now = Date.now();
+      for (const rec of allRecs) {
+        for (const derivedKey of collectCanonicalRecordKeys(rec)) {
+          touchConfigMapEntry('watchHistory', derivedKey, now);
+        }
+      }
+      notifyLocalConfigMutated('watch_history_ledger');
+    }
   },
 
-  setServerCapability: (serverKey, userDataApiSupported) => {
-    const cleanKey = serverKey.trim().toLowerCase();
-    if (!cleanKey) return;
-    set({
-      serverCapabilities: {
-        ...get().serverCapabilities,
-        [cleanKey]: {
-          userDataApiSupported,
-          checkedAt: Date.now(),
-        },
-      },
-    });
-    schedulePersistRuntime(get);
-  },
-
-  upsertPendingTask: (task) => {
-    const now = Date.now();
-    const existing = get().pendingTasks.filter(
-      (t) =>
-        now - t.timestampMs < PENDING_TTL_MS &&
-        !(
-          t.targetServerKey === task.targetServerKey &&
-          t.sourceServerKey === task.sourceServerKey &&
-          t.sourceIdentity.itemId === task.sourceIdentity.itemId
-        )
-    );
-    const next = [task, ...existing].slice(0, MAX_PENDING_TASKS);
-    set({ pendingTasks: next });
-    schedulePersistRuntime(get);
-  },
-
-  removePendingTask: (taskId) => {
-    const next = get().pendingTasks.filter((t) => t.id !== taskId);
-    set({ pendingTasks: next });
-    schedulePersistRuntime(get);
-  },
-
-  removePendingTasksForPair: (sourceServerKey, targetServerKey, sourceItemId, upToTimestampMs) => {
-    const cur = get().pendingTasks;
-    const next = cur.filter(
-      (t) =>
-        !(
-          t.sourceServerKey === sourceServerKey &&
-          t.targetServerKey === targetServerKey &&
-          t.sourceIdentity.itemId === sourceItemId &&
-          t.timestampMs <= upToTimestampMs
-        )
-    );
-    if (next.length === cur.length) return;
-    set({ pendingTasks: next });
-    schedulePersistRuntime(get);
-  },
-
-  clearPendingTasks: () => {
-    set({ pendingTasks: [] });
-    schedulePersistRuntime(get);
-  },
-
-  setFlushingQueue: (flushing) => {
-    set({ isFlushingQueue: flushing });
-  },
-
-  appendLog: (entry) => {
-    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const record: CrossServerSyncLogEntry = {
-      ...entry,
-      id,
-      at: entry.at ?? Date.now(),
-    };
-    const next = [record, ...get().recentLogs].slice(0, MAX_LOGS);
-    set({ recentLogs: next });
-    schedulePersistRuntime(get);
-  },
-
-  clearLogs: () => {
-    set({ recentLogs: [] });
-    schedulePersistRuntime(get);
+  importRecords: (incoming, mode = 'replace') => {
+    if (isOsdOverlayWindow()) return;
+    let next: Record<string, CanonicalWatchRecord>;
+    if (mode === 'merge') {
+      next = mergeWatchHistoryLedgers({
+        localRecords: get().records,
+        remoteRecords: incoming,
+        maxRecords: MAX_WATCH_LEDGER_RECORDS,
+      }).merged;
+    } else {
+      next = mergeWatchHistoryLedgers({
+        localRecords: undefined,
+        remoteRecords: incoming,
+        maxRecords: MAX_WATCH_LEDGER_RECORDS,
+      }).merged;
+    }
+    set({ records: next });
+    persistRecordsImmediate(next);
   },
 }));

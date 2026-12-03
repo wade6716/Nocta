@@ -43,8 +43,8 @@ import {
 } from '../api/http';
 import {
   computeStreamPosSpeed,
+  resolveMpvSeekMode,
   shouldExitInitialLoading,
-  shouldUseKeyframeSeek,
 } from './playbackStateGuard';
 
 const IS_MACOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
@@ -1212,14 +1212,25 @@ export class MpvPlayerEngine implements IPlayerEngine {
   async seek(targetSeconds: number): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
     try {
-      const seekMode = shouldUseKeyframeSeek({
-        currentTime: this._currentTime,
+      const prevTime = this._currentTime;
+      const effectiveBufferedEnd = Math.max(
+        this._telemetry.bufferedEnd ?? 0,
+        this._telemetry.cacheDuration && this._telemetry.cacheDuration > 0
+          ? prevTime + this._telemetry.cacheDuration
+          : 0
+      );
+      const seekMode = resolveMpvSeekMode({
+        currentTime: prevTime,
         targetSeconds,
-      })
-        ? 'absolute+keyframes'
-        : 'absolute';
+        bufferedEnd:
+          !this._isSeeking && effectiveBufferedEnd > 0 ? effectiveBufferedEnd : undefined,
+      });
       await command('seek', [targetSeconds, seekMode]);
       this._currentTime = targetSeconds;
+      if (targetSeconds < prevTime || (effectiveBufferedEnd > 0 && targetSeconds > effectiveBufferedEnd)) {
+        this._telemetry.bufferedEnd = 0;
+        this._telemetry.cacheDuration = 0;
+      }
       if (this._pausedForCache) {
         this.bufferingFreezeTimePos = targetSeconds;
       }

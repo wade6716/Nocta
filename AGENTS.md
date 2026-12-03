@@ -16,7 +16,7 @@
 5. **品牌与图标**：主品牌统一为 `Nocta · 诺塔`（已由「夜幕」更名）；图标母版 [`app-icon.svg`](app-icon.svg) 更新后须运行 `pnpm tauri icon app-icon.svg` 同步生成 `src-tauri/icons/`。
 6. **构建与测试验证**：提交任何代码变更前必须运行 `pnpm build`（`tsc && vite build`）及对应自动化测试（如配置合并变更须跑 `pnpm exec tsx --test scripts/test-config-merge.ts`）确保零错误。
 7. **按风险分级交付工作流与 Git 纪律**：
-   - **通用纪律**：开发/提交前先同步 `origin/main`（工作区有他人未提交改动时用 `git fetch && git merge origin/main`，**禁止 `git rebase --autostash`**）；仅显式 `git add <files>` 提交本次任务文件（**严禁 `git add -A` / `git add .`**）。
+   - **通用纪律**：开发/提交前先同步 `origin/main`（工作区有他人未提交改动时用 `git fetch && git merge origin/main`，**禁止 `git rebase --autostash`**）；仅显式 `git add <files>` 提交本次任务文件（**严禁 `git add -A` / `git add .`**）；**在远程环境开发时，每次任务验证完成后直接按对应级别 `git commit` 并 `git push`（含 PR 创建/合并），无需再次询问**。
    - **🟢 轻量改动（直推 `main`，免 PR / 免子代理）**：纯文档、文案/样式微调或约 ≤ 50 行低风险单点小修（不涉及核心状态/持久化/并发），验证构建或单测并自检 `git diff` 后直接提交推送。
    - **🟡 常规改动（PR + 主代理自查，子代理按需）**：普通 UI 功能、单页交互优化、非核心 Bug 修复，切特性分支提 PR（`gh pr create`），构建与测试通过并自查 diff 后 Squash 合并删分支；用户要求或存在疑点时再启用子代理审查。
    - **🔴 核心/高危改动（PR + 独立子代理 Review）**：涉及配置同步合并、认证凭据、`libmpv` FFI/缓冲/预加载、macOS OSD 浮层、Rust 代理/中转、CI 发版流水线或跨模块大重构时，须通过特性分支提 PR 并启用只读 Code Reviewer 子代理**重点审查 `git diff` 与关键调用点**；检出 Blocker/Major 修复并针对性复核通过后 Squash 合并删分支。

@@ -35,9 +35,11 @@ import {
 } from './embyHostCollector';
 import {
   DEFAULT_PLAYBACK_SYNC_SETTINGS,
+  mergeWatchHistoryLedgers,
   normalizePlaybackSyncSettings,
+  type CanonicalWatchRecord,
   type PlaybackSyncSettings,
-} from './crossServerProgressMatcher';
+} from './watchHistoryLedger';
 import {
   TOMBSTONE_TTL_MS,
   sanitizeMapEntryTimestamps,
@@ -68,6 +70,8 @@ export interface NoctaConfigData {
   embyCollectedHosts?: Record<string, CollectedHostEntry[]>;
   embyHostCollectorSettings?: EmbyHostCollectorSettings;
   playbackSyncSettings?: PlaybackSyncSettings;
+  /** 本地通用观影进度账本（跨 Emby 服务器 + 多端 WebDAV/S3/SMB 同步） */
+  watchHistoryLedger?: Record<string, CanonicalWatchRecord>;
   /** 导出时是否脱敏清除了密码与访问令牌 */
   secretsRedacted?: boolean;
   /** 各全局配置分节的最后修改时间戳（ms） */
@@ -1096,22 +1100,47 @@ export function mergeConfigDataWithReport(
               ...DEFAULT_PLAYBACK_SYNC_SETTINGS,
               ...(local.playbackSyncSettings || {}),
               ...(remote.playbackSyncSettings || {}),
-              serverModes: {
-                ...(local.playbackSyncSettings?.serverModes || {}),
-                ...(remote.playbackSyncSettings?.serverModes || {}),
-              },
             }
           : {
               ...DEFAULT_PLAYBACK_SYNC_SETTINGS,
               ...(remote.playbackSyncSettings || {}),
               ...(local.playbackSyncSettings || {}),
-              serverModes: {
-                ...(remote.playbackSyncSettings?.serverModes || {}),
-                ...(local.playbackSyncSettings?.serverModes || {}),
-              },
             }
       )
     : undefined;
+
+  // 8.5 本地通用观影进度账本双向合并（严格遵循 syncViaCloud 开关，关闭时不向远端泄露删除墓碑也不误传本地账本）
+  const localWantsCloudLedger = local.playbackSyncSettings?.syncViaCloud !== false;
+  const mergedWantsCloudLedger = mergedPlaybackSyncSettings?.syncViaCloud !== false;
+  let mergedWatchHistoryLedger: Record<string, CanonicalWatchRecord> | undefined;
+
+  if (mergedWantsCloudLedger && localWantsCloudLedger) {
+    const watchHistoryResult = mergeWatchHistoryLedgers({
+      localRecords: local.watchHistoryLedger,
+      remoteRecords: remote.watchHistoryLedger,
+      localDeleteTimestamps: localMapTs.watchHistory,
+      remoteDeleteTimestamps: remoteMapTs.watchHistory,
+      now,
+    });
+    if (
+      Object.keys(watchHistoryResult.merged).length > 0 ||
+      local.watchHistoryLedger !== undefined ||
+      remote.watchHistoryLedger !== undefined
+    ) {
+      mergedWatchHistoryLedger = watchHistoryResult.merged;
+    }
+    if (Object.keys(watchHistoryResult.deleteTimestamps).length > 0) {
+      mergedMapEntryTs.watchHistory = watchHistoryResult.deleteTimestamps;
+    }
+  } else {
+    // 当任意一侧未启用云端账本同步（或最终合并结果关闭云端同步）时，完整保留远端账本与远端墓碑不变，防止误删或误传
+    if (remote.watchHistoryLedger !== undefined) {
+      mergedWatchHistoryLedger = remote.watchHistoryLedger;
+    }
+    if (remoteMapTs.watchHistory && Object.keys(remoteMapTs.watchHistory).length > 0) {
+      mergedMapEntryTs.watchHistory = remoteMapTs.watchHistory;
+    }
+  }
 
   // 9. 已收集域名列表合并（按 lastSeenAt 合并）
   const mergedCollectedHosts: Record<string, CollectedHostEntry[]> = {};
@@ -1179,6 +1208,7 @@ export function mergeConfigDataWithReport(
     embyCollectedHosts: mergedCollectedHosts,
     embyHostCollectorSettings: mergedCollectorSettings,
     ...(mergedPlaybackSyncSettings ? { playbackSyncSettings: mergedPlaybackSyncSettings } : {}),
+    ...(mergedWatchHistoryLedger !== undefined ? { watchHistoryLedger: mergedWatchHistoryLedger } : {}),
     ...(Object.keys(mergedSecTs).length > 0 ? { sectionUpdatedAt: mergedSecTs } : {}),
     ...(Object.keys(mergedMapEntryTs).length > 0 ? { mapEntryUpdatedAt: mergedMapEntryTs } : {}),
     ...(Object.keys(mergedTombstones).length > 0 ? { tombstones: mergedTombstones } : {}),
@@ -1187,7 +1217,24 @@ export function mergeConfigDataWithReport(
   const validServerIds = new Set(mergedServers.map((s) => s.id));
   const validDanmuIds = new Set(mergedDanmuServers.map((s) => s.id));
 
-  const localChanged = !deepEqual(local, merged);
+  const stripWatchHistoryForLocalDiff = (cfg: NoctaConfigData): NoctaConfigData => {
+    const clone: NoctaConfigData = { ...cfg };
+    delete clone.watchHistoryLedger;
+    if (clone.mapEntryUpdatedAt?.watchHistory) {
+      const nextMapTs = { ...clone.mapEntryUpdatedAt };
+      delete nextMapTs.watchHistory;
+      if (Object.keys(nextMapTs).length > 0) {
+        clone.mapEntryUpdatedAt = nextMapTs;
+      } else {
+        delete clone.mapEntryUpdatedAt;
+      }
+    }
+    return clone;
+  };
+
+  const localChanged = mergedWantsCloudLedger
+    ? !deepEqual(local, merged)
+    : !deepEqual(stripWatchHistoryForLocalDiff(local), stripWatchHistoryForLocalDiff(merged));
   const remoteChanged = !deepEqual(
     normalizeForRemoteDiff(remote, validServerIds, validDanmuIds),
     normalizeForRemoteDiff(merged, validServerIds, validDanmuIds)

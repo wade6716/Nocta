@@ -781,22 +781,41 @@ test('activeLineId LWW 与激活备用线路被删除后安全回退主线路', 
   assert.equal(report.merged.servers[0].url, 'https://emby.example.com');
 });
 
-test('playbackSyncSettings 分节 LWW 合并与多端 serverModes 字典合并', () => {
+test('playbackSyncSettings 与 watchHistoryLedger 双向 LWW 合并与删除墓碑防复活', () => {
+  const now = 10_000;
   const local = makeConfig({
     playbackSyncSettings: {
       enabled: true,
-      serverModes: {
-        'https://a.example.com___u1': 'both',
-        'https://b.example.com___u1': 'source_only',
-      },
+      syncViaCloud: true,
+      promptMode: 'prompt',
       syncEpisodes: true,
       syncMovies: true,
-      syncOnStop: true,
-      syncOnPause: true,
-      syncOnSeek: true,
-      heartbeatIntervalSec: 90,
-      pullMode: 'prompt',
-      allowLegacyStoppedFallback: false,
+    },
+    watchHistoryLedger: {
+      'series:tmdb:1399': {
+        key: 'series:tmdb:1399',
+        mediaKind: 'Episode',
+        title: 'Game of Thrones',
+        providerIds: { tmdb: '1399' },
+        seasonNumber: 1,
+        episodeNumber: 2,
+        positionSeconds: 600,
+        played: false,
+        sourceServerName: 'A服',
+        sourceServerKey: 'https://a.example.com___u1',
+        updatedAt: 2000,
+      },
+      'movie:tmdb:777': {
+        key: 'movie:tmdb:777',
+        mediaKind: 'Movie',
+        title: 'Old Movie',
+        providerIds: { tmdb: '777' },
+        positionSeconds: 1200,
+        played: false,
+        sourceServerName: 'A服',
+        sourceServerKey: 'https://a.example.com___u1',
+        updatedAt: 3000,
+      },
     },
     sectionUpdatedAt: { playbackSyncSettings: 2000 },
   });
@@ -804,30 +823,128 @@ test('playbackSyncSettings 分节 LWW 合并与多端 serverModes 字典合并',
   const remote = makeConfig({
     playbackSyncSettings: {
       enabled: true,
-      serverModes: {
-        'https://b.example.com___u1': 'off',
-        'https://c.example.com___u1': 'both',
-      },
+      syncViaCloud: true,
+      promptMode: 'auto',
       syncEpisodes: true,
       syncMovies: false,
-      syncOnStop: true,
-      syncOnPause: false,
-      syncOnSeek: true,
-      heartbeatIntervalSec: 180,
-      pullMode: 'auto',
-      allowLegacyStoppedFallback: false,
+    },
+    watchHistoryLedger: {
+      'series:tmdb:1399': {
+        key: 'series:tmdb:1399',
+        mediaKind: 'Episode',
+        title: '权力的游戏',
+        providerIds: { tmdb: '1399', imdb: 'tt0944947' },
+        seasonNumber: 1,
+        episodeNumber: 5,
+        positionSeconds: 1500,
+        played: false,
+        sourceServerName: 'B服',
+        sourceServerKey: 'https://b.example.com___u1',
+        updatedAt: 6000,
+      },
+    },
+    sectionUpdatedAt: { playbackSyncSettings: 5000 },
+    mapEntryUpdatedAt: {
+      watchHistory: {
+        'movie:tmdb:777': 5000,
+      },
+    },
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now });
+  assert.equal(report.merged.playbackSyncSettings?.promptMode, 'auto');
+  assert.equal(report.merged.playbackSyncSettings?.syncMovies, false);
+  assert.equal(report.merged.watchHistoryLedger?.['series:tmdb:1399']?.episodeNumber, 5);
+  assert.equal(report.merged.watchHistoryLedger?.['series:tmdb:1399']?.positionSeconds, 1500);
+  // 远端在 T=5000 删除了 movie:tmdb:777，合并后不得从本地 T=3000 复活
+  assert.equal(report.merged.watchHistoryLedger?.['movie:tmdb:777'], undefined);
+  assert.equal(report.merged.mapEntryUpdatedAt?.watchHistory?.['movie:tmdb:777'], 5000);
+});
+
+test('syncViaCloud=false 时隔离本地账本与墓碑：不永真 localChanged、不污染远端、远端关闭时不上传本地记录', () => {
+  const now = 20_000;
+  // 场景 1：本地关闭 syncViaCloud 且无 watchHistoryLedger，远端有账本 -> localChanged & remoteChanged 均为 false，且保留远端账本
+  const localOff = makeConfig({
+    playbackSyncSettings: {
+      enabled: true,
+      syncViaCloud: false,
+      promptMode: 'prompt',
+      syncEpisodes: true,
+      syncMovies: true,
     },
     sectionUpdatedAt: { playbackSyncSettings: 5000 },
   });
-
-  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now: 6000 });
-  assert.equal(report.merged.playbackSyncSettings?.pullMode, 'auto');
-  assert.equal(report.merged.playbackSyncSettings?.heartbeatIntervalSec, 180);
-  assert.equal(report.merged.playbackSyncSettings?.syncMovies, false);
-  // 远端较新胜出，覆盖 b 服权限，同时保留本机新增的 a 服权限与远端新增的 c 服权限
-  assert.deepEqual(report.merged.playbackSyncSettings?.serverModes, {
-    'https://a.example.com___u1': 'both',
-    'https://b.example.com___u1': 'off',
-    'https://c.example.com___u1': 'both',
+  const remoteWithLedger = makeConfig({
+    playbackSyncSettings: {
+      enabled: true,
+      syncViaCloud: false,
+      promptMode: 'prompt',
+      syncEpisodes: true,
+      syncMovies: true,
+    },
+    watchHistoryLedger: {
+      'movie:tmdb:888': {
+        key: 'movie:tmdb:888',
+        mediaKind: 'Movie',
+        title: 'Remote Movie',
+        providerIds: { tmdb: '888' },
+        positionSeconds: 900,
+        played: false,
+        sourceServerName: 'B服',
+        sourceServerKey: 'https://b.example.com___u1',
+        updatedAt: 4000,
+      },
+    },
+    sectionUpdatedAt: { playbackSyncSettings: 5000 },
   });
+  const offReport = mergeConfigDataWithReport(localOff, remoteWithLedger, {
+    source: 'cloud_sync',
+    now,
+  });
+  assert.equal(offReport.localChanged, false);
+  assert.equal(offReport.remoteChanged, false);
+  assert.ok(offReport.merged.watchHistoryLedger?.['movie:tmdb:888']);
+
+  // 场景 2：本地开启 syncViaCloud(旧) 带本地记录，远端关闭 syncViaCloud(新) 无记录 -> 不得把本地账本上传到远端
+  const localOnOlder = makeConfig({
+    playbackSyncSettings: {
+      enabled: true,
+      syncViaCloud: true,
+      promptMode: 'prompt',
+      syncEpisodes: true,
+      syncMovies: true,
+    },
+    watchHistoryLedger: {
+      'movie:tmdb:999': {
+        key: 'movie:tmdb:999',
+        mediaKind: 'Movie',
+        title: 'Local Private Movie',
+        providerIds: { tmdb: '999' },
+        positionSeconds: 700,
+        played: false,
+        sourceServerName: 'A服',
+        sourceServerKey: 'https://a.example.com___u1',
+        updatedAt: 3000,
+      },
+    },
+    sectionUpdatedAt: { playbackSyncSettings: 2000 },
+  });
+  const remoteOffNewer = makeConfig({
+    playbackSyncSettings: {
+      enabled: true,
+      syncViaCloud: false,
+      promptMode: 'prompt',
+      syncEpisodes: true,
+      syncMovies: true,
+    },
+    sectionUpdatedAt: { playbackSyncSettings: 8000 },
+  });
+  const disableReport = mergeConfigDataWithReport(localOnOlder, remoteOffNewer, {
+    source: 'cloud_sync',
+    now,
+  });
+  assert.equal(disableReport.merged.playbackSyncSettings?.syncViaCloud, false);
+  assert.equal(disableReport.merged.watchHistoryLedger, undefined);
+  assert.equal(disableReport.remoteChanged, false);
+  assert.equal(disableReport.localChanged, true);
 });

@@ -8,13 +8,9 @@ import {
   ticksToSeconds,
 } from '../../api/embyClient';
 import { useAuthStore } from '../../stores/useAuthStore';
-import { usePlaybackSyncStore } from '../../stores/usePlaybackSyncStore';
 import { usePlayerStore } from '../../stores/usePlayerStore';
-import { isPlaybackCompleted } from '../../services/crossServerProgressMatcher';
-import {
-  CrossServerPushReason,
-  scheduleCrossServerProgressPush,
-} from '../../services/crossServerProgressSync';
+import { isPlaybackCompleted } from '../../services/watchHistoryLedger';
+import { recordLocalWatchProgress } from '../../services/watchHistoryRecorder';
 import { IPlayerEngine } from '../types';
 
 interface UseEmbyPlaybackReporterParams {
@@ -30,10 +26,12 @@ interface UseEmbyPlaybackReporterParams {
   engineRef: MutableRefObject<IPlayerEngine | null>;
 }
 
+const LOCAL_HEARTBEAT_INTERVAL_MS = 60_000;
+
 /**
  * 管理 Emby 播放会话的 Start / 10s Progress / Stopped 全生命周期上报，
  * 并通过 sessionKey 防护切集或引擎重置导致的重复上报与 0 秒冲刷；
- * 同时在安全时机向其他已启用跨服同步的 Emby 服务器异步派发进度更新。
+ * 同时在安全时机写入本地通用观影进度账本（仅停播/切集/完播时触发一次 WebDAV/S3 同步）。
  */
 export function useEmbyPlaybackReporter({
   serverId,
@@ -53,7 +51,7 @@ export function useEmbyPlaybackReporter({
   const serverIdRef = useRef(serverId);
   const serverUrlRef = useRef(serverUrl);
   const tokenRef = useRef(serverAccessToken);
-  const lastCrossHeartbeatRef = useRef<{
+  const lastLedgerHeartbeatRef = useRef<{
     itemId: string;
     atMs: number;
     sec: number;
@@ -79,13 +77,12 @@ export function useEmbyPlaybackReporter({
     [engineRef]
   );
 
-  const dispatchCrossServerPush = useCallback(
+  const recordToLocalLedger = useCallback(
     (
       sourceServerId: string | undefined,
       targetItem: EmbyItem | null,
       seconds: number,
-      reason: CrossServerPushReason,
-      sessionKey?: string
+      options: { triggerCloudSync: boolean; isStopEvent?: boolean; sessionKey?: string }
     ) => {
       if (!targetItem || !sourceServerId) return;
       const sourceServer = useAuthStore.getState().servers.find((s) => s.id === sourceServerId);
@@ -93,20 +90,25 @@ export function useEmbyPlaybackReporter({
       const durationSeconds = resolveLiveDurationSeconds(targetItem);
       const completed = isPlaybackCompleted(seconds, durationSeconds);
 
-      if (completed && sessionKey && sentCompletedSessionRef.current === sessionKey && reason === 'stop') {
+      if (
+        completed &&
+        options.isStopEvent &&
+        options.sessionKey &&
+        sentCompletedSessionRef.current === options.sessionKey
+      ) {
         return;
       }
-      if (completed && sessionKey) {
-        sentCompletedSessionRef.current = sessionKey;
+      if (completed && options.sessionKey) {
+        sentCompletedSessionRef.current = options.sessionKey;
       }
 
-      scheduleCrossServerProgressPush({
-        sourceServer,
+      void recordLocalWatchProgress({
+        server: sourceServer,
         item: targetItem,
         positionSeconds: seconds,
         durationSeconds,
         completed,
-        reason: completed && reason !== 'pause' && reason !== 'seek' ? 'completed' : reason,
+        triggerCloudSync: options.triggerCloudSync,
       });
     },
     [resolveLiveDurationSeconds]
@@ -125,7 +127,7 @@ export function useEmbyPlaybackReporter({
     const startSec =
       initialTimeRef.current > 0 ? initialTimeRef.current : lastValidTimeRef.current;
 
-    lastCrossHeartbeatRef.current = {
+    lastLedgerHeartbeatRef.current = {
       itemId,
       atMs: Date.now(),
       sec: startSec,
@@ -167,26 +169,30 @@ export function useEmbyPlaybackReporter({
         liveToken
       ).catch(console.error);
 
-      // 跨服保底心跳与完播即时同步（低频触发，避免对其他服产生高频请求）
-      const hb = lastCrossHeartbeatRef.current;
+      // 本地账本周期保底落盘（仅写 localStorage，完播时触发一次 WebDAV 同步）
+      const hb = lastLedgerHeartbeatRef.current;
       const durSec = resolveLiveDurationSeconds(sessionItem);
       const completedNow = isPlaybackCompleted(liveSeconds, durSec);
       if (completedNow && !hb.sentCompleted) {
         hb.sentCompleted = true;
         hb.atMs = Date.now();
         hb.sec = liveSeconds;
-        dispatchCrossServerPush(sessionServerId, sessionItem, liveSeconds, 'completed', sessionKey);
+        recordToLocalLedger(sessionServerId, sessionItem, liveSeconds, {
+          triggerCloudSync: true,
+          sessionKey,
+        });
       } else {
-        const heartbeatSec = usePlaybackSyncStore.getState().settings.heartbeatIntervalSec;
         const now = Date.now();
         if (
-          heartbeatSec > 0 &&
-          now - hb.atMs >= heartbeatSec * 1000 &&
-          Math.abs(liveSeconds - hb.sec) >= 30
+          now - hb.atMs >= LOCAL_HEARTBEAT_INTERVAL_MS &&
+          Math.abs(liveSeconds - hb.sec) >= 20
         ) {
           hb.atMs = now;
           hb.sec = liveSeconds;
-          dispatchCrossServerPush(sessionServerId, sessionItem, liveSeconds, 'heartbeat', sessionKey);
+          recordToLocalLedger(sessionServerId, sessionItem, liveSeconds, {
+            triggerCloudSync: false,
+            sessionKey,
+          });
         }
       }
     }, 10000);
@@ -218,7 +224,11 @@ export function useEmbyPlaybackReporter({
         liveToken
       ).catch(console.error);
 
-      dispatchCrossServerPush(sessionServerId, sessionItem, stopSeconds, 'stop', sessionKey);
+      recordToLocalLedger(sessionServerId, sessionItem, stopSeconds, {
+        triggerCloudSync: true,
+        isStopEvent: true,
+        sessionKey,
+      });
     };
   }, [
     serverId,
@@ -229,7 +239,7 @@ export function useEmbyPlaybackReporter({
     lastValidTimeRef,
     engineRef,
     resolveLiveDurationSeconds,
-    dispatchCrossServerPush,
+    recordToLocalLedger,
   ]);
 
   const reportStoppedNow = useCallback(
@@ -243,7 +253,11 @@ export function useEmbyPlaybackReporter({
         engineRef.current?.currentTime ??
         usePlayerStore.getState().currentTime;
 
-      dispatchCrossServerPush(serverIdRef.current, item, stopSeconds, 'stop', sessionKey);
+      recordToLocalLedger(serverIdRef.current, item, stopSeconds, {
+        triggerCloudSync: true,
+        isStopEvent: true,
+        sessionKey,
+      });
 
       await reportPlaybackStopped(
         serverUrl,
@@ -264,7 +278,7 @@ export function useEmbyPlaybackReporter({
       playSessionId,
       lastValidTimeRef,
       engineRef,
-      dispatchCrossServerPush,
+      recordToLocalLedger,
     ]
   );
 
@@ -284,13 +298,13 @@ export function useEmbyPlaybackReporter({
         serverAccessToken
       ).catch(console.error);
 
-      if (eventName === 'Pause') {
-        dispatchCrossServerPush(serverIdRef.current, item, seconds, 'pause');
-      } else if (eventName === 'Seek') {
-        dispatchCrossServerPush(serverIdRef.current, item, seconds, 'seek');
+      if (eventName === 'Pause' || eventName === 'Seek') {
+        recordToLocalLedger(serverIdRef.current, item, seconds, {
+          triggerCloudSync: false,
+        });
       }
     },
-    [serverUrl, serverAccessToken, item, mediaSource?.Id, playSessionId, dispatchCrossServerPush]
+    [serverUrl, serverAccessToken, item, mediaSource?.Id, playSessionId, recordToLocalLedger]
   );
 
   return {

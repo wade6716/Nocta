@@ -42,8 +42,11 @@ import {
 } from '../api/embyClient';
 import { resolveMpvProxyDetailed } from '../player/MpvPlayerEngine';
 import {
+  computeNextDeltaSeekState,
+  createInitialDeltaSeekState,
   decideMidSeekRecoveryAction,
   decideStallRecoveryAction,
+  DeltaSeekSessionState,
   MkvCuesStatus,
   shouldDanmakuRun,
   shouldProactivelySliceOnSeek,
@@ -341,7 +344,9 @@ export const PlayerPage: React.FC = () => {
   const upstreamStreamUrlRef = useRef<string | null>(
     streamUrl && !/^https?:\/\/127\.0\.0\.1:\d+\/(stream|relay)\//.test(streamUrl) ? streamUrl : null
   );
-  const seekRef = useRef<(targetSeconds: number) => void>(() => {});
+  const seekRef = useRef<
+    (targetSeconds: number, opts?: { fromDeltaFlush?: boolean; prevSecondsOverride?: number }) => void
+  >(() => {});
   const seekDeltaRef = useRef<(delta: number) => void>(() => {});
   const isSwitchingEpisodeRef = useRef(false);
   const switchingTargetIdRef = useRef<string | null>(null);
@@ -412,7 +417,9 @@ export const PlayerPage: React.FC = () => {
   const [fastForwardRate, setFastForwardRate] = useState<number | null>(null);
   const miniHudIdRef = useRef(1);
   const miniHudTimerRef = useRef<number | null>(null);
-  const seekAccumRef = useRef<{ delta: number; lastAt: number }>({ delta: 0, lastAt: 0 });
+  const deltaSeekSessionRef = useRef<DeltaSeekSessionState>(createInitialDeltaSeekState());
+  const deltaSeekTimerRef = useRef<number | null>(null);
+  const deltaSeekOriginTimeRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressActiveRef = useRef(false);
   const preLongPressRateRef = useRef(1.0);
@@ -430,6 +437,15 @@ export const PlayerPage: React.FC = () => {
 
   const isAnyPanelOpen =
     activePanel !== 'none' || isProxyModalOpen || isServerUaModalOpen || contextMenu.visible;
+
+  const resetDeltaSeekSession = useCallback(() => {
+    if (deltaSeekTimerRef.current !== null) {
+      window.clearTimeout(deltaSeekTimerRef.current);
+      deltaSeekTimerRef.current = null;
+    }
+    deltaSeekOriginTimeRef.current = null;
+    deltaSeekSessionRef.current = createInitialDeltaSeekState();
+  }, []);
 
   const showMiniHud = useCallback(
     (payload: Omit<MiniHudState, 'id'>, durationMs = 1500) => {
@@ -454,6 +470,10 @@ export const PlayerPage: React.FC = () => {
       relayStartReqIdRef.current += 1;
       if (miniHudTimerRef.current) {
         window.clearTimeout(miniHudTimerRef.current);
+      }
+      if (deltaSeekTimerRef.current !== null) {
+        window.clearTimeout(deltaSeekTimerRef.current);
+        deltaSeekTimerRef.current = null;
       }
       if (isTauriEnvironment()) {
         invoke('stop_stream_relay', { token: null }).catch(() => {});
@@ -614,6 +634,7 @@ export const PlayerPage: React.FC = () => {
         setDiagnosticReport(null);
         setDiagnosticCopied(false);
       }
+      resetDeltaSeekSession();
       pendingSeekRef.current = null;
       setPendingSeekSeq(0);
       setCurrentStreamUrl(streamUrl);
@@ -637,6 +658,7 @@ export const PlayerPage: React.FC = () => {
     }
   }, [
     streamUrl,
+    resetDeltaSeekSession,
     resetOutroForNewStream,
     setFirstFrameState,
     setLoadingState,
@@ -725,6 +747,10 @@ export const PlayerPage: React.FC = () => {
         return;
       }
       hasInitialSeekedRef.current = true;
+      // 连续方向键步进防抖窗口内（<= 140ms）忽略在途旧 time-pos，避免进度条来回抖动回弹
+      if (hasFirstFrameRef.current && deltaSeekSessionRef.current.queuedTarget !== null) {
+        return;
+      }
       lastValidTimeRef.current = cur;
       const pendingSeek = pendingSeekRef.current;
       if (
@@ -1381,6 +1407,7 @@ export const PlayerPage: React.FC = () => {
         return;
       }
 
+      resetDeltaSeekSession();
       isSwitchingEpisodeRef.current = true;
       switchingTargetIdRef.current = targetEp.Id;
       autoSwitchedItemIdRef.current = targetEp.Id;
@@ -1760,9 +1787,18 @@ export const PlayerPage: React.FC = () => {
     });
   };
 
-  const handleSeek = (targetSeconds: number) => {
-    const clamped = Math.max(0, effectiveDuration > 0 ? Math.min(effectiveDuration, targetSeconds) : targetSeconds);
-    const prevValidSec = lastValidTimeRef.current || 0;
+  const handleSeek = (
+    targetSeconds: number,
+    opts?: { fromDeltaFlush?: boolean; prevSecondsOverride?: number }
+  ) => {
+    if (!opts?.fromDeltaFlush) {
+      resetDeltaSeekSession();
+    }
+    const clamped = Math.max(
+      0,
+      effectiveDuration > 0 ? Math.min(effectiveDuration, targetSeconds) : targetSeconds
+    );
+    const prevValidSec = opts?.prevSecondsOverride ?? (lastValidTimeRef.current || 0);
     lastValidTimeRef.current = clamped;
     lastStoreTimeUpdateRef.current = {
       at: Date.now(),
@@ -1787,12 +1823,14 @@ export const PlayerPage: React.FC = () => {
     });
 
     if (decision === 'exit_slice_to_direct') {
+      resetDeltaSeekSession();
       exitSliceAndReloadAt(clamped);
       reportEventProgress(clamped < 5 ? 0 : clamped, paused, 'Seek');
       return;
     }
 
     if (decision === 'slice') {
+      resetDeltaSeekSession();
       initialTimeRef.current = clamped;
       pendingSeekRef.current = null;
       setPendingSeekSeq(0);
@@ -1849,35 +1887,69 @@ export const PlayerPage: React.FC = () => {
   };
   seekRef.current = handleSeek;
 
-  // 轻量无打扰 Seek（显示 Mini HUD 而不弹出整套大控制栏）
+  // 轻量无打扰 Seek（累加锚点 + 140ms 短窗口合并防抖，避免连按方向键被旧 time-pos 覆盖造成原地抽搐）
   const handleSeekDelta = useCallback(
     (delta: number) => {
-      const baseTime = lastValidTimeRef.current ?? usePlayerStore.getState().currentTime;
-      const target = Math.max(
-        0,
-        effectiveDuration > 0 ? Math.min(effectiveDuration, baseTime + delta) : baseTime + delta
-      );
-      seekRef.current(target);
-
-      const now = Date.now();
-      if (
-        now - seekAccumRef.current.lastAt < 800 &&
-        Math.sign(seekAccumRef.current.delta) === Math.sign(delta)
-      ) {
-        seekAccumRef.current.delta += delta;
-      } else {
-        seekAccumRef.current.delta = delta;
+      if (isSwitchingEpisodeRef.current || !Number.isFinite(delta) || delta === 0) {
+        return;
       }
-      seekAccumRef.current.lastAt = now;
+      const liveTime = lastValidTimeRef.current ?? usePlayerStore.getState().currentTime;
+      if (deltaSeekOriginTimeRef.current === null) {
+        deltaSeekOriginTimeRef.current = liveTime;
+      }
+      const now = Date.now();
+      const { target, totalDelta, nextState } = computeNextDeltaSeekState({
+        prev: deltaSeekSessionRef.current,
+        delta,
+        liveTime,
+        duration: effectiveDuration,
+        now,
+        isSeeking: Boolean(telemetryRef.current.isSeeking),
+      });
+      deltaSeekSessionRef.current = nextState;
 
-      const totalDelta = seekAccumRef.current.delta;
+      // 立即同步 UI 进度条与弹幕时间轴，给予零延迟视觉反馈
+      lastValidTimeRef.current = target;
+      lastStoreTimeUpdateRef.current = {
+        at: now,
+        time: target,
+        dur: lastStoreTimeUpdateRef.current.dur,
+      };
+      updateTime(target);
+      bridge.onMpvTimePos(target);
+
       showMiniHud({
         icon: totalDelta >= 0 ? 'seek-forward' : 'seek-backward',
         label: `${totalDelta >= 0 ? `+${totalDelta}s` : `${totalDelta}s`}`,
         subLabel: `${formatTime(target)} / ${formatTime(effectiveDuration)}`,
       });
+
+      if (deltaSeekTimerRef.current !== null) {
+        window.clearTimeout(deltaSeekTimerRef.current);
+      }
+      deltaSeekTimerRef.current = window.setTimeout(() => {
+        deltaSeekTimerRef.current = null;
+        if (!isMountedRef.current || isSwitchingEpisodeRef.current) {
+          deltaSeekOriginTimeRef.current = null;
+          deltaSeekSessionRef.current = createInitialDeltaSeekState();
+          return;
+        }
+        const finalTarget = deltaSeekSessionRef.current.queuedTarget;
+        const originTime = deltaSeekOriginTimeRef.current;
+        deltaSeekSessionRef.current = {
+          ...deltaSeekSessionRef.current,
+          queuedTarget: null,
+        };
+        deltaSeekOriginTimeRef.current = null;
+        if (finalTarget !== null) {
+          seekRef.current(finalTarget, {
+            fromDeltaFlush: true,
+            prevSecondsOverride: originTime ?? undefined,
+          });
+        }
+      }, 140);
     },
-    [effectiveDuration, showMiniHud]
+    [effectiveDuration, showMiniHud, updateTime, bridge]
   );
   seekDeltaRef.current = handleSeekDelta;
 
@@ -2698,6 +2770,7 @@ export const PlayerPage: React.FC = () => {
           : resolveInitialPlaybackTime(initialTimeRef.current);
         initialTimeRef.current = resolvedInit.seconds;
       }
+      resetDeltaSeekSession();
       pendingSeekRef.current = null;
       setPendingSeekSeq(0);
       syncBridgePlaybackState();
@@ -2708,6 +2781,7 @@ export const PlayerPage: React.FC = () => {
     [
       currentStreamUrl,
       effectiveDuration,
+      resetDeltaSeekSession,
       resetOutroForNewStream,
       resolveInitialPlaybackTime,
       setFirstFrameState,
@@ -2718,6 +2792,7 @@ export const PlayerPage: React.FC = () => {
   );
 
   const handlePlayFromStart = useCallback(() => {
+    resetDeltaSeekSession();
     skipInitialIntroOnceRef.current = true;
     preserveInitialTimeOnceRef.current = false;
     relayFallbackAttemptedRef.current = false;

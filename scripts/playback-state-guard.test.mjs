@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   computeClampedBridgeElapsed,
+  computeNextDeltaSeekState,
   computeStreamPosSpeed,
+  createInitialDeltaSeekState,
   decideMidSeekRecoveryAction,
   decideStallRecoveryAction,
+  resolveMpvSeekMode,
   shouldDanmakuRun,
   shouldExitInitialLoading,
   shouldProactivelySliceOnSeek,
@@ -122,11 +125,131 @@ test('shouldExitInitialLoading prevents exiting loading on static file-loaded ti
   );
 });
 
-test('shouldUseKeyframeSeek uses keyframe seek for initial resume and >= 10s jumps, exact for short steps', () => {
+test('shouldUseKeyframeSeek uses keyframe seek for initial resume and >= 10s jumps, exact for short steps and <=30s buffered forward steps', () => {
   assert.equal(shouldUseKeyframeSeek({ currentTime: 0, targetSeconds: 5, isInitialSeek: true }), true);
   assert.equal(shouldUseKeyframeSeek({ currentTime: 100, targetSeconds: 105 }), false);
   assert.equal(shouldUseKeyframeSeek({ currentTime: 100, targetSeconds: 110 }), true);
   assert.equal(shouldUseKeyframeSeek({ currentTime: 500, targetSeconds: 100 }), true);
+  // Forward jump within local forward cache (<= 30s) stays exact so long-GOP videos never snap backward
+  assert.equal(
+    shouldUseKeyframeSeek({ currentTime: 100, targetSeconds: 115, bufferedEnd: 130 }),
+    false
+  );
+  assert.equal(
+    shouldUseKeyframeSeek({ currentTime: 100, targetSeconds: 130, bufferedEnd: 130 }),
+    false
+  );
+  // Beyond 30s or beyond bufferedEnd falls back to keyframe seek
+  assert.equal(
+    shouldUseKeyframeSeek({ currentTime: 100, targetSeconds: 135, bufferedEnd: 160 }),
+    true
+  );
+  assert.equal(
+    shouldUseKeyframeSeek({ currentTime: 100, targetSeconds: 115, bufferedEnd: 110 }),
+    true
+  );
+  // Initial resume stays keyframe even if bufferedEnd is somehow set
+  assert.equal(
+    shouldUseKeyframeSeek({ currentTime: 0, targetSeconds: 15, isInitialSeek: true, bufferedEnd: 60 }),
+    true
+  );
+});
+
+test('resolveMpvSeekMode always emits explicit absolute+exact for non-keyframe seeks under hr-seek=no', () => {
+  assert.equal(resolveMpvSeekMode({ currentTime: 101.2, targetSeconds: 106.2 }), 'absolute+exact');
+  assert.equal(
+    resolveMpvSeekMode({ currentTime: 101.2, targetSeconds: 116.2, bufferedEnd: 140 }),
+    'absolute+exact'
+  );
+  assert.equal(
+    resolveMpvSeekMode({ currentTime: 101.2, targetSeconds: 180, bufferedEnd: 140 }),
+    'absolute+keyframes'
+  );
+  assert.equal(
+    resolveMpvSeekMode({ currentTime: 0, targetSeconds: 5, isInitialSeek: true }),
+    'absolute+keyframes'
+  );
+});
+
+test('computeNextDeltaSeekState accumulates rapid taps on anchor target despite stale/snapped time-pos', () => {
+  let state = createInitialDeltaSeekState();
+
+  // Tap 1 at t=1000ms while playing at 101.2s
+  const tap1 = computeNextDeltaSeekState({
+    prev: state,
+    delta: 5,
+    liveTime: 101.2,
+    duration: 3600,
+    now: 1000,
+  });
+  assert.equal(tap1.target, 106.2);
+  assert.equal(tap1.totalDelta, 5);
+  state = tap1.nextState;
+
+  // Tap 2 at t=1100ms (still queued before 140ms flush), liveTime is still 101.3s
+  const tap2 = computeNextDeltaSeekState({
+    prev: state,
+    delta: 5,
+    liveTime: 101.3,
+    duration: 3600,
+    now: 1100,
+  });
+  assert.equal(tap2.target, 111.2);
+  assert.equal(tap2.totalDelta, 10);
+  state = tap2.nextState;
+
+  // Simulate flush at t=1240ms (queuedTarget cleared, anchorTarget retained = 111.2)
+  state = { ...state, queuedTarget: null };
+
+  // Tap 3 at t=1400ms while mpv is still seeking or pushed stale 100.0s keyframe time-pos
+  const tap3 = computeNextDeltaSeekState({
+    prev: state,
+    delta: 5,
+    liveTime: 100.0,
+    duration: 3600,
+    now: 1400,
+    isSeeking: false,
+  });
+  assert.equal(tap3.target, 116.2);
+  assert.equal(tap3.totalDelta, 15);
+  state = { ...tap3.nextState, queuedTarget: null };
+
+  // Tap 4 at t=1700ms after mpv cleanly converged to 116.5s (within 1.5s of 116.2) -> tracks liveTime
+  const tap4 = computeNextDeltaSeekState({
+    prev: state,
+    delta: 5,
+    liveTime: 116.5,
+    duration: 3600,
+    now: 1700,
+    isSeeking: false,
+  });
+  assert.equal(tap4.target, 121.5);
+  assert.equal(tap4.totalDelta, 20);
+  state = tap4.nextState;
+
+  // Direction reversal (-5s) inside queue undoes cleanly and resets HUD accumDelta sign
+  const tapReverse = computeNextDeltaSeekState({
+    prev: state,
+    delta: -5,
+    liveTime: 116.6,
+    duration: 3600,
+    now: 1780,
+  });
+  assert.equal(tapReverse.target, 116.5);
+  assert.equal(tapReverse.totalDelta, -5);
+  state = { ...tapReverse.nextState, queuedTarget: null };
+
+  // After session expires (> 800ms) and not seeking, starts fresh from liveTime and clamps to [0, duration]
+  const tapExpired = computeNextDeltaSeekState({
+    prev: state,
+    delta: 5,
+    liveTime: 3598,
+    duration: 3600,
+    now: 3000,
+    isSeeking: false,
+  });
+  assert.equal(tapExpired.target, 3600);
+  assert.equal(tapExpired.totalDelta, 5);
 });
 
 test('computeClampedBridgeElapsed caps runaway extrapolation without time-pos heartbeats', () => {

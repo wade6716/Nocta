@@ -20,6 +20,32 @@ export interface KeyframeSeekParams {
   currentTime: number;
   targetSeconds: number;
   isInitialSeek?: boolean;
+  bufferedEnd?: number;
+}
+
+export type MpvSeekMode = 'absolute+keyframes' | 'absolute+exact';
+
+export interface DeltaSeekSessionState {
+  queuedTarget: number | null;
+  anchorTarget: number | null;
+  lastTapAt: number;
+  accumDelta: number;
+}
+
+export interface ComputeDeltaSeekParams {
+  prev: DeltaSeekSessionState;
+  delta: number;
+  liveTime: number;
+  duration: number;
+  now: number;
+  isSeeking?: boolean;
+  sessionWindowMs?: number;
+}
+
+export interface ComputeDeltaSeekResult {
+  target: number;
+  totalDelta: number;
+  nextState: DeltaSeekSessionState;
 }
 
 export type MkvCuesStatus = 'valid' | 'partial' | 'missing' | 'broken';
@@ -128,13 +154,92 @@ export function shouldExitInitialLoading(state: InitialLoadingExitState): boolea
 }
 
 /**
- * 起播续播与大跨度（>= 10s）跳转优先走关键帧快速寻址，避免 4K HDR10 长 GOP 逐帧解码阻塞黑屏。
+ * 起播续播与大跨度（>= 10s）跳转优先走关键帧快速寻址，避免 4K HDR10 长 GOP 逐帧解码阻塞黑屏；
+ * 若前向目标已位于本地前向缓存内且跨度 <= 30s，仍允许精确跳转以免长 GOP 向前吸附导致快进卡死。
  */
 export function shouldUseKeyframeSeek(params: KeyframeSeekParams): boolean {
   if (params.isInitialSeek) {
     return true;
   }
-  return Math.abs(params.targetSeconds - params.currentTime) >= 10;
+  const delta = params.targetSeconds - params.currentTime;
+  const absDelta = Math.abs(delta);
+  if (absDelta < 10) {
+    return false;
+  }
+  if (
+    delta > 0 &&
+    absDelta <= 30 &&
+    typeof params.bufferedEnd === 'number' &&
+    Number.isFinite(params.bufferedEnd) &&
+    params.targetSeconds <= params.bufferedEnd
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 解析发往 libmpv `seek` 命令的模式标志：
+ * 全局开启 `hr-seek=no` 时，裸 `'absolute'` 会退化为向前吸附关键帧，
+ * 因此非关键帧跳转必须显式传 `'absolute+exact'` 才能精准落点。
+ */
+export function resolveMpvSeekMode(params: KeyframeSeekParams): MpvSeekMode {
+  return shouldUseKeyframeSeek(params) ? 'absolute+keyframes' : 'absolute+exact';
+}
+
+export function createInitialDeltaSeekState(): DeltaSeekSessionState {
+  return {
+    queuedTarget: null,
+    anchorTarget: null,
+    lastTapAt: 0,
+    accumDelta: 0,
+  };
+}
+
+/**
+ * 连续步进快进/快退（方向键/滚轮 ±5s）的锚点累加状态机：
+ * - 防抖队列未下发时直接基于 queuedTarget 累加；
+ * - 已下发但底层仍处于 seeking，或短期内 time-pos 尚未收敛到上次目标（被在途旧事件/关键帧回弹覆盖）时，
+ *   继续基于 anchorTarget 累加，彻底避免连按在当前画面反复跳回重播。
+ */
+export function computeNextDeltaSeekState(
+  params: ComputeDeltaSeekParams
+): ComputeDeltaSeekResult {
+  const { prev, delta, liveTime, duration, now, isSeeking = false } = params;
+  const windowMs = params.sessionWindowMs ?? 800;
+  const safeLive = Number.isFinite(liveTime) && liveTime >= 0 ? liveTime : 0;
+  const clamp = (sec: number) =>
+    Math.max(0, duration > 0 && Number.isFinite(duration) ? Math.min(duration, sec) : sec);
+
+  const withinWindow = prev.lastTapAt > 0 && now - prev.lastTapAt < windowMs;
+
+  let baseTime: number;
+  if (prev.queuedTarget !== null) {
+    baseTime = prev.queuedTarget;
+  } else if (
+    prev.anchorTarget !== null &&
+    (isSeeking || (withinWindow && Math.abs(safeLive - prev.anchorTarget) > 1.5))
+  ) {
+    baseTime = prev.anchorTarget;
+  } else {
+    baseTime = safeLive;
+  }
+
+  const target = clamp(baseTime + delta);
+  const sameDirection =
+    withinWindow && prev.accumDelta !== 0 && Math.sign(prev.accumDelta) === Math.sign(delta);
+  const totalDelta = sameDirection ? prev.accumDelta + delta : delta;
+
+  return {
+    target,
+    totalDelta,
+    nextState: {
+      queuedTarget: target,
+      anchorTarget: target,
+      lastTapAt: now,
+      accumDelta: totalDelta,
+    },
+  };
 }
 
 /**

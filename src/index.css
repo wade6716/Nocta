@@ -67,9 +67,11 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.3);
 }
 
-/* Range slider styling */
-input[type="range"] {
-  accent-color: rgb(var(--nocta-primary));
+@layer base {
+  /* Range slider default accent (zero specificity so Tailwind accent-* utilities always win) */
+  :where(input[type="range"]) {
+    accent-color: rgb(var(--nocta-primary));
+  }
 }
 
 /* Numeric Discipline utility */

@@ -80,6 +80,8 @@ test('all non-player bare dark hex backgrounds are mapped in src/index.css light
     ['bg-[#1C1C1E]', new Set(['src/pages/DetailPage.tsx'])],
     ['bg-[#1C1C1E]/95', new Set(['src/pages/SettingsPage.tsx'])],
     ['bg-[#181E30]', new Set(['src/pages/music/MusicHomePage.tsx'])],
+    ['bg-[#121215]', new Set(['src/components/common/Skeletons.tsx'])],
+    ['bg-[#0A0A0C]/[0.84]', new Set(['src/components/layout/TitleBar.tsx'])],
   ]);
 
   const files = walkSourceFiles(path.join(ROOT, 'src')).filter((file) => {
@@ -111,5 +113,19 @@ test('all non-player bare dark hex backgrounds are mapped in src/index.css light
     unmapped,
     [],
     `Found bare dark hex backgrounds missing from light-mode bridge in src/index.css:\n${unmapped.join('\n')}`
+  );
+});
+
+test('global range slider default accent uses zero-specificity @layer base :where() so Tailwind accent-* wins', () => {
+  const css = fs.readFileSync(INDEX_CSS_PATH, 'utf8');
+  assert.match(
+    css,
+    /@layer\s+base\s*\{[\s\S]*?:where\(input\[type="range"\]\)\s*\{\s*accent-color:\s*rgb\(var\(--nocta-primary\)\);/,
+    'input[type="range"] default accent-color must be wrapped in @layer base with :where() so utility classes like accent-white and accent-purple-400 are not overridden'
+  );
+  assert.equal(
+    /(?<!:where\()input\[type="range"\]\s*\{/.test(css),
+    false,
+    'Bare input[type="range"] selector has higher specificity (0,1,1) than Tailwind .accent-* utilities (0,1,0)'
   );
 });

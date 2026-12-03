@@ -417,6 +417,10 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
   const displayTime = isScrubbing ? scrubTime : currentTime;
   const progressPercent =
     duration > 0 ? Math.min(100, Math.max(0, (displayTime / duration) * 100)) : 0;
+  const maxVolume = engineType === 'mpv' ? 200 : 100;
+  const clampedVolume = Math.max(0, Math.min(maxVolume, volume));
+  const volumePercent = maxVolume > 0 ? (clampedVolume / maxVolume) * 100 : 0;
+  const isVolumeBoosted = clampedVolume > 100;
   const hasSkipSegments = Boolean(
     skipSegments?.introEnd || skipSegments?.outroStart || skipSegments?.outroOffsetFromEnd
   );
@@ -794,15 +798,47 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                     <Volume2 className={`w-4 h-4 ${volume > 100 ? 'text-amber-400' : ''}`} />
                   )}
                 </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={engineType === 'mpv' ? 200 : 100}
-                  value={volume}
-                  onChange={(e) => onVolumeChange(parseInt(e.target.value, 10))}
-                  className="w-16 md:w-20 h-1 bg-white/30 rounded-lg cursor-pointer accent-white opacity-80 group-hover/vol:opacity-100 transition"
+                <div
+                  className="relative w-16 md:w-20 h-5 mx-1 flex items-center cursor-pointer opacity-90 group-hover/vol:opacity-100 transition-opacity"
                   title={`音量: ${volume}%`}
-                />
+                >
+                  {/* 视觉轨道（与上方播放进度条同源，避免浅色模式及原生 WebKit/Chromium 滑块外观导致颜色异常） */}
+                  <div className="relative w-full h-1 bg-white/25 rounded-full overflow-hidden">
+                    <div
+                      className={`absolute top-0 bottom-0 left-0 rounded-full transition-colors ${
+                        isVolumeBoosted ? 'bg-amber-400' : 'bg-white'
+                      }`}
+                      style={{ width: `${volumePercent}%` }}
+                    />
+                    {/* 100% 原始音量分界刻度（仅 MPV 200% 软件增益模式显示） */}
+                    {maxVolume > 100 && (
+                      <div
+                        className={`absolute top-0 bottom-0 left-1/2 w-px pointer-events-none ${
+                          isVolumeBoosted ? 'bg-black/35' : 'bg-white/40'
+                        }`}
+                      />
+                    )}
+                  </div>
+                  {/* 圆形拖拽手柄 */}
+                  <div
+                    className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 group-hover/vol:w-3 group-hover/vol:h-3 rounded-full pointer-events-none transition-[width,height,background-color] duration-150 ${
+                      isVolumeBoosted ? 'bg-amber-400' : 'bg-white'
+                    }`}
+                    style={{ left: `${volumePercent}%` }}
+                  />
+                  {/* 透明原生交互层（保留点击定位、拖拽与键盘可访问性） */}
+                  <input
+                    type="range"
+                    min={0}
+                    max={maxVolume}
+                    value={clampedVolume}
+                    onChange={(e) => onVolumeChange(parseInt(e.target.value, 10))}
+                    onClick={(e) => e.stopPropagation()}
+                    aria-label="音量"
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                    title={`音量: ${volume}%`}
+                  />
+                </div>
                 {volume > 100 && (
                   <span className="hidden lg:inline text-[10px] font-mono font-bold text-amber-400 tabular-nums">
                     {volume}%

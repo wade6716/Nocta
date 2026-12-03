@@ -1135,7 +1135,9 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                   step="5"
                   value={volume}
                   onChange={(e) => onVolumeChange(parseInt(e.target.value, 10))}
-                  className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
+                  className={`w-full h-1.5 bg-white/20 rounded-lg cursor-pointer ${
+                    volume > 100 ? 'accent-amber-500 dark:accent-amber-400' : 'accent-primary'
+                  }`}
                 />
               </div>
 

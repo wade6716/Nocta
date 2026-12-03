@@ -1,7 +1,7 @@
 // src/api/sync/s3.ts
 
 import { AwsClient } from 'aws4fetch';
-import { getGlobalProxyConfig, httpClient } from '../http';
+import { formatHttpErrorMessage, getGlobalProxyConfig, httpClient } from '../http';
 import { SyncDriverTestResult } from './webdav';
 
 export interface S3Config {
@@ -109,12 +109,12 @@ export class S3SyncDriver {
         latency,
         error: `HTTP ${res.status} ${res.statusText}`,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       return {
         ok: false,
         fileExists: false,
         latency: Math.round(performance.now() - start),
-        error: err?.message || '无法连接到 S3 服务节点',
+        error: formatHttpErrorMessage(err, '无法连接到 S3 服务节点'),
       };
     }
   }

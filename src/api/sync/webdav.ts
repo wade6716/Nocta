@@ -1,6 +1,11 @@
 // src/api/sync/webdav.ts
 
-import { getGlobalProxyConfig, httpClient, isTauriEnvironment } from '../http';
+import {
+  formatHttpErrorMessage,
+  getGlobalProxyConfig,
+  httpClient,
+  isTauriEnvironment,
+} from '../http';
 
 export interface WebDavConfig {
   url: string; // e.g. "https://dav.jianguoyun.com/dav/nocta/"
@@ -108,7 +113,12 @@ export class WebDavSyncDriver {
       res = await sendOnce(false);
     } catch (err) {
       if (!canUpgradeToHttps) throw err;
-      res = await sendOnce(true);
+      try {
+        res = await sendOnce(true);
+      } catch {
+        // HTTPS 探测重试亦失败时，保留并抛出原始 HTTP 错误，避免把真实 HTTP 连接错误覆盖成误导性的 HTTPS 报错
+        throw err;
+      }
       const httpsBase = this.getNormalizedBaseUrl(true);
       this.resolvedBaseUrl = httpsBase;
       this.options?.onUrlUpgraded?.(httpsBase);
@@ -202,12 +212,12 @@ export class WebDavSyncDriver {
           detail ? ` - ${detail}` : ''
         }`,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       return {
         ok: false,
         fileExists: false,
         latency: Math.round(performance.now() - start),
-        error: err?.message || '无法连接到 WebDAV 服务器',
+        error: formatHttpErrorMessage(err, '无法连接到 WebDAV 服务器'),
       };
     }
   }

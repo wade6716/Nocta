@@ -447,6 +447,63 @@ export function registerHttpResponseObserver(observer: HttpResponseObserver | nu
 }
 
 /**
+ * 构造可同时匹配域名与 IPv4 / IPv6 字面量的 reqwest / hyper-util NoProxy 规则：
+ * hyper-util 的 NoProxy::contains() 对 IP 字面量仅检索 IpMatcher，而裸 `*` 仅进入 DomainMatcher，
+ * 若只传 `*` 会导致纯 IP 直连/跳过代理请求无法命中旁路而被发往占位端口 `127.0.0.1:1`。
+ */
+export function buildDirectBypassNoProxy(targetUrl?: string): string {
+  const entries = ['*', '0.0.0.0/0', '::/0'];
+  if (targetUrl) {
+    try {
+      const parsed = new URL(targetUrl);
+      const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+      if (
+        cleanHost &&
+        (parseIpv4ToUint32(cleanHost) !== null || parseIpv6ToBigInt(cleanHost) !== null) &&
+        !entries.includes(cleanHost)
+      ) {
+        entries.push(cleanHost);
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return entries.join(',');
+}
+
+/**
+ * 统一提取网络请求异常文案：
+ * Tauri v2 的 `@tauri-apps/plugin-http` 底层 `invoke` 抛出的错误常为纯字符串而非 `Error` 实例，
+ * 直接读 `err?.message` 会得到 `undefined` 并吞掉真实失败原因。
+ */
+export function formatHttpErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    return trimmed || fallback;
+  }
+  if (err instanceof Error) {
+    return err.message.trim() || fallback;
+  }
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.trim()) {
+      return msg.trim();
+    }
+  }
+  if (err != null) {
+    try {
+      const str = String(err).trim();
+      if (str && str !== '[object Object]') {
+        return str;
+      }
+    } catch {
+      // ignore null-prototype or throwing toString()
+    }
+  }
+  return fallback;
+}
+
+/**
  * 统一网络请求函数
  * 在 Tauri 环境下强制使用 @tauri-apps/plugin-http 规避跨域限制（CORS）并自动注入代理
  * 在浏览器开发调试环境下自动降级为原生 window.fetch
@@ -473,6 +530,7 @@ export async function httpClient(
       ? rawEffectiveProxy.replace(/^socks5:\/\//i, 'socks5h://')
       : undefined;
     const allowFallbackToDirect = init?.fallbackToDirect !== false;
+    const directBypassNoProxy = buildDirectBypassNoProxy(targetUrlStr);
 
     const baseRequestOptions: any = {
       ...init,
@@ -486,12 +544,12 @@ export async function httpClient(
     delete baseRequestOptions.respectSystemBypass;
     delete baseRequestOptions.fallbackToDirect;
 
-    // 显式选择 direct 或命中操作系统跳过代理列表时，通过 noProxy: '*' 强制旁路 reqwest 内置系统代理探测
+    // 显式选择 direct 或命中操作系统跳过代理列表时，强制旁路 reqwest 内置系统代理探测（覆盖域名与全部 IPv4/IPv6）
     if ((proxyDetail.source === 'direct' || bypassed) && !effectiveProxy) {
       baseRequestOptions.proxy = {
         all: {
           url: 'http://127.0.0.1:1',
-          noProxy: '*',
+          noProxy: directBypassNoProxy,
         },
       };
     }
@@ -514,8 +572,8 @@ export async function httpClient(
             ...baseRequestOptions,
             proxy: {
               all: {
-                url: effectiveProxy,
-                noProxy: '*',
+                url: 'http://127.0.0.1:1',
+                noProxy: directBypassNoProxy,
               },
             },
           });

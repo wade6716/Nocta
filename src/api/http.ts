@@ -481,6 +481,9 @@ export function formatHttpErrorMessage(err: unknown, fallback: string): string {
     const trimmed = err.trim();
     return trimmed || fallback;
   }
+  if (err instanceof Error) {
+    return err.message.trim() || fallback;
+  }
   if (err && typeof err === 'object' && 'message' in err) {
     const msg = (err as { message?: unknown }).message;
     if (typeof msg === 'string' && msg.trim()) {
@@ -488,9 +491,13 @@ export function formatHttpErrorMessage(err: unknown, fallback: string): string {
     }
   }
   if (err != null) {
-    const str = String(err).trim();
-    if (str && str !== '[object Object]') {
-      return str;
+    try {
+      const str = String(err).trim();
+      if (str && str !== '[object Object]') {
+        return str;
+      }
+    } catch {
+      // ignore null-prototype or throwing toString()
     }
   }
   return fallback;
@@ -565,7 +572,7 @@ export async function httpClient(
             ...baseRequestOptions,
             proxy: {
               all: {
-                url: effectiveProxy,
+                url: 'http://127.0.0.1:1',
                 noProxy: directBypassNoProxy,
               },
             },

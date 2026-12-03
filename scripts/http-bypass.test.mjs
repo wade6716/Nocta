@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   buildDirectBypassNoProxy,
   formatHttpErrorMessage,
@@ -39,7 +39,9 @@ test('formatHttpErrorMessage preserves Tauri string rejections and Error message
   );
   assert.equal(formatHttpErrorMessage('   ', 'fallback'), 'fallback');
   assert.equal(formatHttpErrorMessage(new Error('network timeout'), 'fallback'), 'network timeout');
+  assert.equal(formatHttpErrorMessage(new Error(''), 'fallback'), 'fallback');
   assert.equal(formatHttpErrorMessage({ message: 'custom error' }, 'fallback'), 'custom error');
+  assert.equal(formatHttpErrorMessage(Object.create(null), 'fallback'), 'fallback');
   assert.equal(formatHttpErrorMessage({}, 'fallback'), 'fallback');
   assert.equal(formatHttpErrorMessage(null, 'fallback'), 'fallback');
   assert.equal(formatHttpErrorMessage(undefined, 'fallback'), 'fallback');
@@ -52,12 +54,14 @@ test('shouldBypassProxy matches IPv4 CIDR rules without hardcoding private netwo
 });
 
 test('macOS bundle config declares Local Network usage description and ad-hoc signing without hardened runtime', () => {
-  const plistPath = path.resolve('src-tauri/Info.plist');
+  const plistPath = fileURLToPath(new URL('../src-tauri/Info.plist', import.meta.url));
   const plistContent = fs.readFileSync(plistPath, 'utf8');
   assert.match(plistContent, /<key>NSLocalNetworkUsageDescription<\/key>/);
   assert.match(plistContent, /<string>[^<]+<\/string>/);
 
-  const macosConfPath = path.resolve('src-tauri/tauri.macos.conf.json');
+  const macosConfPath = fileURLToPath(
+    new URL('../src-tauri/tauri.macos.conf.json', import.meta.url)
+  );
   const macosConf = JSON.parse(fs.readFileSync(macosConfPath, 'utf8'));
   assert.equal(macosConf.bundle?.macOS?.signingIdentity, '-');
   assert.equal(macosConf.bundle?.macOS?.hardenedRuntime, false);

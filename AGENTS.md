@@ -15,11 +15,13 @@
 4. **媒体库视频纯净与剧集合并**：“继续观看”与“最近播放”严禁展示音频/歌单等非视频内容；同剧多集必须经 `mergeMediaBySeries` 合并，仅保留最新单集与进度。
 5. **品牌与图标**：主品牌统一为 `Nocta · 诺塔`（已由「夜幕」更名）；图标母版 [`app-icon.svg`](app-icon.svg) 更新后须运行 `pnpm tauri icon app-icon.svg` 同步生成 `src-tauri/icons/`。
 6. **构建与测试验证**：提交任何代码变更前必须运行 `pnpm build`（`tsc && vite build`）及对应自动化测试（如配置合并变更须跑 `pnpm exec tsx --test scripts/test-config-merge.ts`）确保零错误。
-7. **标准交付工作流（PR + 子代理 Review + 合并发版）**：
-   - **同步建分支与 PR**：开发前先同步 `origin/main`（工作区有他人未提交改动时用 `git fetch && git merge origin/main`，**禁止 `git rebase --autostash`**），切出独立特性分支实现；仅显式 `git add <files>` 提交本次任务文件（**严禁 `git add -A` / `git add .`**），推送后通过 `gh pr create` 创建 PR。
-   - **子代理独立 Review 闭环**：PR 创建后必须启用独立 Code Reviewer 子代理（只读不改码、不直接操作 GitHub 写入）审查完整 diff 与边界场景；若检出问题，须在 PR 分支逐项修复、补齐回归测试并重跑构建验证，推送更新后交由原 Reviewer 子代理复审直至 **`APPROVE`**。
-   - **合并与小版本发布**：复审通过后以 Squash 方式合并至 `main` 并删除特性分支；需要发版时在 `main` 上同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `CHANGELOG.md`，再次运行 `pnpm build` 零错误后提交 `release: v<version>` 并推送 `main` 触发自动发版流水线。
-8. **文档治理与防膨胀**：本文件**只记录硬性约束与跨任务高危架构红线**，总大小**严格控制在 20 KB 以内**以免系统注入截断。更新时须**原地合并/覆写对应章节并删除过时条款**，严禁按时间无限追加新节；普通功能说明与迭代流水归档至 `MEMORY.md` 或 `UI_UX_DESIGN_SPEC.md`。
+7. **按风险分级交付工作流与 Git 纪律**：
+   - **通用纪律**：开发/提交前先同步 `origin/main`（工作区有他人未提交改动时用 `git fetch && git merge origin/main`，**禁止 `git rebase --autostash`**）；仅显式 `git add <files>` 提交本次任务文件（**严禁 `git add -A` / `git add .`**）。
+   - **🟢 轻量改动（直推 `main`，免 PR / 免子代理）**：纯文档、文案/样式微调或约 ≤ 50 行低风险单点小修（不涉及核心状态/持久化/并发），验证构建或单测并自检 `git diff` 后直接提交推送。
+   - **🟡 常规改动（PR + 主代理自查，子代理按需）**：普通 UI 功能、单页交互优化、非核心 Bug 修复，切特性分支提 PR（`gh pr create`），构建与测试通过并自查 diff 后 Squash 合并删分支；用户要求或存在疑点时再启用子代理审查。
+   - **🔴 核心/高危改动（PR + 独立子代理 Review）**：涉及配置同步合并、认证凭据、`libmpv` FFI/缓冲/预加载、macOS OSD 浮层、Rust 代理/中转、CI 发版流水线或跨模块大重构时，须通过特性分支提 PR 并启用只读 Code Reviewer 子代理**重点审查 `git diff` 与关键调用点**；检出 Blocker/Major 修复并针对性复核通过后 Squash 合并删分支。
+   - **小版本发布**：按需集中发版，在 `main` 上同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `CHANGELOG.md`，运行 `pnpm build` 零错误后提交 `release: v<version>` 并推送 `main` 触发自动发版流水线。
+8. **文档治理原则**：本文件聚焦硬性约束与跨任务高危架构红线（不设固定文件大小上限）；更新时尽量原地合并/覆写对应章节并清理过时条款，保持结构清晰精炼；普通功能说明与迭代流水归档至 `MEMORY.md` 或 `UI_UX_DESIGN_SPEC.md`。
 
 ---
 

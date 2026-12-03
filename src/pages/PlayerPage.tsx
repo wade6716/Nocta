@@ -752,17 +752,6 @@ export const PlayerPage: React.FC = () => {
         return;
       }
       lastValidTimeRef.current = cur;
-      const activeAnchor = deltaSeekSessionRef.current.anchorTarget;
-      if (
-        activeAnchor !== null &&
-        !telemetryRef.current.isSeeking &&
-        Math.abs(cur - activeAnchor) <= 1.5
-      ) {
-        deltaSeekSessionRef.current = {
-          ...deltaSeekSessionRef.current,
-          anchorTarget: null,
-        };
-      }
       const pendingSeek = pendingSeekRef.current;
       if (
         pendingSeek &&

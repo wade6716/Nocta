@@ -1,6 +1,7 @@
 // src/stores/useSyncStore.ts
 
 import { create } from 'zustand';
+import { formatHttpErrorMessage } from '../api/http';
 import { WebDavConfig, WebDavSyncDriver, SyncDriverTestResult } from '../api/sync/webdav';
 import { S3Config, S3SyncDriver } from '../api/sync/s3';
 import { SmbConfig, SmbSyncDriver } from '../api/sync/smb';
@@ -394,8 +395,8 @@ export const useSyncStore = create<SyncState>((set, get) => {
         persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
         syncSucceeded = true;
         return { success: true, message: msg };
-      } catch (err: any) {
-        const errorMsg = err?.message || '同步失败，请检查网络或配置信息';
+      } catch (err: unknown) {
+        const errorMsg = formatHttpErrorMessage(err, '同步失败，请检查网络或配置信息');
         set({
           isSyncing: false,
           lastSyncStatus: 'error',

@@ -112,7 +112,7 @@ import {
   DEFAULT_EMBY_USER_AGENT,
   EMBY_USER_AGENT_PRESETS,
 } from '../api/embyClient';
-import { ProxyConfig, ProxyType } from '../api/http';
+import { ProxyConfig, ProxyType, formatHttpErrorMessage } from '../api/http';
 import { ReleaseNotesContent } from '../components/common/UpdateBannerModal';
 
 type TabKey = 'appearance' | 'servers' | 'danmu' | 'danmaku_pref' | 'playback' | 'network' | 'sync' | 'about';
@@ -811,12 +811,12 @@ export const SettingsPage: React.FC = () => {
     try {
       const res = await syncStore.testConnection();
       setSyncTestResult(res);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setSyncTestResult({
         ok: false,
         fileExists: false,
         latency: 0,
-        error: err.message || '测试失败',
+        error: formatHttpErrorMessage(err, '测试失败'),
       });
     } finally {
       setSyncTesting(false);

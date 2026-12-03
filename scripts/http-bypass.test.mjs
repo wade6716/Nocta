@@ -1,0 +1,64 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  buildDirectBypassNoProxy,
+  formatHttpErrorMessage,
+  shouldBypassProxy,
+} from '../src/api/http.ts';
+
+test('buildDirectBypassNoProxy covers domains, IPv4 CIDR, IPv6 CIDR, and exact target IP', () => {
+  assert.equal(
+    buildDirectBypassNoProxy('https://media.example.com:8920/emby/System/Info'),
+    '*,0.0.0.0/0,::/0'
+  );
+  assert.equal(
+    buildDirectBypassNoProxy('http://192.0.2.10:5005/nocta/nocta-sync.json'),
+    '*,0.0.0.0/0,::/0,192.0.2.10'
+  );
+  assert.equal(
+    buildDirectBypassNoProxy('http://[2001:db8::1]:8096/System/Info'),
+    '*,0.0.0.0/0,::/0,2001:db8::1'
+  );
+  assert.equal(
+    buildDirectBypassNoProxy('http://[::1]:5005/dav/'),
+    '*,0.0.0.0/0,::/0,::1'
+  );
+  assert.equal(buildDirectBypassNoProxy(), '*,0.0.0.0/0,::/0');
+  assert.equal(buildDirectBypassNoProxy('not-a-valid-url'), '*,0.0.0.0/0,::/0');
+});
+
+test('formatHttpErrorMessage preserves Tauri string rejections and Error messages', () => {
+  assert.equal(
+    formatHttpErrorMessage(
+      'error sending request for url (http://192.0.2.10:5005/nocta/nocta-sync.json)',
+      'fallback'
+    ),
+    'error sending request for url (http://192.0.2.10:5005/nocta/nocta-sync.json)'
+  );
+  assert.equal(formatHttpErrorMessage('   ', 'fallback'), 'fallback');
+  assert.equal(formatHttpErrorMessage(new Error('network timeout'), 'fallback'), 'network timeout');
+  assert.equal(formatHttpErrorMessage({ message: 'custom error' }, 'fallback'), 'custom error');
+  assert.equal(formatHttpErrorMessage({}, 'fallback'), 'fallback');
+  assert.equal(formatHttpErrorMessage(null, 'fallback'), 'fallback');
+  assert.equal(formatHttpErrorMessage(undefined, 'fallback'), 'fallback');
+});
+
+test('shouldBypassProxy matches IPv4 CIDR rules without hardcoding private networks', () => {
+  assert.equal(shouldBypassProxy('http://192.0.2.10:5005/dav/', ['192.0.2.0/24']), true);
+  assert.equal(shouldBypassProxy('http://192.0.2.10:5005/dav/', ['198.51.100.0/24']), false);
+  assert.equal(shouldBypassProxy('http://192.0.2.10:5005/dav/', []), false);
+});
+
+test('macOS bundle config declares Local Network usage description and ad-hoc signing without hardened runtime', () => {
+  const plistPath = path.resolve('src-tauri/Info.plist');
+  const plistContent = fs.readFileSync(plistPath, 'utf8');
+  assert.match(plistContent, /<key>NSLocalNetworkUsageDescription<\/key>/);
+  assert.match(plistContent, /<string>[^<]+<\/string>/);
+
+  const macosConfPath = path.resolve('src-tauri/tauri.macos.conf.json');
+  const macosConf = JSON.parse(fs.readFileSync(macosConfPath, 'utf8'));
+  assert.equal(macosConf.bundle?.macOS?.signingIdentity, '-');
+  assert.equal(macosConf.bundle?.macOS?.hardenedRuntime, false);
+});

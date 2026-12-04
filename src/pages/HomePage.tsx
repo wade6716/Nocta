@@ -318,10 +318,14 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
               );
               if (!isStale() && auth?.AccessToken) {
                 const tokenChanged = auth.AccessToken !== targetServer.accessToken;
-                useAuthStore.getState().updateServer(targetServer.id, {
-                  userId: auth.User?.Id || targetServer.userId,
-                  accessToken: auth.AccessToken,
-                });
+                useAuthStore.getState().updateServer(
+                  targetServer.id,
+                  {
+                    userId: auth.User?.Id || targetServer.userId,
+                    accessToken: auth.AccessToken,
+                  },
+                  { silent: true }
+                );
                 if (tokenChanged) {
                   return;
                 }

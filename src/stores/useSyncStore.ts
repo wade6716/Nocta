@@ -13,6 +13,7 @@ import {
   applyConfigToStores,
 } from '../services/configBackupService';
 import {
+  getLocalConfigMutationSeq,
   isOsdOverlayWindow,
   registerLocalConfigMutationListener,
 } from '../services/configSyncMeta';
@@ -48,17 +49,35 @@ export interface SyncState {
 
 const SYNC_CONFIG_KEY = 'nocta_sync_configuration_v1';
 const AUTO_SYNC_DEBOUNCE_MS = 4000;
-const AUTO_SYNC_TRAILING_MS = 1500;
+const AUTO_SYNC_FAST_DEBOUNCE_MS = 300;
+const AUTO_SYNC_TRAILING_MS = 1200;
+
+const HIGH_PRIORITY_SYNC_REASONS = new Set([
+  'emby_server_upsert',
+  'emby_server_update',
+  'emby_server_remove',
+  'danmu_server_add',
+  'danmu_server_update',
+  'danmu_server_remove',
+]);
 
 let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let autoSyncScheduledAt = 0;
+let autoSyncTimerHighPriority = false;
 let pendingAutoSync = false;
+let pendingAutoSyncFast = false;
+let pendingFailedRetryUsed = false;
 
 function cancelScheduledAutoSync() {
   if (autoSyncTimer) {
     clearTimeout(autoSyncTimer);
     autoSyncTimer = null;
   }
+  autoSyncScheduledAt = 0;
+  autoSyncTimerHighPriority = false;
   pendingAutoSync = false;
+  pendingAutoSyncFast = false;
+  pendingFailedRetryUsed = false;
 }
 
 const DEFAULT_WEBDAV: WebDavConfig = {
@@ -121,7 +140,7 @@ function loadInitialSyncState() {
     smb: DEFAULT_SMB,
     encryptionPassphrase: '',
     autoSyncOnStartup: false,
-    autoSyncOnChange: false,
+    autoSyncOnChange: true,
     lastSyncTime: null,
     lastSyncStatus: 'idle' as const,
     lastSyncMessage: null,
@@ -163,25 +182,57 @@ function getSyncDriver(
   }
 }
 
-function scheduleDebouncedAutoSync(delayMs: number = AUTO_SYNC_DEBOUNCE_MS) {
+function scheduleDebouncedAutoSync(
+  delayMs: number = AUTO_SYNC_DEBOUNCE_MS,
+  options?: { highPriority?: boolean; fromUserMutation?: boolean }
+) {
   if (typeof window === 'undefined' || isOsdOverlayWindow()) return;
   const state = useSyncStore.getState();
   if (!state.enabled || !state.autoSyncOnChange) return;
 
+  if (options?.fromUserMutation) {
+    pendingFailedRetryUsed = false;
+  }
+
   if (state.isSyncing) {
     pendingAutoSync = true;
+    if (options?.highPriority) {
+      pendingAutoSyncFast = true;
+    }
+    return;
+  }
+
+  const now = Date.now();
+  const targetAt = now + Math.max(0, delayMs);
+  const incomingHighPriority = Boolean(options?.highPriority);
+  // 若已有更早触发的高优先级定时器，不被后续普通变更向后推迟；普通变更之间仍保持标准尾部防抖
+  if (
+    autoSyncTimer &&
+    autoSyncTimerHighPriority &&
+    !incomingHighPriority &&
+    autoSyncScheduledAt > 0 &&
+    autoSyncScheduledAt <= targetAt
+  ) {
     return;
   }
 
   if (autoSyncTimer) {
     clearTimeout(autoSyncTimer);
   }
+  autoSyncScheduledAt = targetAt;
+  autoSyncTimerHighPriority = incomingHighPriority;
   autoSyncTimer = setTimeout(() => {
+    const wasHighPriority = autoSyncTimerHighPriority;
     autoSyncTimer = null;
+    autoSyncScheduledAt = 0;
+    autoSyncTimerHighPriority = false;
     const latest = useSyncStore.getState();
     if (!latest.enabled || !latest.autoSyncOnChange) return;
     if (latest.isSyncing) {
       pendingAutoSync = true;
+      if (wasHighPriority) {
+        pendingAutoSyncFast = true;
+      }
       return;
     }
     void latest.syncNow('smart_merge').then((res) => {
@@ -189,7 +240,28 @@ function scheduleDebouncedAutoSync(delayMs: number = AUTO_SYNC_DEBOUNCE_MS) {
         console.warn('[Nocta Sync] 变更自动同步未完成:', res.message);
       }
     });
-  }, delayMs);
+  }, Math.max(0, delayMs));
+}
+
+function flushPendingAutoSync() {
+  if (typeof window === 'undefined' || isOsdOverlayWindow()) return;
+  if (!autoSyncTimer && !pendingAutoSync) return;
+  const latest = useSyncStore.getState();
+  if (!latest.enabled || !latest.autoSyncOnChange || latest.isSyncing) return;
+
+  if (autoSyncTimer) {
+    clearTimeout(autoSyncTimer);
+    autoSyncTimer = null;
+    autoSyncScheduledAt = 0;
+    autoSyncTimerHighPriority = false;
+  }
+  pendingAutoSync = false;
+  pendingAutoSyncFast = false;
+  void latest.syncNow('smart_merge').then((res) => {
+    if (!res.success) {
+      console.warn('[Nocta Sync] 窗口隐藏/退出前刷新同步未完成:', res.message);
+    }
+  });
 }
 
 export const useSyncStore = create<SyncState>((set, get) => {
@@ -254,6 +326,8 @@ export const useSyncStore = create<SyncState>((set, get) => {
       if (autoSyncTimer) {
         clearTimeout(autoSyncTimer);
         autoSyncTimer = null;
+        autoSyncScheduledAt = 0;
+        autoSyncTimerHighPriority = false;
       }
 
       set({ isSyncing: true, lastSyncStatus: 'syncing' });
@@ -262,10 +336,12 @@ export const useSyncStore = create<SyncState>((set, get) => {
       });
       const passphrase = state.encryptionPassphrase?.trim() || undefined;
       let syncSucceeded = false;
+      let lastHandledMutationSeq = -1;
 
       try {
         if (mode === 'upload_only') {
           // 单向强制推送到远端
+          lastHandledMutationSeq = getLocalConfigMutationSeq();
           const payload = await exportLocalConfig({ includeSecrets: true, passphrase });
           await driver.upload(JSON.stringify(payload, null, 2));
 
@@ -323,6 +399,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
 
         if (!remoteRaw) {
           // 远端文件尚未生成，初始化推送
+          lastHandledMutationSeq = getLocalConfigMutationSeq();
           const payload = await exportLocalConfig({ includeSecrets: true, passphrase });
           await driver.upload(JSON.stringify(payload, null, 2));
 
@@ -340,52 +417,118 @@ export const useSyncStore = create<SyncState>((set, get) => {
         }
 
         // 远端存在配置文件，执行解析并基于语义时间戳的智能双向合并
-        const { payload: remotePayload, data: remoteData } = await parseBackupPayload(
+        const { payload: initialRemotePayload, data: initialRemoteData } = await parseBackupPayload(
           remoteRaw,
           passphrase
         );
-        const localData = getLocalConfigSnapshot({ includeSecrets: true });
-        const report = mergeConfigDataWithReport(localData, remoteData, {
-          remoteExportedAt: remotePayload.exportedAt,
-          lastSyncTime: state.lastSyncTime,
-          source: 'cloud_sync',
-        });
 
-        // 仅在本地确有变化时以 replace 模式单次落盘，避免二次合并复活已删条目
-        const stats = report.localChanged
-          ? applyConfigToStores(report.merged, 'replace', {
-              skipMediaCacheClear: !report.serversOrProxyChanged,
-            })
-          : {
-              serverCount: report.merged.servers.length,
-              danmuServerCount: report.merged.danmuServers.length,
-              bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
-              layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
-              blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
-            };
-
-        // 仅在合并结果与远端存在差异时回写远端（无论明文还是加密均写入同一份权威合并快照）
+        let currentRemoteData = initialRemoteData;
+        let currentRemoteExportedAt = initialRemotePayload.exportedAt;
+        let currentLastSyncTime = state.lastSyncTime;
+        let anyLocalChanged = false;
+        let anyRemoteChanged = false;
         let uploadedExportedAt = 0;
-        if (report.remoteChanged) {
-          const mergedPayload = await exportLocalConfig({
-            includeSecrets: true,
-            passphrase,
-            snapshotOverride: report.merged,
+        let finalStats = {
+          serverCount: 0,
+          danmuServerCount: 0,
+          bindingCount: 0,
+          layoutCount: 0,
+          blockedWordCount: 0,
+        };
+
+        // 最多执行两轮合并：若在异步加密或上传期间发生新的本地修改（如刚修改 Emby 密码），
+        // 立刻基于最新快照补跑一轮合并回写，绝不把并发改密码前的旧快照留在远端。
+        for (let pass = 0; pass < 2; pass++) {
+          let seqAtSnapshot = getLocalConfigMutationSeq();
+          let localData = getLocalConfigSnapshot({ includeSecrets: true });
+          let report = mergeConfigDataWithReport(localData, currentRemoteData, {
+            remoteExportedAt: currentRemoteExportedAt,
+            lastSyncTime: currentLastSyncTime,
+            source: 'cloud_sync',
           });
-          uploadedExportedAt = mergedPayload.exportedAt;
-          await driver.upload(JSON.stringify(mergedPayload, null, 2));
+
+          // 仅在本地确有变化时以 replace 模式单次落盘，避免二次合并复活已删条目
+          const stats = report.localChanged
+            ? applyConfigToStores(report.merged, 'replace', {
+                skipMediaCacheClear: !report.serversOrProxyChanged,
+              })
+            : {
+                serverCount: report.merged.servers.length,
+                danmuServerCount: report.merged.danmuServers.length,
+                bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
+                layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
+                blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
+              };
+          finalStats = stats;
+          if (report.localChanged) anyLocalChanged = true;
+
+          // 仅在合并结果与远端存在差异时回写远端（无论明文还是加密均写入同一份权威合并快照）
+          if (report.remoteChanged) {
+            let mergedPayload = await exportLocalConfig({
+              includeSecrets: true,
+              passphrase,
+              snapshotOverride: report.merged,
+            });
+
+            // 若在异步 PBKDF2 加密期间本地又发生了新改动，上传前先重算合并，避免推送过期密码
+            if (getLocalConfigMutationSeq() !== seqAtSnapshot) {
+              seqAtSnapshot = getLocalConfigMutationSeq();
+              localData = getLocalConfigSnapshot({ includeSecrets: true });
+              report = mergeConfigDataWithReport(localData, currentRemoteData, {
+                remoteExportedAt: currentRemoteExportedAt,
+                lastSyncTime: currentLastSyncTime,
+                source: 'cloud_sync',
+              });
+              if (report.localChanged) {
+                finalStats = applyConfigToStores(report.merged, 'replace', {
+                  skipMediaCacheClear: !report.serversOrProxyChanged,
+                });
+                anyLocalChanged = true;
+              } else {
+                finalStats = {
+                  serverCount: report.merged.servers.length,
+                  danmuServerCount: report.merged.danmuServers.length,
+                  bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
+                  layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
+                  blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
+                };
+              }
+              if (report.remoteChanged) {
+                mergedPayload = await exportLocalConfig({
+                  includeSecrets: true,
+                  passphrase,
+                  snapshotOverride: report.merged,
+                });
+              }
+            }
+
+            if (report.remoteChanged) {
+              await driver.upload(JSON.stringify(mergedPayload, null, 2));
+              uploadedExportedAt = mergedPayload.exportedAt;
+              anyRemoteChanged = true;
+              currentRemoteData = report.merged;
+              currentRemoteExportedAt = uploadedExportedAt;
+              currentLastSyncTime = Math.max(currentLastSyncTime || 0, uploadedExportedAt);
+            }
+          }
+
+          // 若整个合并+上传期间没有新的并发本地改动，直接结束；否则补跑第 2 轮把并发新改动同步上去
+          lastHandledMutationSeq = seqAtSnapshot;
+          if (getLocalConfigMutationSeq() === seqAtSnapshot) {
+            break;
+          }
         }
 
-        const summary = `(${stats.serverCount} 个服务器, ${stats.danmuServerCount} 个弹幕节点, ${stats.bindingCount} 个弹幕绑定)`;
-        const msg = !report.localChanged && !report.remoteChanged
+        const summary = `(${finalStats.serverCount} 个服务器, ${finalStats.danmuServerCount} 个弹幕节点, ${finalStats.bindingCount} 个弹幕绑定)`;
+        const msg = !anyLocalChanged && !anyRemoteChanged
           ? `双端配置已是最新，无需更新 ${summary}`
-          : report.remoteChanged && !report.localChanged
+          : anyRemoteChanged && !anyLocalChanged
           ? `本地变更已合并并推送至远端 ${summary}`
-          : report.localChanged && !report.remoteChanged
+          : anyLocalChanged && !anyRemoteChanged
           ? `已从远端同步最新配置到本地 ${summary}`
           : `智能同步完成：已双向合并并写回远端 ${summary}`;
 
-        const now = Math.max(Date.now(), remotePayload.exportedAt || 0, uploadedExportedAt);
+        const now = Math.max(Date.now(), initialRemotePayload.exportedAt || 0, uploadedExportedAt);
         set({
           isSyncing: false,
           lastSyncTime: now,
@@ -405,10 +548,26 @@ export const useSyncStore = create<SyncState>((set, get) => {
         persistSyncState({ ...get(), lastSyncStatus: 'error', lastSyncMessage: errorMsg });
         return { success: false, message: errorMsg };
       } finally {
+        if (syncSucceeded) {
+          pendingFailedRetryUsed = false;
+          if (lastHandledMutationSeq >= 0 && getLocalConfigMutationSeq() === lastHandledMutationSeq) {
+            pendingAutoSync = false;
+            pendingAutoSyncFast = false;
+          }
+        }
         if (pendingAutoSync) {
+          const shouldFast = pendingAutoSyncFast;
           pendingAutoSync = false;
+          pendingAutoSyncFast = false;
           if (syncSucceeded) {
-            scheduleDebouncedAutoSync(AUTO_SYNC_TRAILING_MS);
+            scheduleDebouncedAutoSync(
+              shouldFast ? AUTO_SYNC_FAST_DEBOUNCE_MS : AUTO_SYNC_TRAILING_MS,
+              { highPriority: shouldFast }
+            );
+          } else if (!pendingFailedRetryUsed) {
+            // 若前一次并发同步因瞬时网络抖动失败，对期间产生的新变更允许有界补试 1 次，避免静默丢弃改密推送
+            pendingFailedRetryUsed = true;
+            scheduleDebouncedAutoSync(AUTO_SYNC_TRAILING_MS, { highPriority: shouldFast });
           }
         }
       }
@@ -416,10 +575,26 @@ export const useSyncStore = create<SyncState>((set, get) => {
   };
 });
 
-// 仅在主窗口订阅本地配置变更，按防抖间隔自动触发智能合并推送（严禁在 macOS OSD 浮层窗口触发）
+// 仅在主窗口订阅本地配置变更，按优先级防抖自动触发智能合并推送（严禁在 macOS OSD 浮层窗口触发）
 if (!isOsdOverlayWindow()) {
-  registerLocalConfigMutationListener(() => {
-    scheduleDebouncedAutoSync(AUTO_SYNC_DEBOUNCE_MS);
+  registerLocalConfigMutationListener((reason) => {
+    const highPriority = HIGH_PRIORITY_SYNC_REASONS.has(reason);
+    scheduleDebouncedAutoSync(
+      highPriority ? AUTO_SYNC_FAST_DEBOUNCE_MS : AUTO_SYNC_DEBOUNCE_MS,
+      { highPriority, fromUserMutation: true }
+    );
   });
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', flushPendingAutoSync);
+    window.addEventListener('beforeunload', flushPendingAutoSync);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingAutoSync();
+      }
+    });
+  }
 }
 

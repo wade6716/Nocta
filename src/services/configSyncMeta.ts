@@ -66,6 +66,7 @@ type MutationListener = (reason: string) => void;
 
 const mutationListeners = new Set<MutationListener>();
 let syncApplySuppressionDepth = 0;
+let localConfigMutationSeq = 0;
 
 /**
  * 判断当前是否处于 macOS 原生全屏 OSD 独立浮层窗口（?osd=1）。
@@ -242,8 +243,13 @@ export function registerLocalConfigMutationListener(listener: MutationListener):
   };
 }
 
+export function getLocalConfigMutationSeq(): number {
+  return localConfigMutationSeq;
+}
+
 export function notifyLocalConfigMutated(reason: string): void {
   if (isApplyingSyncedConfig() || isOsdOverlayWindow()) return;
+  localConfigMutationSeq += 1;
   mutationListeners.forEach((listener) => {
     try {
       listener(reason);

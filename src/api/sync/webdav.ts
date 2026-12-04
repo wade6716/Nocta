@@ -177,6 +177,8 @@ export class WebDavSyncDriver {
           method: 'GET',
           headers: {
             Accept: 'application/json, */*',
+            'Cache-Control': 'no-cache, no-store',
+            Pragma: 'no-cache',
           },
         }
       );
@@ -229,6 +231,8 @@ export class WebDavSyncDriver {
         method: 'GET',
         headers: {
           Accept: 'application/json, text/plain, */*',
+          'Cache-Control': 'no-cache, no-store',
+          Pragma: 'no-cache',
         },
       }
     );

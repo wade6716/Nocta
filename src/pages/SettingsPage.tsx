@@ -95,6 +95,7 @@ import {
   hasUnignoredUpdate,
   useUpdaterStore,
 } from '../stores/useUpdaterStore';
+import { getEmbyServerSemanticKey } from '../services/configMerge';
 import {
   exportLocalConfig,
   parseBackupPayload,
@@ -306,6 +307,15 @@ export const SettingsPage: React.FC = () => {
     setRevealedPasswords((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  // 根据快照解析当前 Store 中最新的目标服务器（避免启动/后台同步触发规范 ID 收敛后按旧 ID 更新静默失效）
+  const resolveLiveEditingServer = (snapshot: SavedServer): SavedServer | undefined => {
+    const latestList = useAuthStore.getState().servers;
+    const byId = latestList.find((s) => s.id === snapshot.id);
+    if (byId) return byId;
+    const key = getEmbyServerSemanticKey(snapshot);
+    return latestList.find((s) => getEmbyServerSemanticKey(s) === key);
+  };
+
   // 保存 Emby 表单
   const handleSaveEmbyServer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -321,32 +331,35 @@ export const SettingsPage: React.FC = () => {
     const cleanUser = embyFormUser.trim();
     const cleanUa = embyFormUserAgent.trim() || undefined;
     const cleanBackupLines = sanitizeBackupLines(embyFormBackupLines);
+    const initialLiveTarget = editingEmbyServer
+      ? resolveLiveEditingServer(editingEmbyServer) || editingEmbyServer
+      : null;
     const formProxy = resolveLineProxyPolicy(
       embyFormPrimaryProxyMode,
-      { directLibrary: embyFormDirectLibrary, proxyConfig: editingEmbyServer?.proxyConfig },
+      { directLibrary: embyFormDirectLibrary, proxyConfig: initialLiveTarget?.proxyConfig },
       globalProxyConfig,
       'library'
     ).proxyConfig;
 
-    if (editingEmbyServer) {
-      const urlChanged = getServerPrimaryUrl(editingEmbyServer) !== cleanUrl;
-      const userChanged = editingEmbyServer.username.trim() !== cleanUser;
+    if (initialLiveTarget) {
+      const urlChanged = getServerPrimaryUrl(initialLiveTarget) !== cleanUrl;
+      const userChanged = initialLiveTarget.username.trim() !== cleanUser;
       const passwordChanged =
-        editingEmbyServer.password === undefined
+        initialLiveTarget.password === undefined
           ? embyFormPass.length > 0
-          : embyFormPass !== editingEmbyServer.password;
+          : embyFormPass !== initialLiveTarget.password;
       const needReauth =
-        !editingEmbyServer.accessToken || urlChanged || userChanged || passwordChanged;
+        !initialLiveTarget.accessToken || urlChanged || userChanged || passwordChanged;
 
       // 仅修改显示名称、User-Agent、直连选项或备用线路时直接就地更新，不强制重新登录
       if (!needReauth) {
-        const directLibChanged = Boolean(editingEmbyServer.directLibrary) !== embyFormDirectLibrary;
+        const directLibChanged = Boolean(initialLiveTarget.directLibrary) !== embyFormDirectLibrary;
         const lineConfigChanged =
-          normalizeRouteProxyMode(editingEmbyServer.primaryProxyMode) !== embyFormPrimaryProxyMode ||
-          JSON.stringify(sanitizeBackupLines(editingEmbyServer.backupLines)) !==
+          normalizeRouteProxyMode(initialLiveTarget.primaryProxyMode) !== embyFormPrimaryProxyMode ||
+          JSON.stringify(sanitizeBackupLines(initialLiveTarget.backupLines)) !==
             JSON.stringify(cleanBackupLines);
-        updateEmbyServer(editingEmbyServer.id, {
-          name: embyFormName.trim() || editingEmbyServer.name || 'Emby Server',
+        updateEmbyServer(initialLiveTarget.id, {
+          name: embyFormName.trim() || initialLiveTarget.name || 'Emby Server',
           primaryUrl: cleanUrl,
           primaryProxyMode: embyFormPrimaryProxyMode,
           backupLines: cleanBackupLines,
@@ -354,7 +367,7 @@ export const SettingsPage: React.FC = () => {
           directLibrary: embyFormDirectLibrary,
           directPlayback: embyFormDirectPlayback,
         });
-        if ((directLibChanged || lineConfigChanged) && editingEmbyServer.id === currentServerId) {
+        if ((directLibChanged || lineConfigChanged) && initialLiveTarget.id === currentServerId) {
           clearMediaCache();
         }
         setEmbyTesting(false);
@@ -379,32 +392,62 @@ export const SettingsPage: React.FC = () => {
     const nowTs = Date.now();
 
     if (editingEmbyServer) {
-      const urlChanged = getServerPrimaryUrl(editingEmbyServer) !== cleanUrl;
+      // 异步校验完成后重新按 ID / 语义键解析最新条目，避免后台同步收敛 ID 导致更新静默丢失
+      const liveTarget = resolveLiveEditingServer(editingEmbyServer);
+      const refTarget = liveTarget || editingEmbyServer;
+      const urlChanged = getServerPrimaryUrl(refTarget) !== cleanUrl;
       const nextPassword =
-        editingEmbyServer.password === undefined && !embyFormPass ? undefined : embyFormPass;
-      updateEmbyServer(editingEmbyServer.id, {
-        name: embyFormName.trim() || 'Emby Server',
-        url: cleanUrl,
-        primaryUrl: cleanUrl,
-        primaryProxyMode: embyFormPrimaryProxyMode,
-        backupLines: cleanBackupLines,
-        username: cleanUser,
-        password: nextPassword,
-        userAgent: cleanUa,
-        directLibrary: embyFormDirectLibrary,
-        directPlayback: embyFormDirectPlayback,
-        userId: authRes?.User?.Id ?? (urlChanged ? '' : editingEmbyServer.userId),
-        accessToken: authRes?.AccessToken ?? (urlChanged ? '' : editingEmbyServer.accessToken),
-        lastTestOk: !!authRes,
-        lastLatencyMs: saveLatencyMs,
-        lastTestError: authRes ? undefined : '连接或登录校验未通过',
-        lastTestAt: nowTs,
-        primaryLastTestOk: !!authRes,
-        primaryLastLatencyMs: saveLatencyMs,
-        primaryLastTestError: authRes ? undefined : '连接或登录校验未通过',
-        primaryLastTestAt: nowTs,
-      });
-      if (editingEmbyServer.id === currentServerId) {
+        refTarget.password === undefined && !embyFormPass ? undefined : embyFormPass;
+      if (liveTarget) {
+        updateEmbyServer(liveTarget.id, {
+          name: embyFormName.trim() || 'Emby Server',
+          url: cleanUrl,
+          primaryUrl: cleanUrl,
+          primaryProxyMode: embyFormPrimaryProxyMode,
+          backupLines: cleanBackupLines,
+          username: cleanUser,
+          password: nextPassword,
+          userAgent: cleanUa,
+          directLibrary: embyFormDirectLibrary,
+          directPlayback: embyFormDirectPlayback,
+          userId: authRes?.User?.Id ?? (urlChanged ? '' : liveTarget.userId),
+          accessToken: authRes?.AccessToken ?? (urlChanged ? '' : liveTarget.accessToken),
+          lastTestOk: !!authRes,
+          lastLatencyMs: saveLatencyMs,
+          lastTestError: authRes ? undefined : '连接或登录校验未通过',
+          lastTestAt: nowTs,
+          primaryLastTestOk: !!authRes,
+          primaryLastLatencyMs: saveLatencyMs,
+          primaryLastTestError: authRes ? undefined : '连接或登录校验未通过',
+          primaryLastTestAt: nowTs,
+        });
+        if (liveTarget.id === useAuthStore.getState().currentServerId) {
+          clearMediaCache();
+        }
+      } else {
+        addOrUpdateServer({
+          id: refTarget.id || crypto.randomUUID(),
+          name: embyFormName.trim() || 'Emby Server',
+          url: cleanUrl,
+          primaryUrl: cleanUrl,
+          primaryProxyMode: embyFormPrimaryProxyMode,
+          backupLines: cleanBackupLines,
+          userId: authRes?.User?.Id ?? (urlChanged ? '' : refTarget.userId),
+          username: cleanUser,
+          accessToken: authRes?.AccessToken ?? (urlChanged ? '' : refTarget.accessToken),
+          password: nextPassword,
+          userAgent: cleanUa,
+          directLibrary: embyFormDirectLibrary,
+          directPlayback: embyFormDirectPlayback,
+          lastTestOk: !!authRes,
+          lastLatencyMs: saveLatencyMs,
+          lastTestError: authRes ? undefined : '连接或登录校验未通过',
+          lastTestAt: nowTs,
+          primaryLastTestOk: !!authRes,
+          primaryLastLatencyMs: saveLatencyMs,
+          primaryLastTestError: authRes ? undefined : '连接或登录校验未通过',
+          primaryLastTestAt: nowTs,
+        });
         clearMediaCache();
       }
     } else {
@@ -1093,6 +1136,63 @@ export const SettingsPage: React.FC = () => {
 
               {/* 流媒体测速实时进度横幅 */}
               {!isAddingEmby && !editingEmbyServer && <ActiveServersSpeedBanner />}
+
+              {/* 多端同步状态提示（修改服务器密码/线路后及时反馈远端同步状态或一键补同步） */}
+              {syncStore.enabled &&
+                (syncStore.isSyncing ||
+                  syncStore.lastSyncStatus === 'error' ||
+                  !syncStore.autoSyncOnChange) && (() => {
+                  const bannerText = syncStore.isSyncing
+                    ? '正在将最新服务器与密码变更同步至远端…'
+                    : syncStore.lastSyncStatus === 'error'
+                    ? `上次远端同步失败（${syncStore.lastSyncMessage || '请检查网络或配置'}），本机新密码仍已保留`
+                    : '已启用配置同步，但未开启「变更时自动同步」，修改密码后需手动同步才会写入远端';
+                  return (
+                    <div
+                      className={`rounded-xl px-3.5 py-2.5 border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        syncStore.isSyncing
+                          ? 'bg-primary/10 border-primary/25 text-sky-300'
+                          : syncStore.lastSyncStatus === 'error'
+                          ? 'bg-red-500/10 border-red-500/25 text-red-300'
+                          : 'bg-amber-500/10 border-amber-500/25 text-amber-300'
+                      }`}
+                    >
+                      <div className="flex items-center space-x-2 min-w-0">
+                        {syncStore.isSyncing ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+                        ) : (
+                          <Cloud className="w-3.5 h-3.5 flex-shrink-0" />
+                        )}
+                        <span className="truncate" title={bannerText}>
+                          {bannerText}
+                        </span>
+                      </div>
+                      {!syncStore.isSyncing && (
+                        <div className="flex items-center space-x-2 flex-shrink-0">
+                          {!syncStore.autoSyncOnChange && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                syncStore.updateSyncConfig({ autoSyncOnChange: true });
+                                void syncStore.syncNow('smart_merge');
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium transition cursor-pointer"
+                            >
+                              开启自动同步并推送
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void syncStore.syncNow('smart_merge')}
+                            className="px-2.5 py-1 rounded-lg bg-primary/80 hover:bg-primary text-white text-[11px] font-medium transition cursor-pointer"
+                          >
+                            {syncStore.lastSyncStatus === 'error' ? '重试同步' : '立即同步'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
               {/* 新增或编辑表单 */}
               {(isAddingEmby || editingEmbyServer) && (
@@ -3018,7 +3118,7 @@ export const SettingsPage: React.FC = () => {
 
                     <label
                       className="flex items-center space-x-2 text-xs text-gray-300 cursor-pointer"
-                      title="修改服务器密码、线路、弹幕节点或偏好设置后，延迟 4 秒自动合并并推送至远端"
+                      title="修改服务器密码/线路/弹幕节点后立即合并并推送至远端，其余偏好设置延迟 4 秒自动推送"
                     >
                       <input
                         type="checkbox"

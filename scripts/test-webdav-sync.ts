@@ -150,3 +150,153 @@ test('WebDavSyncDriver upgrades on HTTP 400 HTTPS hint and preserves 400 when HT
     }
   );
 });
+
+test('WebDavSyncDriver.download sends no-cache headers and syncNow re-uploads concurrent password edits', async () => {
+  const storageMap = new Map<string, string>();
+  const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const mockStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+    clear: () => {
+      storageMap.clear();
+    },
+    key: (idx: number) => Array.from(storageMap.keys())[idx] ?? null,
+    get length() {
+      return storageMap.size;
+    },
+  } as Storage;
+  (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+
+  const getHeadersSeen: Record<string, string>[] = [];
+  const uploadedPayloads: any[] = [];
+  let remoteBody = JSON.stringify({
+    version: 1,
+    exportedAt: 1000,
+    clientVersion: '0.3.17',
+    deviceId: 'remote-dev',
+    encrypted: false,
+    data: {
+      servers: [
+        {
+          id: 'srv-1',
+          name: 'Demo Emby',
+          url: 'https://emby.example.com',
+          primaryUrl: 'https://emby.example.com',
+          primaryProxyMode: 'follow',
+          backupLines: [],
+          activeLineId: 'primary',
+          userId: 'u-1',
+          username: 'demo-user',
+          accessToken: 'tok-old',
+          password: 'old-password',
+          credentialsUpdatedAt: 1000,
+          lastActive: 1000,
+        },
+      ],
+      currentServerId: 'srv-1',
+      danmuServers: [],
+      activeDanmuServerId: '',
+      danmakuSettings: { blockedWords: [] },
+      globalProxyConfig: { type: 'system' },
+      engineType: 'mpv',
+      videoLayouts: {},
+      itemOffsets: {},
+      danmakuBindings: {},
+      skipSegments: {},
+      skipSettings: {},
+    },
+  });
+
+  try {
+    const [{ useAuthStore }, { useSyncStore }] = await Promise.all([
+      import('../src/stores/useAuthStore'),
+      import('../src/stores/useSyncStore'),
+    ]);
+
+    useAuthStore.getState().importServers(
+      [
+        {
+          id: 'srv-1',
+          name: 'Demo Emby',
+          url: 'https://emby.example.com',
+          primaryUrl: 'https://emby.example.com',
+          primaryProxyMode: 'follow',
+          backupLines: [],
+          activeLineId: 'primary',
+          userId: 'u-1',
+          username: 'demo-user',
+          accessToken: 'tok-mid',
+          password: 'mid-password',
+          credentialsUpdatedAt: 2000,
+          lastActive: 2000,
+        },
+      ],
+      'replace',
+      'srv-1'
+    );
+
+    useSyncStore.getState().updateWebDavConfig({
+      url: 'https://dav.example.com/nocta',
+      username: 'demo-user',
+      password: 'dav-password',
+      fileName: 'nocta-sync.json',
+    });
+    useSyncStore.getState().updateSyncConfig({
+      enabled: true,
+      provider: 'webdav',
+      autoSyncOnStartup: true,
+      autoSyncOnChange: false,
+      encryptionPassphrase: '',
+    });
+
+    await withMockFetch(
+      async (_input, init) => {
+        const method = (init?.method || 'GET').toUpperCase();
+        if (method === 'GET') {
+          getHeadersSeen.push((init?.headers as Record<string, string>) || {});
+          return new Response(remoteBody, { status: 200, statusText: 'OK' });
+        }
+        if (method === 'PUT') {
+          const bodyStr = String(init?.body || '');
+          const parsed = JSON.parse(bodyStr);
+          uploadedPayloads.push(parsed);
+          remoteBody = bodyStr;
+          // 模拟首次上传在途时用户修改了 Emby 密码
+          if (uploadedPayloads.length === 1) {
+            useAuthStore.getState().updateServer('srv-1', {
+              password: 'latest-password-during-upload',
+              accessToken: 'tok-latest',
+            });
+          }
+          return new Response(null, { status: 204, statusText: 'No Content' });
+        }
+        return new Response(null, { status: 405 });
+      },
+      async () => {
+        const res = await useSyncStore.getState().syncNow('smart_merge');
+        assert.equal(res.success, true);
+      }
+    );
+
+    assert.ok(getHeadersSeen.length >= 1);
+    assert.equal(getHeadersSeen[0]['Cache-Control'], 'no-cache, no-store');
+    assert.equal(getHeadersSeen[0]['Pragma'], 'no-cache');
+
+    // 第 1 次上传 mid-password，检测到在途密码变更后立即补跑第 2 轮把 latest-password-during-upload 写入远端
+    assert.equal(uploadedPayloads.length, 2);
+    assert.equal(uploadedPayloads[0].data.servers[0].password, 'mid-password');
+    assert.equal(uploadedPayloads[1].data.servers[0].password, 'latest-password-during-upload');
+    assert.equal(useAuthStore.getState().servers[0].password, 'latest-password-during-upload');
+  } finally {
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
+    }
+  }
+});

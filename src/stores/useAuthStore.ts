@@ -141,7 +141,11 @@ interface AuthState {
     server: Omit<SavedServer, 'lastActive'>,
     options?: { makeCurrent?: boolean }
   ) => void;
-  updateServer: (id: string, updates: Partial<Omit<SavedServer, 'id' | 'lastActive'>>) => void;
+  updateServer: (
+    id: string,
+    updates: Partial<Omit<SavedServer, 'id' | 'lastActive'>>,
+    options?: { silent?: boolean }
+  ) => void;
   removeServer: (id: string) => void;
   setCurrentServer: (id: string) => void;
   switchServerLine: (serverId: string, lineId: string) => void;
@@ -437,12 +441,31 @@ export const useAuthStore = create<AuthState>((set, get) => {
       const now = Date.now();
       let savedSnapshot: SavedServer | null = null;
       set((state) => {
-        const existingIdx = state.servers.findIndex((s) => s.id === serverData.id);
+        let existingIdx = state.servers.findIndex((s) => s.id === serverData.id);
+        if (existingIdx < 0) {
+          const incomingPrimary = getServerPrimaryUrl({
+            url: serverData.url,
+            primaryUrl: serverData.primaryUrl,
+          });
+          const incomingUser = (serverData.username || '').trim();
+          if (incomingPrimary && incomingUser) {
+            const incomingKey = getEmbyServerSemanticKey({
+              url: serverData.url,
+              primaryUrl: serverData.primaryUrl,
+              username: incomingUser,
+            });
+            existingIdx = state.servers.findIndex(
+              (s) => getEmbyServerSemanticKey(s) === incomingKey
+            );
+          }
+        }
         const prev = existingIdx >= 0 ? state.servers[existingIdx] : undefined;
 
         const baseReconciled = reconcileServerLines<SavedServer>({
           ...(prev || {}),
           ...serverData,
+          // 若按主线路+用户名命中既有服务器，保留原有规范 ID 避免重复条目与旧密码残留
+          id: prev ? prev.id : serverData.id,
           primaryUrl: serverData.primaryUrl || serverData.url,
           primaryLineName:
             'primaryLineName' in serverData ? serverData.primaryLineName : prev?.primaryLineName,
@@ -552,11 +575,14 @@ export const useAuthStore = create<AuthState>((set, get) => {
     /**
      * 就地更新已保存服务器的信息（名称 / 地址 / 备用线路 / 账号 / 令牌 / 代理等）。
      * 不改变当前选中的服务器，也不刷新 lastActive 排序，仅用于"编辑服务器信息"场景。
+     * 当 options.silent 为 true 时（如首页 401 静默刷新访问令牌），仅更新本地会话状态，
+     * 绝不抬高 credentialsUpdatedAt 或触发云端自动同步，避免覆盖他端/本机的新密码。
      */
-    updateServer: (id, updates) => {
+    updateServer: (id, updates, options) => {
       let changed = false;
       let syncRelevantChanged = false;
       let updatedSnapshot: SavedServer | null = null;
+      const isSilentUpdate = options?.silent === true;
       const now = Date.now();
       set((state) => {
         if (!state.servers.some((s) => s.id === id)) return state;
@@ -576,7 +602,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
             primaryUrl: nextPrimaryUrl,
           });
 
-          if (!isApplyingSyncedConfig()) {
+          if (!isApplyingSyncedConfig() && !isSilentUpdate) {
             const credChanged =
               (updates.username !== undefined && updates.username !== s.username) ||
               (updates.password !== undefined && updates.password !== s.password) ||
@@ -652,7 +678,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
             notifyLocalConfigMutated('emby_server_update');
           }
         }
-        syncWithOptionalRevision(true);
+        syncWithOptionalRevision(!isSilentUpdate);
       }
     },
 

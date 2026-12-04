@@ -461,10 +461,52 @@ export function mergeEmbyServerLists(
 
   for (const raw of localServers || []) {
     const s = reconcileServerLines(raw);
-    const idx = mergedList.length;
-    mergedList.push(s);
-    if (s.id) indexById.set(s.id, idx);
-    indexByKey.set(getEmbyServerSemanticKey(s), idx);
+    const sKey = getEmbyServerSemanticKey(s);
+    let matchedIdx: number | undefined;
+
+    if (s.id && indexById.has(s.id)) {
+      matchedIdx = indexById.get(s.id);
+    } else if (indexByKey.has(sKey)) {
+      matchedIdx = indexByKey.get(sKey);
+    }
+
+    if (matchedIdx !== undefined) {
+      const prev = mergedList[matchedIdx];
+      const prevId = prev.id;
+      const prevKey = getEmbyServerSemanticKey(prev);
+      const canonicalId = pickCanonicalId(prev.id, s.id);
+
+      const merged = mergeSingleEmbyServer(prev, s, {
+        legacyPreferRemote: false,
+        localRedacted: options?.localRedacted,
+        remoteRedacted: options?.localRedacted,
+        canonicalId,
+      });
+
+      if (prevId && prevId !== merged.id) {
+        idRemap.set(prevId, merged.id);
+        if (indexById.get(prevId) === matchedIdx) {
+          indexById.delete(prevId);
+        }
+      }
+      if (s.id && s.id !== merged.id) {
+        idRemap.set(s.id, merged.id);
+      }
+
+      const nextKey = getEmbyServerSemanticKey(merged);
+      if (prevKey !== nextKey && indexByKey.get(prevKey) === matchedIdx) {
+        indexByKey.delete(prevKey);
+      }
+
+      mergedList[matchedIdx] = merged;
+      if (merged.id) indexById.set(merged.id, matchedIdx);
+      indexByKey.set(nextKey, matchedIdx);
+    } else {
+      const idx = mergedList.length;
+      mergedList.push(s);
+      if (s.id) indexById.set(s.id, idx);
+      indexByKey.set(sKey, idx);
+    }
   }
 
   for (const raw of remoteServers || []) {
@@ -1155,13 +1197,25 @@ export function mergeConfigDataWithReport(
     );
   }
 
-  // 10. 当前选中项保持本机稳定（若发生规范 ID 收敛则自动重映射，若已删除则回退）
-  const remappedLocalServerId = local.currentServerId
-    ? serverIdRemap.get(local.currentServerId) || local.currentServerId
-    : null;
-  const remappedRemoteServerId = remote.currentServerId
-    ? serverIdRemap.get(remote.currentServerId) || remote.currentServerId
-    : null;
+  // 10. 当前选中项保持本机稳定（支持多跳规范 ID 收敛链重映射，若已删除则回退）
+  const resolveRemappedId = (
+    rawId: string | null | undefined,
+    remap: Map<string, string>
+  ): string | null => {
+    if (!rawId) return null;
+    let cur = rawId;
+    const visited = new Set<string>([cur]);
+    while (remap.has(cur)) {
+      const next = remap.get(cur)!;
+      if (!next || visited.has(next)) break;
+      visited.add(next);
+      cur = next;
+    }
+    return cur;
+  };
+
+  const remappedLocalServerId = resolveRemappedId(local.currentServerId, serverIdRemap);
+  const remappedRemoteServerId = resolveRemappedId(remote.currentServerId, serverIdRemap);
   const nextCurrentServerId =
     remappedLocalServerId && mergedServers.some((s) => s.id === remappedLocalServerId)
       ? remappedLocalServerId
@@ -1169,12 +1223,8 @@ export function mergeConfigDataWithReport(
       ? remappedRemoteServerId
       : mergedServers[0]?.id || null;
 
-  const remappedLocalDanmuId = local.activeDanmuServerId
-    ? danmuIdRemap.get(local.activeDanmuServerId) || local.activeDanmuServerId
-    : '';
-  const remappedRemoteDanmuId = remote.activeDanmuServerId
-    ? danmuIdRemap.get(remote.activeDanmuServerId) || remote.activeDanmuServerId
-    : '';
+  const remappedLocalDanmuId = resolveRemappedId(local.activeDanmuServerId, danmuIdRemap) || '';
+  const remappedRemoteDanmuId = resolveRemappedId(remote.activeDanmuServerId, danmuIdRemap) || '';
   const nextActiveDanmuId =
     remappedLocalDanmuId && mergedDanmuServers.some((s) => s.id === remappedLocalDanmuId)
       ? remappedLocalDanmuId

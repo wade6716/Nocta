@@ -21,6 +21,8 @@ import { BackupLinesEditor } from './BackupLinesEditor';
 import { ServerRowSpeedBadge, ServerRowSpeedButton } from './StreamSpeedTestControls';
 import { useAuthStore, SavedServer, getServerLibraryProxyConfig } from '../../stores/useAuthStore';
 import { useMediaStore } from '../../stores/useMediaStore';
+import { useSyncStore } from '../../stores/useSyncStore';
+import { getEmbyServerSemanticKey } from '../../services/configMerge';
 import { ProxyConfig } from '../../api/http';
 import {
   RouteProxyMode,
@@ -173,6 +175,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
   const [isEditing, setIsEditing] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingSnapshot, setEditingSnapshot] = useState<SavedServer | null>(null);
 
   // 表单状态
   const [name, setName] = useState('');
@@ -215,6 +218,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     setShowPassword(false);
     resetFormFeedback();
     setEditingId(null);
+    setEditingSnapshot(null);
     setIsEditing(true);
   };
 
@@ -231,6 +235,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     setShowPassword(false);
     resetFormFeedback();
     setEditingId(server.id);
+    setEditingSnapshot(server);
     setIsEditing(true);
   };
 
@@ -244,6 +249,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     } else {
       setIsEditing(false);
       setEditingId(null);
+      setEditingSnapshot(null);
       setFormError(null);
       setTestResult(null);
       setNotice(null);
@@ -252,9 +258,24 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialEditId]);
 
+  const resolveLiveOriginal = (
+    snapshot: SavedServer | null,
+    list: SavedServer[] = useAuthStore.getState().servers
+  ): SavedServer | null => {
+    if (!snapshot) return null;
+    const byId = list.find((s) => s.id === snapshot.id);
+    if (byId) return byId;
+    const key = getEmbyServerSemanticKey(snapshot);
+    return list.find((s) => getEmbyServerSemanticKey(s) === key) || null;
+  };
+
   // 早期版本保存的服务器没有留存密码，用于给出"重新保存一次"的提示
+  const resolvedEditingServer =
+    resolveLiveOriginal(editingSnapshot, servers) ||
+    (editingId ? servers.find((s) => s.id === editingId) || null : null) ||
+    editingSnapshot;
   const originalPasswordMissing =
-    !!editingId && servers.find((s) => s.id === editingId)?.password === undefined;
+    !!editingId && resolvedEditingServer?.password === undefined;
 
   if (!isOpen) return null;
 
@@ -266,7 +287,11 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       return;
     }
 
-    const original = editingId ? servers.find((s) => s.id === editingId) : undefined;
+    const original =
+      resolveLiveOriginal(editingSnapshot) ||
+      (editingId ? servers.find((s) => s.id === editingId) : undefined) ||
+      editingSnapshot ||
+      undefined;
     const formProxy = resolveLineProxyPolicy(
       primaryProxyMode,
       { directLibrary, proxyConfig: original?.proxyConfig },
@@ -308,8 +333,17 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       return;
     }
 
+    const syncHintSuffix = (() => {
+      const syncState = useSyncStore.getState();
+      return syncState.enabled && !syncState.autoSyncOnChange
+        ? '（提示：未开启「变更时自动同步」，如需同步至远端请前往设置手动同步）'
+        : '';
+    })();
+
     const cleanUrl = normalizeServerUrl(rawUrl);
-    const original = editingId ? servers.find((s) => s.id === editingId) || null : null;
+    const editAnchor =
+      editingSnapshot || (editingId ? servers.find((s) => s.id === editingId) || null : null);
+    const original = resolveLiveOriginal(editAnchor) || editAnchor;
     const urlChanged = !original || getServerPrimaryUrl(original) !== cleanUrl;
     const cleanBackupLines = sanitizeBackupLines(backupLines);
 
@@ -335,26 +369,50 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
       // 仅修改显示名称、自定义 UA、直连选项或备用线路：无需重新登录，直接原地落库
       if (original && !needReauth) {
+        const liveOriginal = resolveLiveOriginal(editAnchor);
         const directLibChanged = Boolean(original.directLibrary) !== directLibrary;
         const lineConfigChanged =
           normalizeRouteProxyMode(original.primaryProxyMode) !== primaryProxyMode ||
           JSON.stringify(sanitizeBackupLines(original.backupLines)) !==
             JSON.stringify(cleanBackupLines);
-        updateServer(original.id, {
-          name: cleanName || original.name,
-          primaryUrl: cleanUrl,
-          primaryProxyMode,
-          backupLines: cleanBackupLines,
-          userAgent: cleanUserAgent,
-          directLibrary,
-          directPlayback,
-        });
-        if ((directLibChanged || lineConfigChanged) && currentServerId === original.id) {
-          clearMediaCache();
+        if (liveOriginal) {
+          updateServer(liveOriginal.id, {
+            name: cleanName || original.name,
+            primaryUrl: cleanUrl,
+            primaryProxyMode,
+            backupLines: cleanBackupLines,
+            userAgent: cleanUserAgent,
+            directLibrary,
+            directPlayback,
+          });
+          if (
+            (directLibChanged || lineConfigChanged) &&
+            useAuthStore.getState().currentServerId === liveOriginal.id
+          ) {
+            clearMediaCache();
+          }
+        } else {
+          addOrUpdateServer(
+            {
+              ...original,
+              name: cleanName || original.name,
+              primaryUrl: cleanUrl,
+              primaryProxyMode,
+              backupLines: cleanBackupLines,
+              userAgent: cleanUserAgent,
+              directLibrary,
+              directPlayback,
+            },
+            { makeCurrent: false }
+          );
         }
         setIsEditing(false);
         setEditingId(null);
-        setNotice({ tone: 'ok', text: `已保存「${cleanName || original.name}」配置。` });
+        setEditingSnapshot(null);
+        setNotice({
+          tone: 'ok',
+          text: `已保存「${cleanName || original.name}」配置。${syncHintSuffix}`,
+        });
         onSaved?.();
         return;
       }
@@ -390,8 +448,9 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       // 情况一：完全验证通过 —— 更新访问令牌
       if (ok && result.auth) {
         const auth = result.auth;
-        if (original) {
-          updateServer(original.id, {
+        const liveOriginal = resolveLiveOriginal(editAnchor);
+        if (liveOriginal) {
+          updateServer(liveOriginal.id, {
             name: displayName,
             url: cleanUrl,
             primaryUrl: cleanUrl,
@@ -407,19 +466,19 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
             ...testMeta,
           });
           // 正在使用的服务器换址/换号后，旧媒体库缓存必须作废
-          if (currentServerId === original.id) {
+          if (useAuthStore.getState().currentServerId === liveOriginal.id) {
             clearMediaCache();
           }
         } else {
           clearMediaCache();
           addOrUpdateServer({
-            id: auth.ServerId || result.serverName || cleanUrl,
+            id: original?.id || auth.ServerId || result.serverName || cleanUrl,
             name: displayName,
             url: cleanUrl,
             primaryUrl: cleanUrl,
             primaryProxyMode,
             backupLines: cleanBackupLines,
-            password,
+            password: original ? nextPassword : password,
             userAgent: cleanUserAgent,
             directLibrary,
             directPlayback,
@@ -432,15 +491,17 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
         setIsEditing(false);
         setEditingId(null);
-        setNotice({ tone: 'ok', text: `已保存「${displayName}」并验证连接成功。` });
+        setEditingSnapshot(null);
+        setNotice({ tone: 'ok', text: `已保存「${displayName}」并验证连接成功。${syncHintSuffix}` });
         onSaved?.();
         return;
       }
 
       // 情况二：连接或登录失败 —— 依然保存用户填写的信息，仅标记为未验证
       const reason = result.error || result.authError || '连接失败';
-      if (original) {
-        updateServer(original.id, {
+      const liveOriginalOnFail = resolveLiveOriginal(editAnchor);
+      if (liveOriginalOnFail) {
+        updateServer(liveOriginalOnFail.id, {
           name: displayName,
           url: cleanUrl,
           primaryUrl: cleanUrl,
@@ -455,26 +516,26 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
           // 地址变更后旧令牌已不可信，清空以便重新登录
           ...(urlChanged ? { userId: '', accessToken: '' } : {}),
         });
-        if (urlChanged && currentServerId === original.id) {
+        if (urlChanged && useAuthStore.getState().currentServerId === liveOriginalOnFail.id) {
           clearMediaCache();
         }
       } else {
         // 离线新增的服务器不抢占当前选中项，避免首页加载出空媒体库
         addOrUpdateServer(
           {
-            id: cleanUrl,
+            id: original?.id || cleanUrl,
             name: displayName,
             url: cleanUrl,
             primaryUrl: cleanUrl,
             primaryProxyMode,
             backupLines: cleanBackupLines,
             username: cleanUser,
-            password,
+            password: original ? nextPassword : password,
             userAgent: cleanUserAgent,
             directLibrary,
             directPlayback,
-            userId: '',
-            accessToken: '',
+            userId: original && !urlChanged ? original.userId : '',
+            accessToken: original && !urlChanged ? original.accessToken : '',
             ...testMeta,
           },
           { makeCurrent: false }
@@ -483,9 +544,10 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
       setIsEditing(false);
       setEditingId(null);
+      setEditingSnapshot(null);
       setNotice({
         tone: 'warn',
-        text: `已保存「${displayName}」，但暂时无法连接（${reason}），可稍后重新测试。`,
+        text: `已保存「${displayName}」，但暂时无法连接（${reason}），可稍后重新测试。${syncHintSuffix}`,
       });
       onSaved?.();
     } catch (err: any) {
@@ -542,6 +604,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     if (editingId === server.id) {
       setIsEditing(false);
       setEditingId(null);
+      setEditingSnapshot(null);
     }
   };
 
@@ -754,6 +817,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                   onClick={() => {
                     setIsEditing(false);
                     setEditingId(null);
+                    setEditingSnapshot(null);
                   }}
                   className="text-xs text-gray-400 hover:text-white"
                 >
@@ -1003,6 +1067,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                     onClick={() => {
                       setIsEditing(false);
                       setEditingId(null);
+                      setEditingSnapshot(null);
                     }}
                     className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg text-xs font-medium transition"
                   >

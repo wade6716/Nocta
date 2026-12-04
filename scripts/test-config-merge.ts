@@ -948,3 +948,191 @@ test('syncViaCloud=false 时隔离本地账本与墓碑：不永真 localChanged
   assert.equal(disableReport.remoteChanged, false);
   assert.equal(disableReport.localChanged, true);
 });
+
+test('本地同服多 ID 重复条目合并时应按凭据时间戳去重收敛，绝不保留旧密码残留副本', () => {
+  const localWithDuplicate = makeConfig({
+    currentServerId: 'emby-server-id-new',
+    servers: [
+      makeServer({
+        id: 'emby-server-id-new',
+        username: 'alice',
+        password: 'new-password-after-relogin',
+        accessToken: 'tok-new',
+        credentialsUpdatedAt: 9000,
+        lastActive: 9000,
+      }),
+      makeServer({
+        id: 'uuid-legacy-old',
+        username: 'alice',
+        password: 'old-password-stale',
+        accessToken: 'tok-old',
+        credentialsUpdatedAt: 2000,
+        lastActive: 2000,
+      }),
+    ],
+  });
+  const remoteLegacy = makeConfig({
+    currentServerId: 'uuid-legacy-old',
+    servers: [
+      makeServer({
+        id: 'uuid-legacy-old',
+        username: 'alice',
+        password: 'old-password-stale',
+        accessToken: 'tok-old',
+        credentialsUpdatedAt: 2000,
+        lastActive: 2000,
+      }),
+    ],
+  });
+
+  const report = mergeConfigDataWithReport(localWithDuplicate, remoteLegacy, {
+    remoteExportedAt: 2000,
+    lastSyncTime: 2000,
+    source: 'cloud_sync',
+    now: 10000,
+  });
+
+  assert.equal(report.merged.servers.length, 1);
+  assert.equal(report.merged.servers[0].password, 'new-password-after-relogin');
+  assert.equal(report.merged.servers[0].accessToken, 'tok-new');
+  assert.equal(report.merged.servers[0].credentialsUpdatedAt, 9000);
+  assert.equal(report.merged.currentServerId, report.merged.servers[0].id);
+  assert.equal(report.remoteChanged, true);
+
+  // 多跳 ID 收敛链：本地 id-z + id-m（当前选中 id-z），远端为 id-a，外加另一台服务器 srv-other
+  // 合并后 id-z -> id-m -> id-a，currentServerId 必须准确跟随 id-a 而不回退到 srv-other
+  const multiHopLocal = makeConfig({
+    currentServerId: 'id-z',
+    servers: [
+      makeServer({
+        id: 'srv-other',
+        url: 'https://other.example.com',
+        primaryUrl: 'https://other.example.com',
+        username: 'bob',
+        lastActive: 99999,
+      }),
+      makeServer({
+        id: 'id-z',
+        username: 'alice',
+        password: 'pw-latest',
+        credentialsUpdatedAt: 9000,
+        lastActive: 5000,
+      }),
+      makeServer({
+        id: 'id-m',
+        username: 'alice',
+        password: 'pw-older',
+        credentialsUpdatedAt: 3000,
+        lastActive: 3000,
+      }),
+    ],
+  });
+  const multiHopRemote = makeConfig({
+    currentServerId: 'srv-other',
+    servers: [
+      makeServer({
+        id: 'srv-other',
+        url: 'https://other.example.com',
+        primaryUrl: 'https://other.example.com',
+        username: 'bob',
+        lastActive: 99999,
+      }),
+      makeServer({
+        id: 'id-a',
+        username: 'alice',
+        password: 'pw-oldest',
+        credentialsUpdatedAt: 1000,
+        lastActive: 1000,
+      }),
+    ],
+  });
+  const multiHopReport = mergeConfigDataWithReport(multiHopLocal, multiHopRemote, {
+    source: 'cloud_sync',
+    now: 12000,
+  });
+  assert.equal(multiHopReport.merged.servers.length, 2);
+  assert.equal(multiHopReport.merged.currentServerId, 'id-a');
+  const mergedAlice = multiHopReport.merged.servers.find((s) => s.id === 'id-a');
+  assert.equal(mergedAlice?.password, 'pw-latest');
+});
+
+test('useAuthStore：静默刷新令牌不抬高 credentialsUpdatedAt，且按语义键重新登录原地更新不产生重复条目', async () => {
+  const storageMap = new Map<string, string>();
+  const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const mockStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+    clear: () => {
+      storageMap.clear();
+    },
+    key: (idx: number) => Array.from(storageMap.keys())[idx] ?? null,
+    get length() {
+      return storageMap.size;
+    },
+  } as Storage;
+  (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+
+  try {
+    const [{ useAuthStore }, { getLocalConfigMutationSeq }] = await Promise.all([
+      import('../src/stores/useAuthStore'),
+      import('../src/services/configSyncMeta'),
+    ]);
+
+    useAuthStore.getState().importServers(
+      [
+        makeServer({
+          id: 'srv-uuid-original',
+          username: 'alice',
+          password: 'old-password',
+          accessToken: 'tok-old',
+          credentialsUpdatedAt: 3000,
+        }),
+      ],
+      'replace',
+      'srv-uuid-original'
+    );
+
+    const seqBeforeSilent = getLocalConfigMutationSeq();
+    useAuthStore.getState().updateServer(
+      'srv-uuid-original',
+      { userId: 'u-1', accessToken: 'tok-refreshed-on-401' },
+      { silent: true }
+    );
+    const afterSilent = useAuthStore.getState().servers[0];
+    assert.equal(afterSilent.accessToken, 'tok-refreshed-on-401');
+    assert.equal(afterSilent.credentialsUpdatedAt, 3000);
+    assert.equal(getLocalConfigMutationSeq(), seqBeforeSilent);
+
+    // 通过 LoginPage 等路径以不同 serverId 重新登录同主地址+同账号时，应原地更新并抬高凭据时间戳
+    const seqBeforeRelogin = getLocalConfigMutationSeq();
+    useAuthStore.getState().addOrUpdateServer({
+      id: 'emby-server-id-different',
+      name: 'Home Emby',
+      url: 'https://emby.example.com',
+      primaryUrl: 'https://emby.example.com',
+      userId: 'u-1',
+      username: 'alice',
+      accessToken: 'tok-new-login',
+      password: 'new-password-relogin',
+    });
+
+    const serversAfterRelogin = useAuthStore.getState().servers;
+    assert.equal(serversAfterRelogin.length, 1);
+    assert.equal(serversAfterRelogin[0].id, 'srv-uuid-original');
+    assert.equal(serversAfterRelogin[0].password, 'new-password-relogin');
+    assert.equal(serversAfterRelogin[0].accessToken, 'tok-new-login');
+    assert.ok((serversAfterRelogin[0].credentialsUpdatedAt || 0) > 3000);
+    assert.ok(getLocalConfigMutationSeq() > seqBeforeRelogin);
+  } finally {
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
+    }
+  }
+});

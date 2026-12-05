@@ -890,6 +890,15 @@ export const DetailPage: React.FC = () => {
     }
   };
 
+  const handleSimilarCardClick = useCallback(
+    (clicked: EmbyItem) => {
+      navigate(`/detail/${clicked.Id}`, {
+        state: { previewItem: clicked },
+      });
+    },
+    [navigate]
+  );
+
   if (loading || !item) {
     return <DetailPageSkeleton onBack={() => navigate(-1)} />;
   }
@@ -990,15 +999,6 @@ export const DetailPage: React.FC = () => {
     : activeHasResume
     ? '继续播放'
     : '立即播放';
-
-  const handleSimilarCardClick = useCallback(
-    (clicked: EmbyItem) => {
-      navigate(`/detail/${clicked.Id}`, {
-        state: { previewItem: clicked },
-      });
-    },
-    [navigate]
-  );
 
   const posterUrl = resolveItemPosterUrl(currentServer!.url, item, {
     maxWidth: 500,

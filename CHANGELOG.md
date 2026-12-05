@@ -2,6 +2,14 @@
 
 本文件记录 **Nocta · 诺塔** 各正式版本与里程碑的主要功能变更，并在发版时由 [generate-release-notes.mjs](scripts/generate-release-notes.mjs) 自动同步至 GitHub Release 说明与客户端内「检查更新」弹窗。
 
+## [v0.3.20] - 2026-12-05
+
+### 🐛 问题修复
+- **彻底修复 `libmpv` 内封多语言字幕、副字幕与音轨切换失败（`Failed to set property 'sid': error accessing property`）**：
+  - 根因系上游 `libmpv-wrapper` 会将所有 JS 数字参数优先按 `MPV_FORMAT_DOUBLE` 传入 `libmpv`，而 `libmpv` 对 `sid` / `secondary-sid` / `aid` / `osd-level` 这类 Choices 整型选项拒绝 `double` 并返回 `-11`。现统一改为字符串形式下发（走 `mpv_set_property_string`），使内封字幕切换、缓存外挂字幕复切、双语副字幕、音轨切换与内置 OSD 关闭全部稳定生效。
+
+---
+
 ## [v0.3.19] - 2026-12-05
 
 ### 🐛 问题修复

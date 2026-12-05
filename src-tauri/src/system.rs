@@ -141,3 +141,121 @@ pub async fn get_screenshot_dir(app: tauri::AppHandle) -> Result<String, String>
 
     Ok(target_dir.to_string_lossy().to_string())
 }
+
+const MAX_TEMP_SUBTITLE_BYTES: usize = 50 * 1024 * 1024;
+
+fn sanitize_temp_subtitle_filename(file_name: &str) -> String {
+    let mut cleaned: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        return "subtitle.srt".to_string();
+    }
+
+    let (raw_stem, raw_ext) = match trimmed.rsplit_once('.') {
+        Some((stem, ext))
+            if !ext.is_empty()
+                && ext.len() <= 8
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            (stem.trim_matches(|c| c == '.' || c == '_'), ext.to_ascii_lowercase())
+        }
+        _ => (trimmed, "srt".to_string()),
+    };
+
+    let stem = if raw_stem.is_empty() {
+        "subtitle"
+    } else {
+        raw_stem
+    };
+
+    let max_stem_len = 120usize.saturating_sub(raw_ext.len() + 1).max(1);
+    let truncated_stem = if stem.len() > max_stem_len {
+        let slice = &stem[stem.len() - max_stem_len..];
+        let clean_slice = slice.trim_start_matches(|c| c == '.' || c == '_');
+        if clean_slice.is_empty() {
+            "subtitle"
+        } else {
+            clean_slice
+        }
+    } else {
+        stem
+    };
+
+    format!("{}.{}", truncated_stem, raw_ext)
+}
+
+/// 将前端经由统一代理策略拉取的 Emby 外挂字幕原始字节异步写入系统临时目录（nocta-subtitles），
+/// 返回本机绝对路径供 libmpv 的 `sub-add` 直接加载，彻底规避 mpv 侧代理/中转/TLS/请求头不一致导致外挂字幕不显示。
+#[tauri::command]
+pub async fn save_temp_subtitle(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let file_name = request
+        .headers()
+        .get("x-subtitle-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("subtitle.srt")
+        .to_string();
+
+    let content = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => {
+            if bytes.is_empty() {
+                return Err("字幕文件内容为空".to_string());
+            }
+            if bytes.len() > MAX_TEMP_SUBTITLE_BYTES {
+                return Err("字幕文件体积超出 50MB 限制".to_string());
+            }
+            bytes.clone()
+        }
+        _ => return Err("预期接收原始二进制字幕字节流".to_string()),
+    };
+
+    let safe_name = sanitize_temp_subtitle_filename(&file_name);
+
+    tokio::task::spawn_blocking(move || {
+        let dir = std::env::temp_dir().join("nocta-subtitles");
+        if !dir.exists() {
+            fs::create_dir_all(&dir).map_err(|e| format!("创建临时字幕目录失败: {}", e))?;
+        }
+
+        let target_path = dir.join(&safe_name);
+        fs::write(&target_path, &content).map_err(|e| format!("写入临时字幕文件失败: {}", e))?;
+
+        Ok(target_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("后台写入字幕任务异常: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_temp_subtitle_filename;
+
+    #[test]
+    fn preserves_extension_and_blocks_traversal() {
+        assert_eq!(
+            sanitize_temp_subtitle_filename("sub_item_ms_5.ass"),
+            "sub_item_ms_5.ass"
+        );
+        assert_eq!(
+            sanitize_temp_subtitle_filename("../../evil..name.sup"),
+            "evil_name.sup"
+        );
+        assert_eq!(sanitize_temp_subtitle_filename("..."), "subtitle.srt");
+        let long_name = format!("{}.vtt", "a".repeat(200));
+        let sanitized = sanitize_temp_subtitle_filename(&long_name);
+        assert!(sanitized.ends_with(".vtt"));
+        assert!(!sanitized.starts_with('.'));
+        assert!(sanitized.len() <= 120);
+    }
+}

@@ -24,6 +24,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
   private lastBufferedEnd = 0;
   private lastProgressCheckTime = 0;
   private mediaBitrateBps = 8_000_000;
+  private activeSubtitleTrackEl: HTMLTrackElement | null = null;
+  private activeSubtitleBlobUrl: string | null = null;
 
   get state(): PlayerState {
     return this._state;
@@ -140,6 +142,7 @@ export class Html5PlayerEngine implements IPlayerEngine {
     this.lastBufferedEnd = 0;
     this._currentTime = 0;
     this._duration = 0;
+    this.clearSubtitleTrackElement();
     this.startSpeedPolling();
     this.setState('loading');
     this.video.src = options.url;
@@ -221,8 +224,54 @@ export class Html5PlayerEngine implements IPlayerEngine {
     console.warn('[Html5Engine] Track switching via HTML5 requires stream reload');
   }
 
-  async selectSubtitleTrack(_trackId: string | null): Promise<void> {
-    console.warn('[Html5Engine] Subtitle switching via HTML5 requires subtitle elements');
+  private clearSubtitleTrackElement() {
+    if (this.video) {
+      for (let i = 0; i < this.video.textTracks.length; i++) {
+        this.video.textTracks[i].mode = 'disabled';
+      }
+    }
+    if (this.activeSubtitleTrackEl) {
+      this.activeSubtitleTrackEl.remove();
+      this.activeSubtitleTrackEl = null;
+    }
+    if (this.activeSubtitleBlobUrl) {
+      URL.revokeObjectURL(this.activeSubtitleBlobUrl);
+      this.activeSubtitleBlobUrl = null;
+    }
+  }
+
+  async selectSubtitleTrack(trackId: string | null): Promise<void> {
+    this.clearSubtitleTrackElement();
+    if (!trackId) return;
+    if (!this.video) {
+      if (trackId.startsWith('blob:')) {
+        URL.revokeObjectURL(trackId);
+      }
+      return;
+    }
+    if (!/^(blob:|data:|https?:\/\/)/i.test(trackId)) {
+      console.warn('[Html5Engine] Unsupported subtitle source for HTML5 track:', trackId);
+      return;
+    }
+
+    const trackEl = document.createElement('track');
+    trackEl.kind = 'subtitles';
+    trackEl.label = 'Subtitle';
+    trackEl.default = true;
+    trackEl.src = trackId;
+    if (trackId.startsWith('blob:')) {
+      this.activeSubtitleBlobUrl = trackId;
+    }
+    trackEl.onload = () => {
+      if (this.activeSubtitleTrackEl === trackEl && trackEl.track) {
+        trackEl.track.mode = 'showing';
+      }
+    };
+    this.video.appendChild(trackEl);
+    this.activeSubtitleTrackEl = trackEl;
+    if (trackEl.track) {
+      trackEl.track.mode = 'showing';
+    }
   }
 
   async setVideoAlignment(verticalOffsetPercent: number, bottomAlign: boolean): Promise<void> {
@@ -280,6 +329,7 @@ export class Html5PlayerEngine implements IPlayerEngine {
 
   async destroy(): Promise<void> {
     this.stopSpeedPolling();
+    this.clearSubtitleTrackElement();
     if (this.video) {
       this.video.pause();
       this.video.src = '';

@@ -9,6 +9,11 @@ import {
   normalizeHexColor,
 } from '../player/subtitleStyleUtils';
 import {
+  languagesMatch,
+  reconcileAudioTracks,
+  reconcileSubtitleTracks,
+} from '../player/subtitleTrackUtils';
+import {
   clearConfigMapEntry,
   isApplyingSyncedConfig,
   notifyLocalConfigMutated,
@@ -626,9 +631,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const prefs = get().playerPreferences;
     // 优先匹配用户偏好语言音轨，其次默认音轨，最后首条音轨
     const preferredAudio = prefs.preferredAudioLang
-      ? payload.audioTracks.find(
-          (t) => t.language && t.language.toLowerCase() === prefs.preferredAudioLang?.toLowerCase()
-        )
+      ? payload.audioTracks.find((t) => languagesMatch(t.language, prefs.preferredAudioLang))
       : undefined;
     const defaultAudio =
       preferredAudio?.id ||
@@ -637,9 +640,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       null;
 
     const preferredSub = prefs.preferredSubLang
-      ? payload.subtitleTracks.find(
-          (t) => t.language && t.language.toLowerCase() === prefs.preferredSubLang?.toLowerCase()
-        )
+      ? payload.subtitleTracks.find((t) => languagesMatch(t.language, prefs.preferredSubLang))
       : undefined;
     const defaultSub =
       preferredSub?.id || payload.subtitleTracks.find((t) => t.isDefault)?.id || null;
@@ -678,27 +679,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
   updateTracks: (audioTracks, subtitleTracks) => {
     set((state) => {
-      // 保留 Emby 已有外挂字幕 URL（如引擎仅上报内封轨道时合并保留）
-      const existingExternalSubs = state.subtitleTracks.filter((t) => t.isExternal);
-      const mergedSubs = [...subtitleTracks];
-      for (const ext of existingExternalSubs) {
-        if (!mergedSubs.some((s) => s.title === ext.title && s.isExternal)) {
-          mergedSubs.push(ext);
-        }
-      }
-
-      const finalAudio = audioTracks.length > 0 ? audioTracks : state.audioTracks;
-      const finalSubs = mergedSubs.length > 0 ? mergedSubs : state.subtitleTracks;
-
-      const selectedAudioId =
-        state.selectedAudioId && finalAudio.some((t) => t.id === state.selectedAudioId)
-          ? state.selectedAudioId
-          : finalAudio.find((t) => t.isDefault)?.id || finalAudio[0]?.id || null;
-
-      const selectedSubtitleId =
-        state.selectedSubtitleId && finalSubs.some((t) => t.id === state.selectedSubtitleId)
-          ? state.selectedSubtitleId
-          : state.selectedSubtitleId;
+      const { audioTracks: finalAudio, selectedAudioId } = reconcileAudioTracks(
+        state.audioTracks,
+        state.selectedAudioId,
+        audioTracks
+      );
+      const { subtitleTracks: finalSubs, selectedSubtitleId } = reconcileSubtitleTracks(
+        state.subtitleTracks,
+        state.selectedSubtitleId,
+        subtitleTracks
+      );
 
       return {
         audioTracks: finalAudio,

@@ -379,6 +379,7 @@ pub fn run() {
             system::save_backup_file,
             system::show_in_file_manager,
             system::get_screenshot_dir,
+            system::save_temp_subtitle,
             preload::start_next_episode_preload,
             preload::activate_preloaded_episode,
             preload::release_active_preload_memory,

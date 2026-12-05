@@ -1,4 +1,8 @@
 import { httpClient, isTauriEnvironment, ProxyConfig } from './http';
+import {
+  buildExternalSubtitleCandidateUrls,
+  normalizeSubtitleFormatExtension,
+} from '../player/subtitleTrackUtils';
 
 const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0';
 
@@ -395,7 +399,10 @@ export interface MappedTrack {
   codec?: string;
   isExternal: boolean;
   isDefault: boolean;
+  isSelected?: boolean;
   originalIndex: number;
+  externalUrls?: string[];
+  externalFilename?: string;
 }
 
 function buildEmbyAuthorizationValue(
@@ -1532,18 +1539,30 @@ export function extractVideoQualityBadges(item?: EmbyItem | null): string[] {
 }
 
 /**
- * 构造外挂字幕下载/挂载 URL
+ * 构造外挂字幕下载/挂载 URL（自动规范化 subrip -> srt / webvtt -> vtt，并优先复用 Emby DeliveryUrl）
  */
 export function buildExternalSubtitleUrl(
   serverUrl: string,
   itemId: string,
   mediaSourceId: string,
   streamIndex: number,
-  codec = 'ass',
-  accessToken: string
+  codec = 'srt',
+  accessToken: string,
+  deliveryUrl?: string
 ): string {
+  const candidates = buildExternalSubtitleCandidateUrls(
+    serverUrl,
+    itemId,
+    mediaSourceId,
+    { Index: streamIndex, Codec: codec, DeliveryUrl: deliveryUrl, IsExternal: true },
+    accessToken
+  );
+  if (candidates.length > 0) {
+    return candidates[0];
+  }
   const base = normalizeServerUrl(serverUrl);
-  return `${base}/emby/Videos/${itemId}/${mediaSourceId}/Subtitles/${streamIndex}/Stream.${codec}?api_key=${accessToken}`;
+  const ext = normalizeSubtitleFormatExtension(codec);
+  return `${base}/emby/Videos/${itemId}/${mediaSourceId}/Subtitles/${streamIndex}/Stream.${ext}?api_key=${encodeURIComponent(accessToken)}`;
 }
 
 /**
@@ -1582,15 +1601,25 @@ export function mapStreamTracks(
       });
     } else if (stream.Type === 'Subtitle') {
       if (stream.IsExternal) {
-        // 外挂字幕：构建 URL 用于 mpv sub-add
-        const subUrl = buildExternalSubtitleUrl(
+        // 外挂字幕：优先复用 Emby DeliveryUrl 并规范化 subrip->srt / webvtt->vtt，同时保留候选回退 URL 列表
+        const candidateUrls = buildExternalSubtitleCandidateUrls(
           serverUrl,
           itemId,
           mediaSource.Id,
-          stream.Index,
-          stream.Codec || 'ass',
+          stream,
           accessToken
         );
+        const subUrl =
+          candidateUrls[0] ||
+          buildExternalSubtitleUrl(
+            serverUrl,
+            itemId,
+            mediaSource.Id,
+            stream.Index,
+            stream.Codec || 'srt',
+            accessToken,
+            stream.DeliveryUrl
+          );
         subtitleTracks.push({
           id: `sub-${stream.Index}`,
           type: 'subtitle',
@@ -1601,6 +1630,7 @@ export function mapStreamTracks(
           isExternal: true,
           isDefault: !!stream.IsDefault,
           originalIndex: stream.Index,
+          externalUrls: candidateUrls.length > 0 ? candidateUrls : [subUrl],
         });
       } else {
         // 内封字幕：对应 mpv 的 sid

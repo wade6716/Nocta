@@ -15,7 +15,7 @@ import {
   Check,
   ChevronDown,
 } from 'lucide-react';
-import { useAuthStore } from '../stores/useAuthStore';
+import { getServerLibraryProxyConfig, useAuthStore } from '../stores/useAuthStore';
 import { resolveServerPlaybackProxyOptions } from '../utils/serverLines';
 import { usePlayerStore } from '../stores/usePlayerStore';
 import { useDanmuStore } from '../stores/useDanmuStore';
@@ -26,6 +26,7 @@ import {
   EmbyChapter,
   EmbyItem,
   EmbyMediaSource,
+  MappedTrack,
   ticksToSeconds,
   getItemDetail,
   getSeriesSeasons,
@@ -59,7 +60,16 @@ import {
   VideoAspectPreset,
 } from '../player/types';
 import { PlayerEngineFactory } from '../player/PlayerEngineFactory';
-import { isTauriEnvironment } from '../api/http';
+import { httpClient, isTauriEnvironment } from '../api/http';
+import {
+  buildHtml5VttCandidateUrls,
+  isRejectedSubtitleContentType,
+  isValidWebVttContent,
+  languagesMatch,
+  looksLikeHtmlErrorPayload,
+  normalizeSubtitleFormatExtension,
+  redactSubtitleUrlForLog,
+} from '../player/subtitleTrackUtils';
 import { MpvDanmakuBridge } from '../components/player/MpvDanmakuBridge';
 import { DanmakuLayer } from '../components/player/DanmakuLayer';
 import { PlayerOsd, formatNetworkSpeed, formatTime } from '../components/player/PlayerOsd';
@@ -236,7 +246,16 @@ export const PlayerPage: React.FC = () => {
 
   // Video playback & telemetry status
   const [currentStreamUrl, setCurrentStreamUrl] = useState<string | null>(streamUrl);
+  const currentStreamUrlRef = useRef<string | null>(streamUrl);
+  currentStreamUrlRef.current = currentStreamUrl;
   const [reloadToken, setReloadToken] = useState(0);
+  const reloadTokenRef = useRef(0);
+  reloadTokenRef.current = reloadToken;
+  const subtitleSelectSeqRef = useRef(0);
+  const externalSubTempPathCacheRef = useRef<Map<string, string>>(new Map());
+  const activateSubtitleTrackRef = useRef<(track: MappedTrack | null) => Promise<void>>(
+    async () => {}
+  );
   const [isLoadingVideo, setIsLoadingVideo] = useState(true);
   const [isBuffering, setIsBuffering] = useState(false);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
@@ -1042,27 +1061,39 @@ export const PlayerPage: React.FC = () => {
       if (!active) return;
       updateTracks(aTracks, sTracks);
 
-      // 根据用户上次选择的偏好语言自动匹配音轨与字幕（仅在每次新片源加载时应用一次）
-      const streamKey = currentStreamUrl || '';
+      // 根据用户上次选择的偏好语言自动匹配音轨与字幕（使用 Ref 避免切集闭包陈旧，并覆盖 Emby 外挂字幕）
+      const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
       if (appliedPrefTrackUrlRef.current !== streamKey) {
         appliedPrefTrackUrlRef.current = streamKey;
-        const prefs = usePlayerStore.getState().playerPreferences;
-        if (prefs.preferredAudioLang && aTracks.length > 0) {
-          const matchAudio = aTracks.find(
-            (t) => t.language?.toLowerCase() === prefs.preferredAudioLang?.toLowerCase()
+        const latestState = usePlayerStore.getState();
+        const prefs = latestState.playerPreferences;
+        const mergedAudio = latestState.audioTracks;
+        const mergedSubs = latestState.subtitleTracks;
+
+        if (prefs.preferredAudioLang && mergedAudio.length > 0) {
+          const matchAudio = mergedAudio.find((t) =>
+            languagesMatch(t.language, prefs.preferredAudioLang)
           );
           if (matchAudio) {
             selectAudioTrack(matchAudio.id);
-            engine.selectAudioTrack(String(matchAudio.mpvId));
+            void engine.selectAudioTrack(String(matchAudio.mpvId));
           }
         }
-        if (prefs.preferredSubLang && sTracks.length > 0) {
-          const matchSub = sTracks.find(
-            (t) => t.language?.toLowerCase() === prefs.preferredSubLang?.toLowerCase()
-          );
+
+        if (mergedSubs.length > 0) {
+          const matchSub = prefs.preferredSubLang
+            ? mergedSubs.find((t) => languagesMatch(t.language, prefs.preferredSubLang))
+            : undefined;
           if (matchSub) {
             selectSubtitleTrack(matchSub.id);
-            engine.selectSubtitleTrack(String(matchSub.mpvId));
+            void activateSubtitleTrackRef.current(matchSub);
+          } else if (latestState.selectedSubtitleId) {
+            const defaultSelected = mergedSubs.find(
+              (t) => t.id === latestState.selectedSubtitleId
+            );
+            if (defaultSelected && (defaultSelected.isExternal || !defaultSelected.isSelected)) {
+              void activateSubtitleTrackRef.current(defaultSelected);
+            }
           }
         }
       }
@@ -1095,6 +1126,7 @@ export const PlayerPage: React.FC = () => {
 
     return () => {
       active = false;
+      subtitleSelectSeqRef.current += 1;
       resetDeltaSeekSession();
       unlistenTime();
       unlistenState();
@@ -1119,7 +1151,9 @@ export const PlayerPage: React.FC = () => {
 
   // Sync streamUrl / reloadToken into active engine
   useEffect(() => {
+    let cancelled = false;
     if (currentStreamUrl && engineRef.current) {
+      subtitleSelectSeqRef.current += 1;
       resetDeltaSeekSession();
       const preserveTimestamps = preserveStreamTimestampsRef.current;
       const preserveInitialTimeOnce = preserveInitialTimeOnceRef.current;
@@ -1147,7 +1181,8 @@ export const PlayerPage: React.FC = () => {
         liveServer,
         useAuthStore.getState().globalProxyConfig
       );
-      engineRef.current
+      const activeEngine = engineRef.current;
+      activeEngine
         .load({
           url: currentStreamUrl,
           upstreamUrl: upstreamStreamUrlRef.current ?? undefined,
@@ -1167,9 +1202,22 @@ export const PlayerPage: React.FC = () => {
           },
         })
         .then(() => {
-          applyAllPreferencesToEngine(engineRef.current);
+          if (cancelled || engineRef.current !== activeEngine) return;
+          applyAllPreferencesToEngine(activeEngine);
+          const latestState = usePlayerStore.getState();
+          if (latestState.engineType === 'html5' && latestState.selectedSubtitleId) {
+            const targetSub = latestState.subtitleTracks.find(
+              (t) => t.id === latestState.selectedSubtitleId
+            );
+            if (targetSub) {
+              void activateSubtitleTrackRef.current(targetSub);
+            }
+          }
         });
     }
+    return () => {
+      cancelled = true;
+    };
   }, [currentStreamUrl, reloadToken, resetDeltaSeekSession, resolveInitialPlaybackTime]);
 
   // 收集当前播放涉及的视频直链、.strm 路径、外挂字幕（静态 URL 立即记录，302 并发探测延后至首帧就绪后避免干扰起播）
@@ -2182,20 +2230,205 @@ export const PlayerPage: React.FC = () => {
     }
   };
 
-  const handleSelectSubtitleTrack = (trackId: string | null) => {
-    selectSubtitleTrack(trackId);
-    if (engineRef.current) {
-      if (!trackId) {
-        engineRef.current.selectSubtitleTrack(null);
+  const activateSubtitleTrackOnEngine = useCallback(
+    async (track: MappedTrack | null) => {
+      const reqId = ++subtitleSelectSeqRef.current;
+      const engine = engineRef.current;
+      if (!engine) return;
+
+      if (!track) {
+        try {
+          await engine.selectSubtitleTrack(null);
+        } catch (err) {
+          console.warn('[Subtitle] 关闭字幕失败:', err);
+        }
         return;
       }
-      const track = subtitleTracks.find((t) => t.id === trackId);
-      if (track?.language) {
-        updatePlayerPreferences({ preferredSubLang: track.language });
+
+      const liveServer = useAuthStore.getState().getCurrentServer();
+      const playerState = usePlayerStore.getState();
+      const activeItemId = playerState.item?.Id || itemId || 'unknown';
+      const activeMediaSourceId = playerState.mediaSource?.Id || 'default';
+      const activeEngineType = playerState.engineType;
+
+      // HTML5 兼容模式：通过 Emby VTT 接口经统一代理拉取 WebVTT 并挂载 <track>
+      if (activeEngineType === 'html5') {
+        if (!liveServer) return;
+        const vttCandidates = buildHtml5VttCandidateUrls(
+          liveServer.url,
+          activeItemId,
+          activeMediaSourceId,
+          track.originalIndex,
+          liveServer.accessToken,
+          track.externalUrls
+        );
+        const headers = buildEmbyStreamHeaders(liveServer.userId, liveServer.accessToken, {
+          userAgent: liveServer.userAgent,
+          serverUrl: liveServer.url,
+        });
+        const proxy = getServerLibraryProxyConfig(liveServer);
+
+        for (const candidateUrl of vttCandidates) {
+          try {
+            const res = await httpClient(candidateUrl, { method: 'GET', headers, proxy });
+            if (reqId !== subtitleSelectSeqRef.current) return;
+            if (!res.ok) continue;
+            if (isRejectedSubtitleContentType(res.headers?.get?.('content-type'))) continue;
+            const vttText = await res.text();
+            if (reqId !== subtitleSelectSeqRef.current) return;
+            if (!isValidWebVttContent(vttText)) continue;
+            const blobUrl = URL.createObjectURL(
+              new Blob([vttText], { type: 'text/vtt;charset=utf-8' })
+            );
+            if (reqId !== subtitleSelectSeqRef.current || engineRef.current !== engine) {
+              URL.revokeObjectURL(blobUrl);
+              return;
+            }
+            await engine.selectSubtitleTrack(blobUrl);
+            return;
+          } catch (err) {
+            console.warn(
+              '[Subtitle HTML5 Fetch Candidate Failed]',
+              redactSubtitleUrlForLog(candidateUrl),
+              err
+            );
+          }
+        }
+
+        if (reqId === subtitleSelectSeqRef.current) {
+          showMiniHud({
+            icon: 'subtitle',
+            label: '字幕加载失败',
+            subLabel: `${track.title}（兼容模式仅支持文本字幕）`,
+            progressWarn: true,
+          });
+        }
+        return;
       }
-      const engineTrackId =
-        engineType === 'mpv' && track?.mpvId !== undefined ? String(track.mpvId) : trackId;
-      engineRef.current.selectSubtitleTrack(engineTrackId);
+
+      // libmpv 内封字幕：直接切换 sid
+      if (!track.isExternal) {
+        try {
+          await engine.selectSubtitleTrack(String(track.mpvId));
+        } catch (err) {
+          console.warn('[Subtitle MPV Internal Select Failed]', track, err);
+          if (reqId === subtitleSelectSeqRef.current) {
+            showMiniHud({
+              icon: 'subtitle',
+              label: '字幕切换失败',
+              subLabel: track.title,
+              progressWarn: true,
+            });
+          }
+        }
+        return;
+      }
+
+      // libmpv 外挂字幕：优先经由 httpClient 按服务器媒体库代理/UA/TLS 策略下载并落盘至临时文件，
+      // 避免 mpv 在本地中转/预载或代理环境下直接 sub-add 远端 URL 静默失败。
+      const candidateUrls =
+        track.externalUrls && track.externalUrls.length > 0
+          ? track.externalUrls
+          : [String(track.mpvId)];
+      const cacheKey = `${activeItemId}|${activeMediaSourceId}|${track.id}`;
+      const cachedLocalPath = externalSubTempPathCacheRef.current.get(cacheKey);
+      if (cachedLocalPath) {
+        try {
+          await engine.selectSubtitleTrack(cachedLocalPath);
+          return;
+        } catch (err) {
+          console.warn('[Subtitle MPV Cached Local Path Failed, re-fetching]', err);
+          externalSubTempPathCacheRef.current.delete(cacheKey);
+        }
+      }
+
+      if (isTauriEnvironment() && liveServer && candidateUrls.some((u) => /^https?:\/\//i.test(u))) {
+        const headers = buildEmbyStreamHeaders(liveServer.userId, liveServer.accessToken, {
+          userAgent: liveServer.userAgent,
+          serverUrl: liveServer.url,
+        });
+        const proxy = getServerLibraryProxyConfig(liveServer);
+        const fallbackExt = normalizeSubtitleFormatExtension(track.codec);
+
+        for (const candidateUrl of candidateUrls) {
+          if (!/^https?:\/\//i.test(candidateUrl)) continue;
+          try {
+            const res = await httpClient(candidateUrl, { method: 'GET', headers, proxy });
+            if (reqId !== subtitleSelectSeqRef.current) return;
+            if (!res.ok) continue;
+            if (isRejectedSubtitleContentType(res.headers?.get?.('content-type'))) continue;
+            const buf = await res.arrayBuffer();
+            if (reqId !== subtitleSelectSeqRef.current) return;
+            const bytes = new Uint8Array(buf);
+            if (bytes.byteLength === 0 || looksLikeHtmlErrorPayload(bytes)) continue;
+
+            const extMatch = candidateUrl.match(/\.([a-z0-9]{2,5})(?:[?#]|$)/i);
+            const ext = extMatch ? extMatch[1].toLowerCase() : fallbackExt;
+            const fileName = `sub_${activeItemId}_${activeMediaSourceId}_${track.originalIndex}.${ext}`;
+            const localPath = await invoke<string>('save_temp_subtitle', bytes, {
+              headers: { 'x-subtitle-filename': fileName },
+            });
+            if (reqId !== subtitleSelectSeqRef.current || engineRef.current !== engine) return;
+
+            await engine.selectSubtitleTrack(localPath);
+            externalSubTempPathCacheRef.current.set(cacheKey, localPath);
+            return;
+          } catch (err) {
+            console.warn(
+              '[Subtitle External Fetch Candidate Failed]',
+              redactSubtitleUrlForLog(candidateUrl),
+              err
+            );
+          }
+        }
+      }
+
+      // 兜底：若为本机拖入路径或前端下载异常，回退交由 mpv 直接 sub-add
+      for (const fallbackTarget of candidateUrls) {
+        if (reqId !== subtitleSelectSeqRef.current || engineRef.current !== engine) return;
+        try {
+          await engine.selectSubtitleTrack(fallbackTarget);
+          return;
+        } catch (err) {
+          console.warn(
+            '[Subtitle MPV Fallback sub-add Failed]',
+            redactSubtitleUrlForLog(fallbackTarget),
+            err
+          );
+        }
+      }
+
+      if (reqId === subtitleSelectSeqRef.current) {
+        showMiniHud({
+          icon: 'subtitle',
+          label: '外挂字幕加载失败',
+          subLabel: track.title,
+          progressWarn: true,
+        });
+      }
+    },
+    [itemId, showMiniHud]
+  );
+
+  activateSubtitleTrackRef.current = activateSubtitleTrackOnEngine;
+
+  const handleSelectSubtitleTrack = (trackId: string | null) => {
+    selectSubtitleTrack(trackId);
+    if (!engineRef.current) return;
+    if (!trackId) {
+      void activateSubtitleTrackOnEngine(null);
+      return;
+    }
+    const latestSubs = usePlayerStore.getState().subtitleTracks;
+    const track = latestSubs.find((t) => t.id === trackId) || null;
+    if (track?.language) {
+      updatePlayerPreferences({ preferredSubLang: track.language });
+    }
+    if (track) {
+      void activateSubtitleTrackOnEngine(track);
+    } else {
+      subtitleSelectSeqRef.current += 1;
+      void engineRef.current.selectSubtitleTrack(trackId).catch(() => {});
     }
   };
 
@@ -2206,7 +2439,8 @@ export const PlayerPage: React.FC = () => {
       engineRef.current.selectSecondarySubtitleTrack(null);
       return;
     }
-    const track = subtitleTracks.find((t) => t.id === trackId);
+    const latestSubs = usePlayerStore.getState().subtitleTracks;
+    const track = latestSubs.find((t) => t.id === trackId);
     const engineTrackId = track?.mpvId !== undefined ? String(track.mpvId) : trackId;
     engineRef.current.selectSecondarySubtitleTrack(engineTrackId);
   };

@@ -46,6 +46,7 @@ import {
   resolveMpvSeekMode,
   shouldExitInitialLoading,
 } from './playbackStateGuard';
+import { isExternalSubtitleSource, normalizeSubtitlePathKey } from './subtitleTrackUtils';
 
 const IS_MACOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 const MPV_EMBED_WINDOW_TITLE = 'Nocta Video Surface';
@@ -263,6 +264,8 @@ export class MpvPlayerEngine implements IPlayerEngine {
   private telemetryDirty = false;
   private subColor = DEFAULT_SUBTITLE_COLOR;
   private subOpacity = 100;
+  /** 记录本片源已通过 sub-add 挂载的外挂字幕路径/URL -> mpv sid，避免反复切换时重复挂载 */
+  private externalSubSidMap: Map<string, number> = new Map();
 
   private timeUpdateListeners: Set<(currentTime: number, duration: number) => void> = new Set();
   private stateChangeListeners: Set<(state: PlayerState) => void> = new Set();
@@ -578,6 +581,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
             break;
           }
           case 'track-list': {
+            if (this.loadfileDispatchedEpoch !== this.loadEpoch) break;
             if (Array.isArray(data)) {
               this.handleTrackList(data);
             }
@@ -951,10 +955,18 @@ export class MpvPlayerEngine implements IPlayerEngine {
           language: t.lang,
           codec: t.codec,
           isExternal: Boolean(t.external),
-          isDefault: Boolean(t.default || t.selected),
+          isDefault: Boolean(t.default),
+          isSelected: Boolean(t.selected),
           originalIndex: t.id,
         });
       } else if (t.type === 'sub') {
+        const externalFilename =
+          typeof t['external-filename'] === 'string' && t['external-filename']
+            ? t['external-filename']
+            : undefined;
+        if (t.external && externalFilename && typeof t.id === 'number') {
+          this.externalSubSidMap.set(normalizeSubtitlePathKey(externalFilename), t.id);
+        }
         subtitles.push({
           id: `sub-${t.id}`,
           type: 'subtitle',
@@ -963,8 +975,10 @@ export class MpvPlayerEngine implements IPlayerEngine {
           language: t.lang,
           codec: t.codec,
           isExternal: Boolean(t.external),
-          isDefault: Boolean(t.default || t.selected),
+          isDefault: Boolean(t.default),
+          isSelected: Boolean(t.selected),
           originalIndex: t.id,
+          externalFilename,
         });
       }
     }
@@ -1023,6 +1037,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this._timeAdvanced = false;
     this._lastStreamPosSample = null;
     this._lastCacheSpeedAt = 0;
+    this.externalSubSidMap.clear();
     this.setState('loading');
 
     try {
@@ -1099,6 +1114,12 @@ export class MpvPlayerEngine implements IPlayerEngine {
     await setProperty('demuxer-mkv-subtitle-preroll', 'no').catch(() => {});
     await setProperty('demuxer-mkv-probe-start-time', 'no').catch(() => {});
     await setProperty('demuxer-mkv-probe-video-duration', 'no').catch(() => {});
+    // 'main' mpv 实例跨片源进程级复用：每次加载新片源前必须恢复字幕默认可见与自动选轨，
+    // 防止上一部视频关闭字幕（sid='no'）状态泄漏导致新片源选轨/默认字幕不显示。
+    await setProperty('sid', 'auto').catch(() => {});
+    await setProperty('secondary-sid', 'no').catch(() => {});
+    await setProperty('sub-visibility', 'yes').catch(() => {});
+    await setProperty('secondary-sub-visibility', 'yes').catch(() => {});
     await setProperty(
       'rebase-start-time',
       options.preserveStreamTimestamps ? 'no' : 'yes'
@@ -1280,7 +1301,13 @@ export class MpvPlayerEngine implements IPlayerEngine {
         await setProperty('sid', 'no');
         return;
       }
-      if (/^https?:\/\//i.test(trackId)) {
+      await setProperty('sub-visibility', 'yes').catch(() => {});
+      if (isExternalSubtitleSource(trackId)) {
+        const cachedSid = this.externalSubSidMap.get(normalizeSubtitlePathKey(trackId));
+        if (cachedSid !== undefined) {
+          await setProperty('sid', cachedSid);
+          return;
+        }
         await command('sub-add', [trackId, 'select']);
         return;
       }
@@ -1289,6 +1316,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
       await setProperty('sid', sidValue);
     } catch (err) {
       console.warn('[MpvEngine SelectSubtitleTrack Error]', err);
+      throw err;
     }
   }
 
@@ -1484,6 +1512,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
         await setProperty('secondary-sid', 'no');
         return;
       }
+      await setProperty('secondary-sub-visibility', 'yes').catch(() => {});
       const numericMatch = String(trackId).match(/(\d+)/);
       const sidValue = numericMatch ? Number(numericMatch[1]) : trackId;
       await setProperty('secondary-sid', sidValue);
@@ -1494,6 +1523,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
 
   async addExternalSubtitle(pathOrUrl: string): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
+    await setProperty('sub-visibility', 'yes').catch(() => {});
     await command('sub-add', [pathOrUrl, 'select']);
   }
 

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildExternalSubtitleCandidateUrls,
   buildHtml5VttCandidateUrls,
+  formatMpvTrackIdPropertyValue,
   isExternalSubtitleSource,
   isManagedTempSubtitlePath,
   isRejectedSubtitleContentType,
@@ -194,6 +195,17 @@ test('isExternalSubtitleSource distinguishes URLs and local paths from numeric m
   assert.equal(isManagedTempSubtitlePath('/tmp/nocta-subtitles/sub_1.srt'), true);
   assert.equal(isManagedTempSubtitlePath('C:\\Temp\\nocta-subtitles\\sub_1.ass'), true);
   assert.equal(isManagedTempSubtitlePath('/Users/demo/Downloads/custom.srt'), false);
+});
+
+test('formatMpvTrackIdPropertyValue always returns string to avoid libmpv-wrapper double coercion (-11)', () => {
+  assert.strictEqual(formatMpvTrackIdPropertyValue(1), '1');
+  assert.strictEqual(formatMpvTrackIdPropertyValue('1'), '1');
+  assert.strictEqual(formatMpvTrackIdPropertyValue('sub-12'), '12');
+  assert.strictEqual(formatMpvTrackIdPropertyValue('audio-2'), '2');
+  assert.strictEqual(formatMpvTrackIdPropertyValue('AUTO'), 'auto');
+  assert.strictEqual(formatMpvTrackIdPropertyValue('no'), 'no');
+  assert.strictEqual(formatMpvTrackIdPropertyValue(''), 'no');
+  assert.equal(typeof formatMpvTrackIdPropertyValue(3), 'string');
 });
 
 test('languagesMatch normalizes ISO-639-1/2/3 and regional language codes', () => {

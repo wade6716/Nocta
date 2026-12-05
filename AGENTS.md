@@ -74,7 +74,7 @@
   - **严禁调用 `getProperty(..., 'node')`**（`nini22P/libmpv-wrapper` 栈指针 8 字节而 C API 写 16 字节 `mpv_node` 必现栈溢出崩溃），复杂/数值属性一律通过 `observeProperties` 获取。
   - **严禁调用 `tauri-plugin-libmpv` 的 `destroy()`**（存在 UAF 竞态）。`'main'` 实例进程级复用，离页仅解绑监听并 `setProperty('pause', true)` + `command('stop')`。
 - **MPV 参数与起播生命周期 ([`MpvPlayerEngine.ts`](src/player/MpvPlayerEngine.ts))**：
-  - `X-Emby-Authorization` 含逗号，**严禁 `setProperty('http-header-fields', ...)`**，须用 `change-list clr/append`；`demuxer-max-bytes` 须传 `String(bytes)`。
+  - `X-Emby-Authorization` 含逗号，**严禁 `setProperty('http-header-fields', ...)`**，须用 `change-list clr/append`；`demuxer-max-bytes` 须传 `String(bytes)`；因 `nini22P/libmpv-wrapper` 会把所有 JSON 数字优先按 `as_f64()` 转为 `MPV_FORMAT_DOUBLE`，**`sid`/`secondary-sid`/`aid`/`osd-level` 等 Choices 整型属性严禁传 JS `number`**（必返 `-11: error accessing property`），必须传字符串（如 `'1'`、`'0'`、`'no'`、`'auto'`）。
   - 必须配置 15 秒网络超时（`network-timeout=15` 与 `rw_timeout=15000000`）；`reconnect_streamed=1` 仅用于直播流，点播流严禁附加。
   - **严禁 `file-loaded` 重复下发 `seek` 与强设 `force-seekable: 'yes'`**：起播仅靠 `loadfile` 前预设 `start`；置 `force-seekable: 'no'`、`hr-seek: 'no'`、`demuxer-mkv-probe-start-time: 'no'`、`demuxer-mkv-subtitle-preroll: 'no'`，防 302/MKV 续播废除 Range 从 byte 0 狂拖。仅在 `playback-restart` 且 `!partiallySeekable && seekable !== false && Δ>3s` 时补救 `absolute+keyframes`。
 - **首帧、测速与 MKV `Cues` 切片看门狗 ([`playbackStateGuard.ts`](src/player/playbackStateGuard.ts) / [`preload.rs`](src-tauri/src/preload.rs))**：

@@ -46,7 +46,11 @@ import {
   resolveMpvSeekMode,
   shouldExitInitialLoading,
 } from './playbackStateGuard';
-import { isExternalSubtitleSource, normalizeSubtitlePathKey } from './subtitleTrackUtils';
+import {
+  formatMpvTrackIdPropertyValue,
+  isExternalSubtitleSource,
+  normalizeSubtitlePathKey,
+} from './subtitleTrackUtils';
 
 const IS_MACOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 const MPV_EMBED_WINDOW_TITLE = 'Nocta Video Surface';
@@ -376,7 +380,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
 
       // 辅助运行参数在实例就绪后通过 setProperty 安全注入，即使单个属性在特定平台不支持也不会阻断内核启动
       await setProperty('osc', 'no').catch(() => {});
-      await setProperty('osd-level', 0).catch(() => {});
+      await setProperty('osd-level', '0').catch(() => {});
       await setProperty('input-default-bindings', 'no').catch(() => {});
       await setProperty('input-vo-keyboard', 'no').catch(() => {});
       await setProperty('panscan', 0.0).catch(() => {});
@@ -1286,9 +1290,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
   async selectAudioTrack(trackId: string): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
     try {
-      const numericMatch = String(trackId).match(/(\d+)/);
-      const aidValue = numericMatch ? Number(numericMatch[1]) : trackId;
-      await setProperty('aid', aidValue);
+      await setProperty('aid', formatMpvTrackIdPropertyValue(trackId));
     } catch (err) {
       console.warn('[MpvEngine SelectAudioTrack Error]', err);
     }
@@ -1305,15 +1307,13 @@ export class MpvPlayerEngine implements IPlayerEngine {
       if (isExternalSubtitleSource(trackId)) {
         const cachedSid = this.externalSubSidMap.get(normalizeSubtitlePathKey(trackId));
         if (cachedSid !== undefined) {
-          await setProperty('sid', cachedSid);
+          await setProperty('sid', formatMpvTrackIdPropertyValue(cachedSid));
           return;
         }
         await command('sub-add', [trackId, 'select']);
         return;
       }
-      const numericMatch = String(trackId).match(/(\d+)/);
-      const sidValue = numericMatch ? Number(numericMatch[1]) : trackId;
-      await setProperty('sid', sidValue);
+      await setProperty('sid', formatMpvTrackIdPropertyValue(trackId));
     } catch (err) {
       console.warn('[MpvEngine SelectSubtitleTrack Error]', err);
       throw err;
@@ -1513,9 +1513,15 @@ export class MpvPlayerEngine implements IPlayerEngine {
         return;
       }
       await setProperty('secondary-sub-visibility', 'yes').catch(() => {});
-      const numericMatch = String(trackId).match(/(\d+)/);
-      const sidValue = numericMatch ? Number(numericMatch[1]) : trackId;
-      await setProperty('secondary-sid', sidValue);
+      if (isExternalSubtitleSource(trackId)) {
+        const cachedSid = this.externalSubSidMap.get(normalizeSubtitlePathKey(trackId));
+        if (cachedSid !== undefined) {
+          await setProperty('secondary-sid', formatMpvTrackIdPropertyValue(cachedSid));
+          return;
+        }
+        return;
+      }
+      await setProperty('secondary-sid', formatMpvTrackIdPropertyValue(trackId));
     } catch (err) {
       console.warn('[MpvEngine SelectSecondarySubtitleTrack Error]', err);
     }

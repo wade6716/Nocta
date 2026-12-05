@@ -321,6 +321,22 @@ export function buildHtml5VttCandidateUrls(
 }
 
 /**
+ * 将轨道 ID（如 1 / "1" / "sub-1" / "audio-2" / "no" / "auto"）规范化为 libmpv 字符串属性值。
+ * 关键避坑：上游 `libmpv-wrapper` 会对所有 JSON 数字优先调用 `as_f64()` 并以 `MPV_FORMAT_DOUBLE`
+ * 下发给 libmpv，而 `sid` / `secondary-sid` / `aid` / `osd-level` 等 Choices 整型属性会拒绝 double
+ * 并返回 `-11 (error accessing property)`；传字符串可走 `mpv_set_property_string` 稳定生效。
+ */
+export function formatMpvTrackIdPropertyValue(trackId: string | number): string {
+  const raw = String(trackId ?? '').trim();
+  if (!raw) return 'no';
+  if (/^(no|auto)$/i.test(raw)) {
+    return raw.toLowerCase();
+  }
+  const numericMatch = raw.match(/(\d+)/);
+  return numericMatch ? numericMatch[1] : raw;
+}
+
+/**
  * 判断传入的 trackId 是否为外挂字幕路径或 URL（而非内封数字 sid）。
  */
 export function isExternalSubtitleSource(trackId: string): boolean {

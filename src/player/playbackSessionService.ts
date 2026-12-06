@@ -149,6 +149,114 @@ export function sortMediaSourcesByQuality(sources: EmbyMediaSource[]): EmbyMedia
 }
 
 /**
+ * 合并来自 PlaybackInfo 与 ItemDetail / 同集多版本条目的 MediaSources（按 Id 去重，优先保留 PlaybackInfo 的直连字段并补齐缺失元数据）。
+ */
+export function mergeMediaSources(
+  primary?: EmbyMediaSource[],
+  secondary?: EmbyMediaSource[]
+): EmbyMediaSource[] {
+  const map = new Map<string, EmbyMediaSource>();
+  const addOrMerge = (ms: EmbyMediaSource, preferIncoming: boolean) => {
+    if (!ms?.Id) return;
+    const existing = map.get(ms.Id);
+    if (!existing) {
+      map.set(ms.Id, { ...ms });
+      return;
+    }
+    const base = preferIncoming ? existing : ms;
+    const top = preferIncoming ? ms : existing;
+    map.set(ms.Id, {
+      ...base,
+      ...top,
+      ItemId: top.ItemId || base.ItemId,
+      Name: top.Name || base.Name,
+      Path: top.Path || base.Path,
+      Container: top.Container || base.Container,
+      Size: top.Size && top.Size > 0 ? top.Size : base.Size,
+      Bitrate: top.Bitrate && top.Bitrate > 0 ? top.Bitrate : base.Bitrate,
+      RunTimeTicks: top.RunTimeTicks && top.RunTimeTicks > 0 ? top.RunTimeTicks : base.RunTimeTicks,
+      DirectStreamUrl: top.DirectStreamUrl || base.DirectStreamUrl,
+      MediaStreams:
+        top.MediaStreams && top.MediaStreams.length > 0 ? top.MediaStreams : base.MediaStreams,
+    });
+  };
+
+  for (const ms of primary || []) {
+    addOrMerge(ms, true);
+  }
+  for (const ms of secondary || []) {
+    addOrMerge(ms, false);
+  }
+
+  // 若同一 ItemId 已有真实 MediaSource（Id !== ItemId），移除此前因缺少 MediaSources 合成的占位条目（Id === ItemId）
+  const realItemIds = new Set<string>();
+  for (const ms of map.values()) {
+    if (ms.ItemId && ms.Id !== ms.ItemId) {
+      realItemIds.add(ms.ItemId);
+    }
+  }
+  const deduped = Array.from(map.values()).filter(
+    (ms) => !(ms.ItemId && ms.Id === ms.ItemId && realItemIds.has(ms.ItemId))
+  );
+  return sortMediaSourcesByQuality(deduped);
+}
+
+/**
+ * 从当前季分集列表中收集与当前分集同集号（同一季且同 IndexNumber）的所有版本源，
+ * 兼容 Emby 未自动合并多版本（同集多条独立 Episode）与已合并多版本（单条含多个 MediaSources）两种场景。
+ */
+export function collectSiblingEpisodeMediaSources(
+  currentItem: EmbyItem | null,
+  episodes: EmbyItem[]
+): EmbyMediaSource[] {
+  if (!currentItem || episodes.length === 0) return [];
+  const isNumberedEpisode =
+    currentItem.Type === 'Episode' &&
+    typeof currentItem.IndexNumber === 'number' &&
+    Number.isFinite(currentItem.IndexNumber) &&
+    currentItem.IndexNumber > 0;
+
+  const matchingEpisodes = episodes.filter((ep) => {
+    if (ep.Id === currentItem.Id) return true;
+    if (!isNumberedEpisode) return false;
+    if (currentItem.SeasonId && ep.SeasonId && ep.SeasonId !== currentItem.SeasonId) {
+      return false;
+    }
+    return (
+      ep.IndexNumber === currentItem.IndexNumber &&
+      (ep.ParentIndexNumber ?? null) === (currentItem.ParentIndexNumber ?? null)
+    );
+  });
+
+  if (matchingEpisodes.length === 0) return [];
+
+  const collected: EmbyMediaSource[] = [];
+  for (const ep of matchingEpisodes) {
+    if (ep.MediaSources && ep.MediaSources.length > 0) {
+      for (const ms of ep.MediaSources) {
+        collected.push({
+          ...ms,
+          ItemId: ms.ItemId || ep.Id,
+        });
+      }
+    } else if (ep.Id !== currentItem.Id) {
+      collected.push({
+        Id: ep.Id,
+        ItemId: ep.Id,
+        Name: ep.Name,
+        Path: ep.Path,
+        Container: ep.Container,
+        Size: ep.Size,
+        Bitrate: ep.Bitrate,
+        RunTimeTicks: ep.RunTimeTicks,
+        MediaStreams: ep.MediaStreams,
+      });
+    }
+  }
+  return sortMediaSourcesByQuality(collected);
+}
+
+/**
  * 在多版本中选择指定版本；未指定或不存在时自动选中清晰度最高版本。
  */
 export function selectBestMediaSource(
@@ -236,7 +344,15 @@ export async function fetchAndPreparePlaybackSession(
         getPlaybackInfo(server.url, server.userId, targetItemId, server.accessToken),
       ]);
 
-  const sortedSources = sortMediaSourcesByQuality(pbInfo.MediaSources || []);
+  const pbSources = (pbInfo.MediaSources || []).map((ms) => ({
+    ...ms,
+    ItemId: ms.ItemId || detail.Id,
+  }));
+  const detailSources = (detail.MediaSources || []).map((ms) => ({
+    ...ms,
+    ItemId: ms.ItemId || detail.Id,
+  }));
+  const sortedSources = mergeMediaSources(pbSources, detailSources);
   const mediaSource = preferredMediaSourceId
     ? sortedSources.find((s) => s.Id === preferredMediaSourceId) ?? sortedSources[0]
     : sortedSources[0];

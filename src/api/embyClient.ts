@@ -166,6 +166,7 @@ export interface EmbyMediaStream {
 
 export interface EmbyMediaSource {
   Id: string;
+  ItemId?: string;
   Container?: string;
   Path?: string;
   Name?: string;
@@ -996,9 +997,10 @@ export function buildStandardEmbyStaticStreamUrl(
   accessToken: string
 ): string {
   const base = normalizeServerUrl(serverUrl);
+  const targetItemId = mediaSource.ItemId || itemId;
   const rawContainer = (mediaSource.Container || 'mkv').toLowerCase().split(',')[0].trim();
   const normalizedContainer = rawContainer === 'matroska' ? 'mkv' : rawContainer || 'mkv';
-  return `${base}/emby/Videos/${encodeURIComponent(itemId)}/stream.${normalizedContainer}?static=true&MediaSourceId=${encodeURIComponent(mediaSource.Id)}&PlaySessionId=${encodeURIComponent(playSessionId)}&api_key=${encodeURIComponent(accessToken)}&X-Emby-Token=${encodeURIComponent(accessToken)}`;
+  return `${base}/emby/Videos/${encodeURIComponent(targetItemId)}/stream.${normalizedContainer}?static=true&MediaSourceId=${encodeURIComponent(mediaSource.Id)}&PlaySessionId=${encodeURIComponent(playSessionId)}&api_key=${encodeURIComponent(accessToken)}&X-Emby-Token=${encodeURIComponent(accessToken)}`;
 }
 
 /**
@@ -2262,7 +2264,7 @@ function getLastPlayedMs(item: EmbyItem): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function comparePlaybackRecency(a: EmbyItem, b: EmbyItem): number {
+export function comparePlaybackRecency(a: EmbyItem, b: EmbyItem): number {
   const aMs = getLastPlayedMs(a);
   const bMs = getLastPlayedMs(b);
   const aHasPos = (a.UserData?.PlaybackPositionTicks || 0) > 0;
@@ -2284,33 +2286,49 @@ function comparePlaybackRecency(a: EmbyItem, b: EmbyItem): number {
  */
 export async function getFederatedPlaybackHistory(
   targets: FederatedServerTarget[],
-  limitPerServer = 30
+  limitPerServer = 30,
+  options?: {
+    timeoutMs?: number;
+    onServerResult?: (payload: { stat: FederatedHistoryServerStat; items: EmbyItem[] }) => void;
+  }
 ): Promise<FederatedPlaybackHistoryResponse> {
   if (targets.length === 0) {
     return { items: [], stats: [] };
   }
 
+  const timeoutMs = options?.timeoutMs ?? 10000;
+
   const tasks = targets.map(async (target) => {
     const startTime = performance.now();
     if (!target.url || !target.userId || !target.accessToken) {
-      return {
+      const stat: FederatedHistoryServerStat = {
         serverId: target.id,
         serverName: target.name,
         ok: false,
         count: 0,
         durationMs: 0,
         error: '未完成登录认证',
+      };
+      options?.onServerResult?.({ stat, items: [] });
+      return {
+        ...stat,
         items: [] as EmbyItem[],
       };
     }
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const [resumeRes, recentItems] = await Promise.all([
-        getResumeItems(target.url, target.userId, target.accessToken, limitPerServer, {
-          throwOnError: true,
-        }),
-        getRecentlyPlayedItems(target.url, target.userId, target.accessToken, limitPerServer, {
-          throwOnError: true,
+      const [resumeRes, recentItems] = await Promise.race([
+        Promise.all([
+          getResumeItems(target.url, target.userId, target.accessToken, limitPerServer, {
+            throwOnError: true,
+          }),
+          getRecentlyPlayedItems(target.url, target.userId, target.accessToken, limitPerServer, {
+            throwOnError: true,
+          }),
+        ]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('请求超时')), timeoutMs);
         }),
       ]);
 
@@ -2359,26 +2377,36 @@ export async function getFederatedPlaybackHistory(
       }));
 
       const durationMs = Math.round(performance.now() - startTime);
-      return {
+      const stat: FederatedHistoryServerStat = {
         serverId: target.id,
         serverName: target.name,
         ok: true,
         count: mergedBySeries.length,
         durationMs,
+      };
+      options?.onServerResult?.({ stat, items: mergedBySeries });
+      return {
+        ...stat,
         items: mergedBySeries,
       };
     } catch (err: any) {
       const durationMs = Math.round(performance.now() - startTime);
       console.warn(`[getFederatedPlaybackHistory] Server ${target.name} (${target.id}) error:`, err);
-      return {
+      const stat: FederatedHistoryServerStat = {
         serverId: target.id,
         serverName: target.name,
         ok: false,
         count: 0,
         durationMs,
         error: err?.message || '连接失败或超时',
+      };
+      options?.onServerResult?.({ stat, items: [] });
+      return {
+        ...stat,
         items: [] as EmbyItem[],
       };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   });
 

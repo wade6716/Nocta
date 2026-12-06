@@ -1,12 +1,137 @@
 import { create } from 'zustand';
-import { EmbyItem, FederatedHistoryServerStat, ViewCounts } from '../api/embyClient';
+import { EmbyItem, EmbyMediaSource, FederatedHistoryServerStat, ViewCounts } from '../api/embyClient';
 import { clearAllPageCaches } from '../services/pageCache';
+
+const CONTINUE_WATCHING_CACHE_KEY = 'nocta_continue_watching_cache_v1';
+const MAX_PERSISTED_HISTORY_ITEMS = 120;
 
 export interface ContinueWatchingCacheData {
   serverKey: string;
+  /** 记录每个 serverId 对应的 userId，用于校验换号/登出不串读旧用户缓存 */
+  serverUsers?: Record<string, string>;
   items: EmbyItem[];
   stats: FederatedHistoryServerStat[];
   fetchedAt: number;
+  /** 是否来自本地持久化缓存（当前会话尚未完成一次网络刷新） */
+  hydratedFromDisk?: boolean;
+}
+
+function compactMediaSourcesForCache(
+  sources?: EmbyMediaSource[]
+): EmbyMediaSource[] | undefined {
+  if (!sources || sources.length === 0) return undefined;
+  return sources.slice(0, 6).map((ms) => ({
+    Id: ms.Id,
+    ...(ms.ItemId ? { ItemId: ms.ItemId } : {}),
+    ...(ms.Name ? { Name: ms.Name } : {}),
+    ...(ms.Container ? { Container: ms.Container } : {}),
+    ...(ms.Size ? { Size: ms.Size } : {}),
+    ...(ms.Bitrate ? { Bitrate: ms.Bitrate } : {}),
+  }));
+}
+
+function compactHistoryItemForCache(item: EmbyItem): EmbyItem {
+  const trimmedOverview =
+    item.Overview && item.Overview.length > 240
+      ? `${item.Overview.slice(0, 240)}...`
+      : item.Overview;
+  return {
+    Id: item.Id,
+    Name: item.Name,
+    Type: item.Type,
+    ...(item.MediaType ? { MediaType: item.MediaType } : {}),
+    ...(trimmedOverview ? { Overview: trimmedOverview } : {}),
+    ...(item.SeriesName ? { SeriesName: item.SeriesName } : {}),
+    ...(item.SeriesId ? { SeriesId: item.SeriesId } : {}),
+    ...(item.SeasonId ? { SeasonId: item.SeasonId } : {}),
+    ...(item.SeasonName ? { SeasonName: item.SeasonName } : {}),
+    ...(item.IndexNumber !== undefined ? { IndexNumber: item.IndexNumber } : {}),
+    ...(item.ParentIndexNumber !== undefined ? { ParentIndexNumber: item.ParentIndexNumber } : {}),
+    ...(item.PremiereDate ? { PremiereDate: item.PremiereDate } : {}),
+    ...(item.ProductionYear !== undefined ? { ProductionYear: item.ProductionYear } : {}),
+    ...(item.RunTimeTicks !== undefined ? { RunTimeTicks: item.RunTimeTicks } : {}),
+    ...(item.PrimaryImageAspectRatio !== undefined
+      ? { PrimaryImageAspectRatio: item.PrimaryImageAspectRatio }
+      : {}),
+    ...(item.ImageTags ? { ImageTags: item.ImageTags } : {}),
+    ...(item.BackdropImageTags ? { BackdropImageTags: item.BackdropImageTags } : {}),
+    ...(item.CommunityRating !== undefined ? { CommunityRating: item.CommunityRating } : {}),
+    ...(item.OfficialRating ? { OfficialRating: item.OfficialRating } : {}),
+    ...(item.UserData ? { UserData: item.UserData } : {}),
+    ...(item.SeriesPrimaryImageTag ? { SeriesPrimaryImageTag: item.SeriesPrimaryImageTag } : {}),
+    ...(item.SeriesThumbImageTag ? { SeriesThumbImageTag: item.SeriesThumbImageTag } : {}),
+    ...(item.ParentThumbImageTag ? { ParentThumbImageTag: item.ParentThumbImageTag } : {}),
+    ...(item.ParentThumbItemId ? { ParentThumbItemId: item.ParentThumbItemId } : {}),
+    ...(item.ParentBackdropItemId ? { ParentBackdropItemId: item.ParentBackdropItemId } : {}),
+    ...(item.ParentBackdropImageTags
+      ? { ParentBackdropImageTags: item.ParentBackdropImageTags }
+      : {}),
+    ...(item.Size !== undefined ? { Size: item.Size } : {}),
+    ...(item.Container ? { Container: item.Container } : {}),
+    ...(item.MediaSources ? { MediaSources: compactMediaSourcesForCache(item.MediaSources) } : {}),
+    ...(item.ChildCount !== undefined ? { ChildCount: item.ChildCount } : {}),
+    ...(item.RecursiveItemCount !== undefined
+      ? { RecursiveItemCount: item.RecursiveItemCount }
+      : {}),
+    ...(item.Status ? { Status: item.Status } : {}),
+    ...(item.ServerId ? { ServerId: item.ServerId } : {}),
+    ...(item.ServerName ? { ServerName: item.ServerName } : {}),
+    ...(item.ServerUrl ? { ServerUrl: item.ServerUrl } : {}),
+    ...(item.LibraryName ? { LibraryName: item.LibraryName } : {}),
+    ...(item.LibraryId ? { LibraryId: item.LibraryId } : {}),
+    ...(item.Genres ? { Genres: item.Genres } : {}),
+    ...(item.Taglines ? { Taglines: item.Taglines } : {}),
+  };
+}
+
+function loadPersistedContinueWatchingCache(): ContinueWatchingCacheData | null {
+  try {
+    const raw = localStorage.getItem(CONTINUE_WATCHING_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      typeof parsed.serverKey !== 'string' ||
+      !Array.isArray(parsed.items) ||
+      !Array.isArray(parsed.stats) ||
+      typeof parsed.fetchedAt !== 'number'
+    ) {
+      return null;
+    }
+    const serverUsers =
+      parsed.serverUsers && typeof parsed.serverUsers === 'object'
+        ? (parsed.serverUsers as Record<string, string>)
+        : undefined;
+    return {
+      serverKey: parsed.serverKey,
+      ...(serverUsers ? { serverUsers } : {}),
+      items: parsed.items,
+      stats: parsed.stats,
+      fetchedAt: parsed.fetchedAt,
+      hydratedFromDisk: true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function persistContinueWatchingCache(cache: ContinueWatchingCacheData | null): void {
+  try {
+    if (!cache) {
+      localStorage.removeItem(CONTINUE_WATCHING_CACHE_KEY);
+      return;
+    }
+    const payload = {
+      serverKey: cache.serverKey,
+      ...(cache.serverUsers ? { serverUsers: cache.serverUsers } : {}),
+      items: cache.items.slice(0, MAX_PERSISTED_HISTORY_ITEMS).map(compactHistoryItemForCache),
+      stats: cache.stats,
+      fetchedAt: cache.fetchedAt,
+    };
+    localStorage.setItem(CONTINUE_WATCHING_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 interface MediaStoreState {
@@ -61,7 +186,7 @@ export const useMediaStore = create<MediaStoreState>((set) => ({
   viewCounts: {},
   lastViewCountsSyncAt: 0,
   playbackDirtyRevision: 0,
-  continueWatchingCache: null,
+  continueWatchingCache: loadPersistedContinueWatchingCache(),
   isLoaded: false,
   isRefreshing: false,
   homeScrollY: 0,
@@ -106,8 +231,13 @@ export const useMediaStore = create<MediaStoreState>((set) => ({
       },
     })),
 
-  setContinueWatchingCache: (continueWatchingCache) =>
-    set({ continueWatchingCache }),
+  setContinueWatchingCache: (continueWatchingCache) => {
+    const normalized = continueWatchingCache
+      ? { ...continueWatchingCache, hydratedFromDisk: false }
+      : null;
+    persistContinueWatchingCache(normalized);
+    set({ continueWatchingCache: normalized });
+  },
 
   markPlaybackDirty: () =>
     set((state) => ({

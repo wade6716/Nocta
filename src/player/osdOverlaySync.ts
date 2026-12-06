@@ -2,7 +2,7 @@ import type { EmbyChapter, EmbyItem, EmbyMediaSource, MappedTrack } from '../api
 import type { FormattedDanmakuItem, RawDanmuComment } from '../api/danmuClient';
 import type { ProxyConfig } from '../api/http';
 import type { DanmuServerEntry } from '../stores/useDanmuStore';
-import type { PlayerOverlayStorePatch, SkipSegments } from '../stores/usePlayerStore';
+import type { PlayerOverlayStorePatch, SkipSegments, SkipSettings } from '../stores/usePlayerStore';
 import type { ResolvedTheme } from '../stores/useThemeStore';
 import type {
   NextEpisodePreloadStatus,
@@ -62,7 +62,6 @@ export interface OsdSyncPayload {
   longPressSpeed?: number;
   miniHud?: OsdMiniHudPayload | null;
   fastForwardRate?: number | null;
-  centerIcon?: 'play' | 'pause' | null;
   danmakuVisible: boolean;
   danmakuCount: number;
   danmakuOffset: number;
@@ -146,6 +145,8 @@ export type OsdCommand =
   | { type: 'mark-intro-end'; seconds: number }
   | { type: 'mark-outro-start'; seconds: number }
   | { type: 'clear-skip'; field: 'introEnd' | 'outroStart' }
+  | { type: 'update-skip-settings'; patch: Partial<SkipSettings> }
+  | { type: 'set-seek-step'; seconds: number }
   | { type: 'skip-intro' }
   | { type: 'skip-outro' }
   | { type: 'cancel-outro' }

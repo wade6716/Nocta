@@ -8,6 +8,7 @@
         "height": 800,
         "minWidth": 960,
         "minHeight": 600,
+        "center": true,
         "transparent": true,
         "decorations": true,
         "titleBarStyle": "Overlay",

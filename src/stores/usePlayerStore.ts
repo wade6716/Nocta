@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { EmbyItem, EmbyMediaSource, MappedTrack } from '../api/embyClient';
+import { mergeMediaSources } from '../player/playbackSessionService';
 import { HwdecMode, ToneMappingMode, VideoAspectPreset } from '../player/types';
 import {
   clampSubtitleBackOpacity,
@@ -107,6 +108,7 @@ export interface PlayerPreferences {
   pauseOnHeadphoneDisconnect: boolean; // 耳机摘下或断开连接时自动暂停
   defaultBottomAlign: boolean; // 宽银幕画面沉浸贴底全局默认开关
   longPressSpeed: 2.0 | 2.5 | 3.0; // 长按右方向键倍速
+  seekStepSeconds: number; // 播放器快进/快退按钮步长（秒），默认 10，范围 1 ~ 300
   skipIntroSeconds: number; // 快捷跳过片头秒数
   showRemainingTime: boolean; // 是否显示剩余时间
   preferredAudioLang?: string;
@@ -213,6 +215,7 @@ interface PlayerState {
     initialTime?: number;
   }) => void;
   updateTracks: (audioTracks: MappedTrack[], subtitleTracks: MappedTrack[]) => void;
+  mergeAvailableMediaSources: (sources: EmbyMediaSource[]) => void;
   updateTime: (currentTime: number, duration?: number) => void;
   setPaused: (paused: boolean) => void;
   setBuffering: (buffering: boolean) => void;
@@ -296,6 +299,7 @@ export const DEFAULT_PLAYER_PREFERENCES: PlayerPreferences = {
   pauseOnHeadphoneDisconnect: true,
   defaultBottomAlign: false,
   longPressSpeed: 2.5,
+  seekStepSeconds: 10,
   skipIntroSeconds: 85,
   showRemainingTime: false,
   bufferDurationSeconds: 300,
@@ -362,6 +366,7 @@ export function normalizePlayerPreferences(
       typeof merged.defaultBottomAlign === 'boolean'
         ? merged.defaultBottomAlign
         : base.defaultBottomAlign,
+    seekStepSeconds: clampInt(merged.seekStepSeconds, 1, 300, base.seekStepSeconds),
     bufferDurationSeconds: clampInt(merged.bufferDurationSeconds, 60, 1800, base.bufferDurationSeconds),
     preloadNextEnabled:
       typeof merged.preloadNextEnabled === 'boolean'
@@ -696,6 +701,28 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         selectedAudioId,
         selectedSubtitleId,
       };
+    });
+  },
+
+  mergeAvailableMediaSources: (sources) => {
+    if (!sources || sources.length === 0) return;
+    set((state) => {
+      const merged = mergeMediaSources(state.availableMediaSources, sources);
+      const unchanged =
+        merged.length === state.availableMediaSources.length &&
+        merged.every(
+          (ms, i) =>
+            ms.Id === state.availableMediaSources[i]?.Id &&
+            ms.ItemId === state.availableMediaSources[i]?.ItemId &&
+            ms.Name === state.availableMediaSources[i]?.Name &&
+            ms.Container === state.availableMediaSources[i]?.Container &&
+            ms.Size === state.availableMediaSources[i]?.Size &&
+            ms.DirectStreamUrl === state.availableMediaSources[i]?.DirectStreamUrl &&
+            (ms.MediaStreams?.length ?? 0) ===
+              (state.availableMediaSources[i]?.MediaStreams?.length ?? 0)
+        );
+      if (unchanged) return state;
+      return { availableMediaSources: merged };
     });
   },
 

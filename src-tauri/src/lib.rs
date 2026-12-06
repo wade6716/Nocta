@@ -293,6 +293,75 @@ fn init_macos_mpv_environment(resource_dir: Option<std::path::PathBuf>) {
     }
 }
 
+/// 将主窗口按当前显示器工作区（自动扣除 Windows 任务栏 / macOS 菜单栏与程序坞）适配尺寸并精准居中，
+/// 避免高 DPI 缩放（如 1080p@125%/150%）或系统默认级联定位导致窗口底部超出屏幕被任务栏遮挡。
+fn fit_and_center_window_in_work_area(window: &tauri::WebviewWindow) {
+    let Some(monitor) = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+    else {
+        let _ = window.center();
+        return;
+    };
+
+    let work_area = monitor.work_area();
+    if work_area.size.width == 0 || work_area.size.height == 0 {
+        let _ = window.center();
+        return;
+    }
+
+    let scale = monitor.scale_factor().max(1.0);
+    let default_w = (1280.0 * scale).round() as u32;
+    let default_h = (800.0 * scale).round() as u32;
+    let min_w_phys = (960.0 * scale).round() as u32;
+    let min_h_phys = (600.0 * scale).round() as u32;
+
+    // 极端高缩放/小屏下确保最小尺寸不超过工作区本身
+    if work_area.size.width < min_w_phys || work_area.size.height < min_h_phys {
+        let safe_min_w = min_w_phys.min(work_area.size.width).max(320);
+        let safe_min_h = min_h_phys.min(work_area.size.height).max(240);
+        let _ = window.set_min_size(Some(tauri::PhysicalSize::new(safe_min_w, safe_min_h)));
+    }
+
+    let outer = window
+        .outer_size()
+        .unwrap_or(tauri::PhysicalSize::new(default_w, default_h));
+    let inner = window.inner_size().unwrap_or(outer);
+    let chrome_w = outer.width.saturating_sub(inner.width);
+    let chrome_h = outer.height.saturating_sub(inner.height);
+    let margin = (24.0 * scale).round() as u32;
+    let max_w = if work_area.size.width > margin * 2 {
+        work_area.size.width - margin * 2
+    } else {
+        work_area.size.width
+    };
+    let max_h = if work_area.size.height > margin * 2 {
+        work_area.size.height - margin * 2
+    } else {
+        work_area.size.height
+    };
+
+    let target_w = outer.width.min(max_w).max(1);
+    let target_h = outer.height.min(max_h).max(1);
+    if target_w < outer.width || target_h < outer.height {
+        let target_inner_w = target_w.saturating_sub(chrome_w).max(1);
+        let target_inner_h = target_h.saturating_sub(chrome_h).max(1);
+        let _ = window.set_size(tauri::PhysicalSize::new(target_inner_w, target_inner_h));
+    }
+
+    let final_size = window
+        .outer_size()
+        .unwrap_or(tauri::PhysicalSize::new(target_w, target_h));
+    let offset_x = ((work_area.size.width as i32 - final_size.width as i32) / 2).max(0);
+    let offset_y = ((work_area.size.height as i32 - final_size.height as i32) / 2).max(0);
+    let pos_x = work_area.position.x + offset_x;
+    let pos_y = work_area.position.y + offset_y;
+
+    let _ = window.set_position(tauri::PhysicalPosition::new(pos_x, pos_y));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(windows)]
@@ -305,10 +374,11 @@ pub fn run() {
         .manage(updater::UpdaterState::default())
         .manage(media_session::MediaSessionState::default())
         .setup(|app| {
+            use tauri::Manager;
+
             #[cfg(windows)]
             {
                 use std::os::windows::ffi::OsStrExt;
-                use tauri::Manager;
 
                 extern "system" {
                     fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
@@ -337,7 +407,6 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             {
-                use tauri::Manager;
                 init_macos_mpv_environment(app.path().resource_dir().ok());
                 if let Some(main_win) = app.get_webview_window("main") {
                     if let Ok(ns_win) = main_win.ns_window() {
@@ -348,6 +417,10 @@ pub fn run() {
                         });
                     }
                 }
+            }
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                fit_and_center_window_in_work_area(&main_win);
             }
 
             media_session::init_media_session(app.handle());

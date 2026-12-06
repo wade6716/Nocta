@@ -4,6 +4,8 @@ import {
   Home,
   Play,
   Pause,
+  RotateCcw,
+  RotateCw,
   SkipForward,
   Volume2,
   VolumeX,
@@ -34,7 +36,7 @@ import {
 import { PlayerTelemetry, ResolvedStreamProxyInfo } from '../../player/types';
 import { formatMediaSourceMeta } from '../../player/playbackSessionService';
 import { computeSafeMaxSubPos } from '../../player/subtitleStyleUtils';
-import { SkipSegments } from '../../stores/usePlayerStore';
+import { SkipSegments, SkipSettings } from '../../stores/usePlayerStore';
 
 const IS_MACOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 
@@ -83,6 +85,8 @@ interface PlayerOsdProps {
   danmakuOffset?: number;
   matchedTitle?: string;
   skipSegments?: SkipSegments | null;
+  skipSettings?: SkipSettings;
+  seekStepSeconds?: number;
 
   isDanmakuDrawerOpen?: boolean;
   isVideoProPanelOpen?: boolean;
@@ -97,6 +101,8 @@ interface PlayerOsdProps {
   onHome?: () => void;
   onTogglePlay: () => void;
   onSeek: (seconds: number) => void;
+  onSeekDelta?: (deltaSeconds: number) => void;
+  onSeekStepChange?: (seconds: number) => void;
   onVolumeChange: (vol: number) => void;
   onRateChange: (rate: number) => void;
   onToggleDanmaku: () => void;
@@ -115,6 +121,7 @@ interface PlayerOsdProps {
   onMarkIntroEnd?: () => void;
   onMarkOutroStart?: () => void;
   onClearSkipSegment?: (field: 'introEnd' | 'outroStart') => void;
+  onUpdateSkipSettings?: (patch: Partial<SkipSettings>) => void;
   onVideoClick?: () => void;
   onVideoDoubleClick?: (e?: React.MouseEvent) => void;
 }
@@ -170,6 +177,7 @@ interface SkipSegmentRowProps {
   onMark?: () => void;
   onClear?: () => void;
   onSeek: (seconds: number) => void;
+  children?: React.ReactNode;
 }
 
 const SkipSegmentRow: React.FC<SkipSegmentRowProps> = ({
@@ -179,6 +187,7 @@ const SkipSegmentRow: React.FC<SkipSegmentRowProps> = ({
   onMark,
   onClear,
   onSeek,
+  children,
 }) => (
   <div className="rounded-xl bg-white/[0.05] border border-white/10 p-2.5">
     <div className="flex items-center justify-between gap-2">
@@ -231,6 +240,12 @@ const SkipSegmentRow: React.FC<SkipSegmentRowProps> = ({
         </button>
       )}
     </div>
+
+    {children && (
+      <div className="mt-2.5 pt-2.5 border-t border-white/10 space-y-2">
+        {children}
+      </div>
+    )}
   </div>
 );
 
@@ -282,10 +297,14 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
   dimBottomBar = false,
   onBottomBarMetricsChange,
   skipSegments,
+  skipSettings,
+  seekStepSeconds = 10,
   onBack,
   onHome,
   onTogglePlay,
   onSeek,
+  onSeekDelta,
+  onSeekStepChange,
   onVolumeChange,
   onRateChange,
   onToggleDanmaku,
@@ -304,6 +323,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
   onMarkIntroEnd,
   onMarkOutroStart,
   onClearSkipSegment,
+  onUpdateSkipSettings,
   onVideoClick,
   onVideoDoubleClick,
 }) => {
@@ -312,6 +332,8 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
   const [showRateMenu, setShowRateMenu] = useState(false);
   const [showSourceMenu, setShowSourceMenu] = useState(false);
   const [showSkipMenu, setShowSkipMenu] = useState(false);
+  const [showSeekStepMenu, setShowSeekStepMenu] = useState(false);
+  const [customSeekStepInput, setCustomSeekStepInput] = useState(String(seekStepSeconds));
   const [prevVolume, setPrevVolume] = useState(100);
   const bottomContentRef = useRef<HTMLDivElement | null>(null);
   const lastSafeSubPosRef = useRef<number | null>(null);
@@ -382,7 +404,26 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
     setShowSubtitleMenu(false);
     setShowSourceMenu(false);
     setShowSkipMenu(false);
+    setShowSeekStepMenu(false);
   };
+
+  useEffect(() => {
+    setCustomSeekStepInput(String(seekStepSeconds));
+  }, [seekStepSeconds]);
+
+  const commitCustomSeekStep = () => {
+    const parsed = Math.round(Number(customSeekStepInput));
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      setCustomSeekStepInput(String(seekStepSeconds));
+      return;
+    }
+    const clamped = Math.max(1, Math.min(300, parsed));
+    onSeekStepChange?.(clamped);
+    setCustomSeekStepInput(String(clamped));
+    setShowSeekStepMenu(false);
+  };
+
+  const seekStepPresets = [5, 10, 15, 30, 60];
 
   const handleMouseMoveProgress = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!progressBarRef.current || !duration) return;
@@ -752,7 +793,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
 
           {/* Action Controls Row (YouTube/Bilibili 无边框图标风格) */}
           <div className="flex items-center justify-between text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.8)] select-none gap-2">
-            {/* Left Zone: Play/Pause, Next, Volume, Time, Net/Proxy */}
+            {/* Left Zone: Play/Pause, Seek Back/Step/Forward, Next, Volume, Time, Net/Proxy */}
             <div className="flex items-center space-x-1.5 min-w-0">
               <button
                 onClick={(e) => {
@@ -768,6 +809,113 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                   <Pause className="w-5 h-5 fill-current" />
                 )}
               </button>
+
+              {/* 快退 / 步长调节 / 快进 组合控件 */}
+              {onSeekDelta && (
+                <div className="relative flex items-center rounded-lg bg-white/[0.08] border border-white/[0.10] shrink-0">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSeekDelta(-seekStepSeconds);
+                    }}
+                    className="p-1.5 rounded-l-lg text-white/90 hover:text-white hover:bg-white/15 transition cursor-pointer"
+                    title={`快退 ${seekStepSeconds} 秒`}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                  <div className="h-3.5 w-px bg-white/15" />
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const next = !showSeekStepMenu;
+                      closeAllDropdowns();
+                      setShowSeekStepMenu(next);
+                    }}
+                    disabled={!onSeekStepChange}
+                    className={`px-1.5 py-1 text-[11px] font-mono tabular-nums font-semibold transition cursor-pointer disabled:cursor-default ${
+                      showSeekStepMenu
+                        ? 'bg-white text-[#1D1D1F] [text-shadow:none]'
+                        : 'text-white/85 hover:text-white hover:bg-white/15'
+                    }`}
+                    title="点击调整快进/快退步长（秒）"
+                  >
+                    {seekStepSeconds}s
+                  </button>
+                  <div className="h-3.5 w-px bg-white/15" />
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSeekDelta(seekStepSeconds);
+                    }}
+                    className="p-1.5 rounded-r-lg text-white/90 hover:text-white hover:bg-white/15 transition cursor-pointer"
+                    title={`快进 ${seekStepSeconds} 秒`}
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                  </button>
+
+                  {showSeekStepMenu && onSeekStepChange && (
+                    <div className="absolute bottom-full mb-3 left-0 w-48 rounded-xl bg-[#141416]/[0.95] border border-white/15 p-2.5 space-y-2 z-40 [text-shadow:none]">
+                      <div className="flex items-center justify-between px-0.5">
+                        <span className="text-[11px] font-semibold text-white">
+                          快进/快退步长
+                        </span>
+                        <span className="text-[10px] font-mono text-white/55">
+                          {seekStepSeconds} 秒
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1">
+                        {seekStepPresets.map((sec) => {
+                          const active = seekStepSeconds === sec;
+                          return (
+                            <button
+                              key={sec}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSeekStepChange(sec);
+                                setShowSeekStepMenu(false);
+                              }}
+                              className={`py-1 rounded-lg text-[11px] font-mono tabular-nums transition cursor-pointer ${
+                                active
+                                  ? 'bg-white text-[#1D1D1F] font-bold'
+                                  : 'bg-white/[0.08] hover:bg-white/[0.16] text-white/85'
+                              }`}
+                            >
+                              {sec}s
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-1.5 pt-1 border-t border-white/10">
+                        <input
+                          type="number"
+                          min={1}
+                          max={300}
+                          value={customSeekStepInput}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setCustomSeekStepInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === 'Enter') {
+                              commitCustomSeekStep();
+                            }
+                          }}
+                          className="w-full min-w-0 px-2 py-1 rounded-lg bg-white/[0.08] border border-white/15 text-[11px] font-mono tabular-nums text-white focus:outline-none focus:border-white/40"
+                          placeholder="自定义秒数"
+                        />
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            commitCustomSeekStep();
+                          }}
+                          className="shrink-0 px-2 py-1 rounded-lg text-[11px] font-semibold bg-white text-[#1D1D1F] hover:opacity-90 transition cursor-pointer"
+                        >
+                          应用
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {hasNextEpisode && onNextEpisode && (
                 <button
@@ -960,7 +1108,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                 </button>
 
                 {showSkipMenu && (
-                  <div className="absolute bottom-full mb-3 right-0 w-72 rounded-xl bg-[#141416]/[0.95] border border-white/15 p-2.5 space-y-2 z-40">
+                  <div className="absolute bottom-full mb-3 right-0 w-72 rounded-xl bg-[#141416]/[0.95] border border-white/15 p-2.5 space-y-2 z-40 [text-shadow:none]">
                     <div className="flex items-center justify-between px-1">
                       <span className="text-xs font-semibold text-white">片头片尾标记</span>
                       <button
@@ -981,7 +1129,43 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                       onMark={onMarkIntroEnd}
                       onClear={() => onClearSkipSegment?.('introEnd')}
                       onSeek={onSeek}
-                    />
+                    >
+                      {skipSettings && onUpdateSkipSettings && (
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="text-[11px] font-medium text-white/90 block">
+                              自动跳过片头
+                            </span>
+                            <span className="text-[10px] text-white/50 block">
+                              与播放器全局设置保持同步
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={skipSettings.skipIntroEnabled}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUpdateSkipSettings({
+                                skipIntroEnabled: !skipSettings.skipIntroEnabled,
+                              });
+                            }}
+                            className={`relative w-9 h-5 shrink-0 rounded-full transition cursor-pointer ${
+                              skipSettings.skipIntroEnabled ? 'bg-white' : 'bg-white/[0.18]'
+                            }`}
+                            title={skipSettings.skipIntroEnabled ? '已开启自动跳过片头' : '已关闭自动跳过片头'}
+                          >
+                            <span
+                              className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full transition-transform ${
+                                skipSettings.skipIntroEnabled
+                                  ? 'translate-x-4 bg-[#141416]'
+                                  : 'translate-x-0 bg-white'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      )}
+                    </SkipSegmentRow>
                     <SkipSegmentRow
                       label="片尾开始"
                       value={skipSegments?.outroStart}
@@ -993,7 +1177,71 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                       onMark={onMarkOutroStart}
                       onClear={() => onClearSkipSegment?.('outroStart')}
                       onSeek={onSeek}
-                    />
+                    >
+                      {skipSettings && onUpdateSkipSettings && (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-white/90">
+                              片尾跳过提示
+                            </span>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={skipSettings.skipOutroEnabled}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onUpdateSkipSettings({
+                                  skipOutroEnabled: !skipSettings.skipOutroEnabled,
+                                });
+                              }}
+                              className={`relative w-9 h-5 shrink-0 rounded-full transition cursor-pointer ${
+                                skipSettings.skipOutroEnabled ? 'bg-white' : 'bg-white/[0.18]'
+                              }`}
+                              title={skipSettings.skipOutroEnabled ? '已开启片尾跳过提示' : '已关闭片尾跳过提示'}
+                            >
+                              <span
+                                className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full transition-transform ${
+                                  skipSettings.skipOutroEnabled
+                                    ? 'translate-x-4 bg-[#141416]'
+                                    : 'translate-x-0 bg-white'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                          {skipSettings.skipOutroEnabled && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] text-white/55">
+                                倒计时结束后
+                              </span>
+                              <div className="inline-flex rounded-lg bg-white/[0.06] p-0.5 border border-white/10">
+                                {(
+                                  [
+                                    { id: 'ask' as const, label: '仅提示' },
+                                    { id: 'auto' as const, label: '自动跳过' },
+                                  ]
+                                ).map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onUpdateSkipSettings({ skipOutroAction: opt.id });
+                                    }}
+                                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition cursor-pointer ${
+                                      skipSettings.skipOutroAction === opt.id
+                                        ? 'bg-white text-[#1D1D1F]'
+                                        : 'text-white/60 hover:text-white'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </SkipSegmentRow>
                   </div>
                 )}
               </div>
@@ -1001,26 +1249,39 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
               {/* 多版本原画源快捷菜单 */}
               {availableMediaSources.length > 1 && onSelectMediaSource && (
                 <div className="relative">
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const next = !showSourceMenu;
-                      closeAllDropdowns();
-                      setShowSourceMenu(next);
-                    }}
-                    className={`p-1.5 rounded-lg text-xs font-medium transition cursor-pointer flex items-center space-x-1 ${
-                      showSourceMenu
-                        ? 'bg-white/20 text-white'
-                        : 'text-white/85 hover:text-white hover:bg-white/15'
-                    }`}
-                    title="切换清晰度版本"
-                  >
-                    <Layers className="w-4 h-4" />
-                  </button>
+                  {(() => {
+                    const activeSource = availableMediaSources.find(
+                      (ms) => ms.Id === activeMediaSourceId
+                    );
+                    const activeMeta = activeSource ? formatMediaSourceMeta(activeSource) : null;
+                    const shortLabel = activeMeta?.resolutionLabel || '版本';
+                    return (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const next = !showSourceMenu;
+                          closeAllDropdowns();
+                          setShowSourceMenu(next);
+                        }}
+                        className={`px-2 py-1 rounded-lg text-xs font-medium transition cursor-pointer flex items-center space-x-1 ${
+                          showSourceMenu
+                            ? 'bg-white/20 text-white'
+                            : 'text-white/90 hover:text-white hover:bg-white/15'
+                        }`}
+                        title={`切换多版本原画片源（共 ${availableMediaSources.length} 个版本）`}
+                      >
+                        <Layers className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-mono text-[11px]">{shortLabel}</span>
+                        <span className="text-[10px] font-mono px-1 rounded bg-white/15 text-white/90">
+                          {availableMediaSources.length}
+                        </span>
+                      </button>
+                    );
+                  })()}
                   {showSourceMenu && (
-                    <div className="absolute bottom-full mb-3 right-0 bg-[#141416]/[0.95] border border-white/15 rounded-xl p-2 w-72 space-y-1 max-h-64 overflow-y-auto z-30">
+                    <div className="absolute bottom-full mb-3 right-0 bg-[#141416]/[0.95] border border-white/15 rounded-xl p-2 w-72 space-y-1 max-h-64 overflow-y-auto z-30 [text-shadow:none]">
                       <span className="text-[11px] font-semibold text-white/60 px-2 block mb-1">
-                        切换版本
+                        切换版本（共 {availableMediaSources.length} 个）
                       </span>
                       {availableMediaSources.map((ms) => {
                         const isActive = activeMediaSourceId === ms.Id;
@@ -1028,13 +1289,14 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                         const specLine = [
                           meta.resolutionLabel,
                           meta.hdrLabel,
+                          meta.containerLabel,
                           meta.sizeLabel,
                         ]
                           .filter(Boolean)
                           .join(' · ');
                         return (
                           <button
-                            key={ms.Id}
+                            key={`${ms.ItemId || ''}-${ms.Id}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               onSelectMediaSource(ms);

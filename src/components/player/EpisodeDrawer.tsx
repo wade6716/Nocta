@@ -62,14 +62,28 @@ export const EpisodeDrawer: React.FC<EpisodeDrawerProps> = ({
   autoPlayNext,
   onToggleAutoPlayNext,
 }) => {
+  const episodeListRef = useRef<HTMLDivElement | null>(null);
   const activeEpRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (isOpen && activeEpRef.current) {
-      setTimeout(() => {
-        activeEpRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      }, 80);
-    }
+    if (!isOpen || !episodeListRef.current || !activeEpRef.current) return;
+    const timer = window.setTimeout(() => {
+      const container = episodeListRef.current;
+      const target = activeEpRef.current;
+      if (!container || !target) return;
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const offsetTop =
+        targetRect.top -
+        containerRect.top +
+        container.scrollTop -
+        (container.clientHeight - target.clientHeight) / 2;
+      container.scrollTo({
+        top: Math.max(0, offsetTop),
+        behavior: 'smooth',
+      });
+    }, 80);
+    return () => window.clearTimeout(timer);
   }, [isOpen, currentItemId, episodes.length]);
 
   if (!isOpen) return null;
@@ -110,77 +124,138 @@ export const EpisodeDrawer: React.FC<EpisodeDrawerProps> = ({
           </label>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-5 custom-scrollbar">
-          {/* 多版本片源选择 (如 4K HDR / 1080p 原盘) */}
-          {availableMediaSources.length > 1 && (
-            <div className="space-y-2">
-              <div className="flex items-center space-x-1.5 text-[11px] font-semibold text-[#6E6E73] dark:text-white/55 uppercase tracking-wider">
-                <Layers className="w-3.5 h-3.5 text-[#1D1D1F] dark:text-white/75" />
-                <span>选择版本 ({availableMediaSources.length})</span>
-              </div>
-              <div className="space-y-1.5">
-                {availableMediaSources.map((ms) => {
-                  const isActive = ms.Id === activeMediaSourceId;
-                  const meta = formatMediaSourceMeta(ms);
-                  return (
-                    <button
-                      key={ms.Id}
-                      onClick={() => onSelectMediaSource(ms)}
-                      className={`w-full text-left px-3 py-2.5 rounded-xl border text-xs transition cursor-pointer flex items-center justify-between gap-2 ${
-                        isActive
-                          ? 'bg-[#1D1D1F] border-[#1D1D1F] text-white dark:bg-white dark:border-white dark:text-[#1D1D1F]'
-                          : 'bg-black/[0.04] border-black/[0.08] hover:bg-black/[0.08] text-[#1D1D1F] dark:bg-white/[0.04] dark:border-white/10 dark:hover:bg-white/10 dark:text-white/85'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="font-medium truncate">
-                          {ms.Name || meta.resolutionLabel || '默认版本'}
-                        </div>
-                        <div
-                          className={`text-[11px] font-mono flex items-center flex-wrap gap-x-2 gap-y-0.5 mt-0.5 ${
+        {/* 顶部固定区域：原画片源版本切换 + 季选择器（独立于分集列表滚动，避免选集自动滚动遮挡版本切换入口） */}
+        {(availableMediaSources.length > 0 || seasons.length > 1) && (
+          <div className="shrink-0 px-4 py-3 border-b border-black/[0.08] dark:border-white/10 space-y-3 bg-black/[0.015] dark:bg-white/[0.015]">
+            {/* 多版本片源选择 / 当前片源版本 */}
+            {availableMediaSources.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-[#6E6E73] dark:text-white/55 uppercase tracking-wider">
+                  <div className="flex items-center space-x-1.5">
+                    <Layers className="w-3.5 h-3.5 text-[#1D1D1F] dark:text-white/75" />
+                    <span>
+                      {availableMediaSources.length > 1
+                        ? `选择版本 (${availableMediaSources.length})`
+                        : '当前片源版本 (1)'}
+                    </span>
+                  </div>
+                  {availableMediaSources.length > 1 && (
+                    <span className="text-[10px] font-normal normal-case text-[#6E6E73] dark:text-white/45">
+                      点击热切 · 保留进度
+                    </span>
+                  )}
+                </div>
+
+                {availableMediaSources.length > 1 ? (
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5 custom-scrollbar">
+                    {availableMediaSources.map((ms, idx) => {
+                      const isActive = ms.Id === activeMediaSourceId;
+                      const meta = formatMediaSourceMeta(ms);
+                      return (
+                        <button
+                          key={`${ms.ItemId || ''}-${ms.Id}`}
+                          onClick={() => onSelectMediaSource(ms)}
+                          title={ms.Name || meta.resolutionLabel || '默认版本'}
+                          className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition cursor-pointer flex items-center justify-between gap-2 ${
                             isActive
-                              ? 'text-white/75 dark:text-[#1D1D1F]/70'
-                              : 'text-[#6E6E73] dark:text-white/55'
+                              ? 'bg-[#1D1D1F] border-[#1D1D1F] text-white dark:bg-white dark:border-white dark:text-[#1D1D1F]'
+                              : 'bg-black/[0.04] border-black/[0.08] hover:bg-black/[0.08] text-[#1D1D1F] dark:bg-white/[0.04] dark:border-white/10 dark:hover:bg-white/10 dark:text-white/85'
                           }`}
                         >
-                          {meta.resolutionLabel && <span>{meta.resolutionLabel}</span>}
-                          {meta.hdrLabel && <span className="font-semibold">{meta.hdrLabel}</span>}
-                          {meta.sizeLabel && <span>{meta.sizeLabel}</span>}
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium truncate">
+                              {ms.Name || meta.resolutionLabel || '默认版本'}
+                            </div>
+                            <div
+                              className={`text-[11px] font-mono flex items-center flex-wrap gap-x-2 gap-y-0.5 mt-0.5 ${
+                                isActive
+                                  ? 'text-white/75 dark:text-[#1D1D1F]/70'
+                                  : 'text-[#6E6E73] dark:text-white/55'
+                              }`}
+                            >
+                              <span>{meta.containerLabel}</span>
+                              {meta.resolutionLabel && <span>{meta.resolutionLabel}</span>}
+                              {meta.hdrLabel && <span className="font-semibold">{meta.hdrLabel}</span>}
+                              {meta.sizeLabel && <span>{meta.sizeLabel}</span>}
+                            </div>
+                          </div>
+                          <div className="shrink-0 flex items-center gap-1">
+                            {idx === 0 && (
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-semibold ${
+                                  isActive
+                                    ? 'bg-white/20 text-white dark:bg-black/15 dark:text-[#1D1D1F]'
+                                    : 'bg-black/[0.06] text-[#48484A] dark:bg-white/10 dark:text-white/75'
+                                }`}
+                              >
+                                最高
+                              </span>
+                            )}
+                            {isActive && (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/20 text-white dark:bg-black/15 dark:text-[#1D1D1F] font-bold">
+                                当前
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  (() => {
+                    const onlyMs = availableMediaSources[0];
+                    const meta = formatMediaSourceMeta(onlyMs);
+                    return (
+                      <div
+                        className="px-3 py-2 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] flex items-center justify-between gap-2 text-xs"
+                        title={onlyMs.Name || meta.resolutionLabel || '默认版本'}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium truncate text-[#1D1D1F] dark:text-white/90">
+                            {onlyMs.Name || meta.resolutionLabel || '默认版本'}
+                          </div>
+                          <div className="text-[11px] font-mono text-[#6E6E73] dark:text-white/55 flex items-center flex-wrap gap-x-2 mt-0.5">
+                            <span>{meta.containerLabel}</span>
+                            {meta.resolutionLabel && <span>{meta.resolutionLabel}</span>}
+                            {meta.hdrLabel && <span className="font-semibold">{meta.hdrLabel}</span>}
+                            {meta.sizeLabel && <span>{meta.sizeLabel}</span>}
+                          </div>
                         </div>
-                      </div>
-                      {isActive && (
-                        <span className="shrink-0 text-[10px] px-2 py-0.5 rounded-full bg-white/20 text-white dark:bg-black/15 dark:text-[#1D1D1F] font-bold">
-                          当前
+                        <span className="shrink-0 text-[10px] px-2 py-0.5 rounded-full bg-black/[0.06] dark:bg-white/10 text-[#6E6E73] dark:text-white/60 font-medium">
+                          单版本
                         </span>
-                      )}
+                      </div>
+                    );
+                  })()
+                )}
+              </div>
+            )}
+
+            {/* 季选择器 */}
+            {seasons.length > 1 && (
+              <div className="flex items-center space-x-1.5 overflow-x-auto pb-0.5 custom-scrollbar">
+                {seasons.map((s) => {
+                  const isActive = selectedSeasonId === s.Id;
+                  return (
+                    <button
+                      key={s.Id}
+                      onClick={() => onSelectSeason(s.Id)}
+                      className={`px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap transition cursor-pointer border ${
+                        isActive
+                          ? 'bg-[#1D1D1F] text-white border-[#1D1D1F] dark:bg-white dark:text-[#1D1D1F] dark:border-white font-semibold'
+                          : 'bg-black/[0.05] border-black/[0.08] text-[#48484A] hover:text-[#1D1D1F] dark:bg-white/[0.06] dark:border-white/10 dark:text-white/65 dark:hover:text-white'
+                      }`}
+                    >
+                      {s.Name}
                     </button>
                   );
                 })}
               </div>
-            </div>
-          )}
+            )}
+          </div>
+        )}
 
-          {/* 季选择器 */}
-          {seasons.length > 1 && (
-            <div className="flex items-center space-x-1.5 overflow-x-auto pb-1 custom-scrollbar">
-              {seasons.map((s) => {
-                const isActive = selectedSeasonId === s.Id;
-                return (
-                  <button
-                    key={s.Id}
-                    onClick={() => onSelectSeason(s.Id)}
-                    className={`px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap transition cursor-pointer border ${
-                      isActive
-                        ? 'bg-[#1D1D1F] text-white border-[#1D1D1F] dark:bg-white dark:text-[#1D1D1F] dark:border-white font-semibold'
-                        : 'bg-black/[0.05] border-black/[0.08] text-[#48484A] hover:text-[#1D1D1F] dark:bg-white/[0.06] dark:border-white/10 dark:text-white/65 dark:hover:text-white'
-                    }`}
-                  >
-                    {s.Name}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+        <div ref={episodeListRef} className="flex-1 overflow-y-auto p-4 space-y-5 custom-scrollbar">
 
           {/* 分集列表 */}
           {episodes.length > 0 ? (

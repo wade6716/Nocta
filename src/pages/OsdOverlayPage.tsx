@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { emit, listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
-import { AlertCircle, Pause, Play, X } from 'lucide-react';
+import { AlertCircle, X } from 'lucide-react';
 import { shouldDanmakuRun } from '../player/playbackStateGuard';
 import { PlayerOsd } from '../components/player/PlayerOsd';
 import { DanmakuLayer } from '../components/player/DanmakuLayer';
@@ -63,6 +63,7 @@ export const OsdOverlayPage: React.FC = () => {
   // 从本地镜像 Store 实时读取弹幕/调校/布局状态，保证全屏下拉动滑块 60fps 零等待反馈
   const danmakuSettings = usePlayerStore((s) => s.danmakuSettings);
   const playerPreferences = usePlayerStore((s) => s.playerPreferences);
+  const skipSettings = usePlayerStore((s) => s.skipSettings);
   const videoLayouts = usePlayerStore((s) => s.videoLayouts);
   const itemOffsets = usePlayerStore((s) => s.itemOffsets);
   const seriesOffsets = usePlayerStore((s) => s.seriesOffsets);
@@ -550,7 +551,12 @@ export const OsdOverlayPage: React.FC = () => {
 
   const seasons = sync.seasons || [];
   const episodes = sync.episodes || [];
-  const availableMediaSources = sync.availableMediaSources || [];
+  const availableMediaSources =
+    sync.availableMediaSources && sync.availableMediaSources.length > 0
+      ? sync.availableMediaSources
+      : sync.mediaSource
+      ? [sync.mediaSource]
+      : [];
   const miniHudState: MiniHudState | null = sync.miniHud
     ? {
         ...sync.miniHud,
@@ -570,23 +576,10 @@ export const OsdOverlayPage: React.FC = () => {
       onContextMenu={handleContextMenu}
       className="nocta-player-scope fixed inset-0 bg-transparent select-none overflow-hidden"
     >
-      {/* 屏幕中央播放/暂停瞬时动效徽标 */}
-      {sync.centerIcon && (
-        <div className="absolute inset-0 pointer-events-none flex items-center justify-center z-30">
-          <div className="p-5 rounded-full bg-white/[0.92] dark:bg-[#141416]/[0.88] text-[#1D1D1F] dark:text-white border border-black/[0.12] dark:border-white/[0.14] animate-in zoom-in-75 fade-in duration-150">
-            {sync.centerIcon === 'play' ? (
-              <Play className="w-9 h-9 fill-current translate-x-0.5" />
-            ) : (
-              <Pause className="w-9 h-9 fill-current" />
-            )}
-          </div>
-        </div>
-      )}
-
       <MiniActionHud hud={miniHudState} fastForwardRate={sync.fastForwardRate ?? null} />
 
       <BufferingIndicator
-        visible={Boolean(sync.isBuffering) && !sync.isLoading && !sync.centerIcon}
+        visible={Boolean(sync.isBuffering) && !sync.isLoading}
         networkSpeed={sync.networkSpeed}
         isSeeking={Boolean(sync.telemetry?.isSeeking)}
       />
@@ -647,6 +640,8 @@ export const OsdOverlayPage: React.FC = () => {
         danmakuOffset={effectiveOffset}
         matchedTitle={sync.matchedTitle}
         skipSegments={sync.skipSegments}
+        skipSettings={skipSettings}
+        seekStepSeconds={playerPreferences.seekStepSeconds}
         audioTracks={sync.audioTracks}
         subtitleTracks={sync.subtitleTracks}
         selectedAudioId={sync.selectedAudioId}
@@ -663,6 +658,8 @@ export const OsdOverlayPage: React.FC = () => {
         onHome={() => send({ type: 'home' })}
         onTogglePlay={() => send({ type: 'toggle-play' })}
         onSeek={(seconds) => send({ type: 'seek', seconds })}
+        onSeekDelta={(delta) => send({ type: 'seek-delta', delta })}
+        onSeekStepChange={(seconds) => send({ type: 'set-seek-step', seconds })}
         onVolumeChange={(volume) => send({ type: 'volume', volume })}
         onRateChange={(rate) => send({ type: 'rate', rate })}
         onToggleDanmaku={() => send({ type: 'toggle-danmaku' })}
@@ -690,6 +687,7 @@ export const OsdOverlayPage: React.FC = () => {
         onMarkIntroEnd={() => send({ type: 'mark-intro-end', seconds: sync.currentTime })}
         onMarkOutroStart={() => send({ type: 'mark-outro-start', seconds: sync.currentTime })}
         onClearSkipSegment={(field) => send({ type: 'clear-skip', field })}
+        onUpdateSkipSettings={(patch) => send({ type: 'update-skip-settings', patch })}
         onVideoClick={handleVideoClick}
         onVideoDoubleClick={handleVideoDoubleClick}
       />

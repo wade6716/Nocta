@@ -2536,6 +2536,46 @@ export const SettingsPage: React.FC = () => {
                 </div>
               </div>
 
+              {/* 快进 / 快退按钮步长 */}
+              <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-8 h-8 flex-shrink-0 rounded-xl bg-primary/15 border border-primary/25 text-primary flex items-center justify-center">
+                      <RotateCcw className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-xs font-semibold text-white">快进 / 快退按钮步长</h3>
+                      <p className="text-[11px] text-gray-400 mt-0.5">
+                        控制播放器底部快退 / 快进按钮每次跳转的秒数，与播放页步长选择器保持同步
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono font-bold text-primary shrink-0">
+                    {playerPreferences.seekStepSeconds} 秒
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-5 gap-2">
+                  {[5, 10, 15, 30, 60].map((sec) => {
+                    const active = playerPreferences.seekStepSeconds === sec;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => updatePlayerPreferences({ seekStepSeconds: sec })}
+                        className={`py-1.5 rounded-lg text-xs font-mono font-semibold border transition cursor-pointer ${
+                          active
+                            ? 'bg-primary/20 border-primary text-white shadow-sm'
+                            : 'bg-white/5 border-white/10 text-gray-300 hover:border-white/20'
+                        }`}
+                      >
+                        {sec} 秒
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* 片头片尾自动跳过 */}
               <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-4">
                 <div className="flex items-start gap-2.5">

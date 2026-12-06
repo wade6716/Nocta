@@ -6,8 +6,6 @@ import {
   ArrowLeft,
   RefreshCw,
   AlertTriangle,
-  Play,
-  Pause,
   Zap,
   Globe,
   Wifi,
@@ -29,6 +27,7 @@ import {
   MappedTrack,
   ticksToSeconds,
   getItemDetail,
+  getPlaybackInfo,
   getSeriesSeasons,
   getSeriesEpisodes,
   mapStreamTracks,
@@ -93,7 +92,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { OsdCommand, OsdSyncPayload } from '../player/osdOverlaySync';
 import {
   buildStreamUrlForEngine,
+  collectSiblingEpisodeMediaSources,
   fetchAndPreparePlaybackSession,
+  mergeMediaSources,
 } from '../player/playbackSessionService';
 import { useEmbyPlaybackReporter } from '../player/hooks/useEmbyPlaybackReporter';
 import {
@@ -225,6 +226,7 @@ export const PlayerPage: React.FC = () => {
   const setEngineType = usePlayerStore((s) => s.setEngineType);
   const setPlaybackContext = usePlayerStore((s) => s.setPlaybackContext);
   const updateTracks = usePlayerStore((s) => s.updateTracks);
+  const mergeAvailableMediaSources = usePlayerStore((s) => s.mergeAvailableMediaSources);
   const updateTime = usePlayerStore((s) => s.updateTime);
   const setPaused = usePlayerStore((s) => s.setPaused);
   const setBuffering = usePlayerStore((s) => s.setBuffering);
@@ -237,6 +239,7 @@ export const PlayerPage: React.FC = () => {
   const setItemOffset = usePlayerStore((s) => s.setItemOffset);
   const setVideoLayout = usePlayerStore((s) => s.setVideoLayout);
   const updatePlayerPreferences = usePlayerStore((s) => s.updatePlayerPreferences);
+  const updateSkipSettings = usePlayerStore((s) => s.updateSkipSettings);
   const resetPlayer = usePlayerStore((s) => s.resetPlayer);
   const resolvedTheme = useThemeStore((s) => s.resolvedTheme);
 
@@ -348,6 +351,7 @@ export const PlayerPage: React.FC = () => {
   const autoSwitchedItemIdRef = useRef<string | null>(null);
   const appliedPrefTrackUrlRef = useRef<string | null>(null);
   const episodeSwitchReqIdRef = useRef(0);
+  const mediaSourceSwitchReqIdRef = useRef(0);
   const storeRevisionRef = useRef(1);
   const applyingOverlayPatchRef = useRef(false);
   const networkSpeedRef = useRef(0);
@@ -458,8 +462,6 @@ export const PlayerPage: React.FC = () => {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
   const [isPinned, setIsPinned] = useState(false);
-  const [centerIcon, setCenterIcon] = useState<'play' | 'pause' | null>(null);
-  const centerIconTimerRef = useRef<number | null>(null);
   const clickTimerRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
 
@@ -494,6 +496,7 @@ export const PlayerPage: React.FC = () => {
     return () => {
       isMountedRef.current = false;
       episodeSwitchReqIdRef.current += 1;
+      mediaSourceSwitchReqIdRef.current += 1;
       diagReqIdRef.current += 1;
       relayStartReqIdRef.current += 1;
       if (miniHudTimerRef.current) {
@@ -1490,25 +1493,39 @@ export const PlayerPage: React.FC = () => {
     }
   }, [item, currentServer, itemId, engineType, setPlaybackContext]);
 
-  // 补充拉取 Emby Chapters（从首页继续观看直达时可能缺少 Chapters 与全部版本列表）
+  // 补充拉取 Emby Chapters 与完整多版本列表（从首页继续观看直达或部分反代 PlaybackInfo 可能缺少全部版本）
   useEffect(() => {
     if (!item || !currentServer) return;
     if (item.Chapters) {
       setChapters(item.Chapters);
+    }
+    if (item.MediaSources && item.MediaSources.length > 0) {
+      mergeAvailableMediaSources(
+        item.MediaSources.map((ms) => ({ ...ms, ItemId: ms.ItemId || item.Id }))
+      );
+    }
+    const currentSourcesCount = usePlayerStore.getState().availableMediaSources.length;
+    if (item.Chapters && currentSourcesCount > 1) {
       return;
     }
     let cancelled = false;
     getItemDetail(currentServer.url, currentServer.userId, item.Id, currentServer.accessToken)
       .then((detail) => {
-        if (!cancelled && detail.Chapters) {
+        if (cancelled) return;
+        if (detail.Chapters) {
           setChapters(detail.Chapters);
+        }
+        if (detail.MediaSources && detail.MediaSources.length > 0) {
+          mergeAvailableMediaSources(
+            detail.MediaSources.map((ms) => ({ ...ms, ItemId: ms.ItemId || detail.Id }))
+          );
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [item?.Id, currentServer?.id]);
+  }, [item?.Id, currentServer?.id, mergeAvailableMediaSources]);
 
   // 若当前是剧集，后台加载全部季与当前季分集，支持选集列表与自动连播下一集
   useEffect(() => {
@@ -1585,18 +1602,54 @@ export const PlayerPage: React.FC = () => {
     }
   };
 
-  // 计算上一集 / 下一集
+  // 当同季分集加载完毕后，同步合并当前集的多版本源（兼容 Emby 已合并 MediaSources 与未合并的同集多条目）
+  useEffect(() => {
+    if (!item || episodes.length === 0) return;
+    const siblingSources = collectSiblingEpisodeMediaSources(item, episodes);
+    if (siblingSources.length > 0) {
+      mergeAvailableMediaSources(siblingSources);
+    }
+  }, [item?.Id, item?.IndexNumber, item?.ParentIndexNumber, episodes, mergeAvailableMediaSources]);
+
+  // 计算上一集 / 下一集（若同集存在未合并的多版本条目，自动跳过同集号的其他版本）
   const currentEpisodeIndex = useMemo(() => {
     if (!item || episodes.length === 0) return -1;
     return episodes.findIndex((e) => e.Id === item.Id);
   }, [item?.Id, episodes]);
 
-  const prevEpisode =
-    currentEpisodeIndex > 0 ? episodes[currentEpisodeIndex - 1] : null;
-  const nextEpisode =
-    currentEpisodeIndex >= 0 && currentEpisodeIndex + 1 < episodes.length
-      ? episodes[currentEpisodeIndex + 1]
-      : null;
+  const isSameEpisodeNumber = useCallback(
+    (ep: EmbyItem | undefined | null) => {
+      if (!item || !ep) return false;
+      if (ep.Id === item.Id) return true;
+      if (
+        item.Type === 'Episode' &&
+        typeof item.IndexNumber === 'number' &&
+        item.IndexNumber > 0 &&
+        ep.IndexNumber === item.IndexNumber &&
+        (ep.ParentIndexNumber ?? null) === (item.ParentIndexNumber ?? null)
+      ) {
+        return true;
+      }
+      return false;
+    },
+    [item?.Id, item?.Type, item?.IndexNumber, item?.ParentIndexNumber]
+  );
+
+  const prevEpisode = useMemo(() => {
+    if (currentEpisodeIndex <= 0) return null;
+    for (let i = currentEpisodeIndex - 1; i >= 0; i--) {
+      if (!isSameEpisodeNumber(episodes[i])) return episodes[i];
+    }
+    return null;
+  }, [currentEpisodeIndex, episodes, isSameEpisodeNumber]);
+
+  const nextEpisode = useMemo(() => {
+    if (currentEpisodeIndex < 0) return null;
+    for (let i = currentEpisodeIndex + 1; i < episodes.length; i++) {
+      if (!isSameEpisodeNumber(episodes[i])) return episodes[i];
+    }
+    return null;
+  }, [currentEpisodeIndex, episodes, isSameEpisodeNumber]);
   nextEpisodeRef.current = nextEpisode;
 
   // 领域 Hook 4：下一集纯内存预加载与片头跳过缓存调度
@@ -1634,6 +1687,7 @@ export const PlayerPage: React.FC = () => {
       autoSwitchedItemIdRef.current = targetEp.Id;
 
       const reqId = ++episodeSwitchReqIdRef.current;
+      mediaSourceSwitchReqIdRef.current += 1;
       try {
         setFirstFrameState(false);
         setLoadingState(true);
@@ -1729,28 +1783,18 @@ export const PlayerPage: React.FC = () => {
   );
   switchToEpisodeRef.current = switchToEpisode;
 
-  // 原地切换多版本片源 (4K / 1080p 原画直连热切，保留播放进度)
+  // 原地切换多版本片源 (4K / 1080p 原画直连热切，兼容已合并 MediaSources 与同集多条目，保留播放进度)
   const switchMediaSource = useCallback(
-    (ms: EmbyMediaSource) => {
+    async (ms: EmbyMediaSource) => {
       if (!currentServer || !item || !playSessionId) return;
       if (mediaSource?.Id === ms.Id) return;
+      if (isSwitchingEpisodeRef.current) return;
+
+      const reqId = ++mediaSourceSwitchReqIdRef.current;
       releaseActivePreload();
+      resetDeltaSeekSession();
       const liveSec = lastValidTimeRef.current || engineRef.current?.currentTime || currentTime;
-      const sUrl = buildStreamUrlForEngine(
-        currentServer.url,
-        item.Id,
-        ms,
-        playSessionId,
-        currentServer.accessToken,
-        engineType
-      );
-      upstreamStreamUrlRef.current = sUrl;
-      const { audioTracks: aTracks, subtitleTracks: sTracks } = mapStreamTracks(
-        currentServer.url,
-        item.Id,
-        ms,
-        currentServer.accessToken
-      );
+      const targetItemId = ms.ItemId || item.Id;
 
       initialTimeRef.current = liveSec;
       hasInitialSeekedRef.current = liveSec <= 0;
@@ -1762,22 +1806,109 @@ export const PlayerPage: React.FC = () => {
       setVideoError(null);
       videoErrorRef.current = null;
       syncBridgePlaybackState();
+      showMiniHud({
+        icon: 'info',
+        label: '正在切换原画版本',
+        subLabel: ms.Name || ms.Container?.toUpperCase(),
+      });
+
+      // 立刻暂停旧流，防止在拉取 PlaybackInfo 期间继续播放或触发 EOF
+      engineRef.current?.pause().catch(() => {});
+      if (targetItemId !== item.Id) {
+        await reportStoppedNow(liveSec);
+        if (
+          !isMountedRef.current ||
+          reqId !== mediaSourceSwitchReqIdRef.current ||
+          isSwitchingEpisodeRef.current
+        ) {
+          return;
+        }
+      }
+
+      let resolvedMs: EmbyMediaSource = { ...ms, ItemId: targetItemId };
+      let resolvedPlaySessionId = playSessionId;
+      let mergedSources = availableMediaSources;
+
+      try {
+        const pbInfo = await getPlaybackInfo(
+          currentServer.url,
+          currentServer.userId,
+          targetItemId,
+          currentServer.accessToken
+        );
+        if (
+          !isMountedRef.current ||
+          reqId !== mediaSourceSwitchReqIdRef.current ||
+          isSwitchingEpisodeRef.current
+        ) {
+          return;
+        }
+        if (pbInfo.PlaySessionId) {
+          resolvedPlaySessionId = pbInfo.PlaySessionId;
+        }
+        const pbSources = (pbInfo.MediaSources || []).map((s) => ({
+          ...s,
+          ItemId: s.ItemId || targetItemId,
+        }));
+        const matched =
+          pbSources.find((s) => s.Id === ms.Id) ||
+          (targetItemId !== item.Id ? pbSources[0] : undefined);
+        if (matched) {
+          resolvedMs = {
+            ...resolvedMs,
+            ...matched,
+            ItemId: matched.ItemId || targetItemId,
+          };
+        }
+        if (pbSources.length > 0) {
+          mergedSources = mergeMediaSources(pbSources, availableMediaSources);
+        }
+      } catch (err) {
+        console.warn('[PlayerPage] 切换版本刷新 PlaybackInfo 失败，回退本地元数据:', err);
+        if (
+          !isMountedRef.current ||
+          reqId !== mediaSourceSwitchReqIdRef.current ||
+          isSwitchingEpisodeRef.current
+        ) {
+          return;
+        }
+      }
+
+      const targetItem =
+        targetItemId !== item.Id
+          ? episodes.find((ep) => ep.Id === targetItemId) || { ...item, Id: targetItemId }
+          : item;
+
+      const sUrl = buildStreamUrlForEngine(
+        currentServer.url,
+        targetItem.Id,
+        resolvedMs,
+        resolvedPlaySessionId,
+        currentServer.accessToken,
+        engineType
+      );
+      upstreamStreamUrlRef.current = sUrl;
+      const { audioTracks: aTracks, subtitleTracks: sTracks } = mapStreamTracks(
+        currentServer.url,
+        targetItem.Id,
+        resolvedMs,
+        currentServer.accessToken
+      );
+
       setPlaybackContext({
-        item,
-        mediaSource: ms,
-        availableMediaSources,
-        playSessionId,
+        item: targetItem,
+        mediaSource: resolvedMs,
+        availableMediaSources: mergedSources,
+        playSessionId: resolvedPlaySessionId,
         streamUrl: sUrl,
         audioTracks: aTracks,
         subtitleTracks: sTracks,
         initialTime: liveSec,
       });
       setReloadToken((t) => t + 1);
-      showMiniHud({
-        icon: 'info',
-        label: '正在切换版本',
-        subLabel: ms.Name || '',
-      });
+      if (targetItem.Id !== item.Id) {
+        navigate(`/player/${targetItem.Id}`, { replace: true });
+      }
     },
     [
       currentServer,
@@ -1785,9 +1916,13 @@ export const PlayerPage: React.FC = () => {
       mediaSource?.Id,
       playSessionId,
       availableMediaSources,
+      episodes,
       currentTime,
       engineType,
+      navigate,
       releaseActivePreload,
+      reportStoppedNow,
+      resetDeltaSeekSession,
       setFirstFrameState,
       setLoadingState,
       setPlaybackContext,
@@ -1900,14 +2035,6 @@ export const PlayerPage: React.FC = () => {
     }
   }, []);
 
-  const triggerCenterIcon = (type: 'play' | 'pause') => {
-    setCenterIcon(type);
-    if (centerIconTimerRef.current) clearTimeout(centerIconTimerRef.current);
-    centerIconTimerRef.current = window.setTimeout(() => {
-      setCenterIcon(null);
-    }, 600);
-  };
-
   // 6. Playback controls
   const applyPlaybackPaused = useCallback(
     (nextPaused: boolean, fromKeyboard = false) => {
@@ -1919,7 +2046,6 @@ export const PlayerPage: React.FC = () => {
       if (engineRef.current) {
         nextPaused ? engineRef.current.pause() : engineRef.current.play();
       }
-      triggerCenterIcon(nextPaused ? 'pause' : 'play');
       if (!fromKeyboard) {
         resetHideTimer();
       }
@@ -4042,7 +4168,6 @@ export const PlayerPage: React.FC = () => {
             }
           : null,
         fastForwardRate,
-        centerIcon,
         danmakuVisible: danmakuSettings.visible,
         danmakuCount: rawComments.length,
         danmakuOffset: savedOffset,
@@ -4131,12 +4256,15 @@ export const PlayerPage: React.FC = () => {
     videoSpecLabel,
     miniHud?.id ?? 0,
     fastForwardRate ?? '',
-    centerIcon ?? '',
     outroToast?.deadline ?? 0,
     skipNotice ?? '',
     currentSkipSegments?.introEnd ?? '',
     currentSkipSegments?.outroStart ?? '',
     currentSkipSegments?.outroOffsetFromEnd ?? '',
+    skipSettings.skipIntroEnabled,
+    skipSettings.skipOutroEnabled,
+    skipSettings.skipOutroAction,
+    playerPreferences.seekStepSeconds,
     danmuToast ?? '',
     durationAlert ?? '',
     autoNextCountdown ?? '',
@@ -4148,6 +4276,7 @@ export const PlayerPage: React.FC = () => {
     selectedSeasonId ?? '',
     episodes.length,
     mediaSource?.Id ?? '',
+    availableMediaSources.map((m) => m.Id).join(','),
     item?.Id ?? '',
     nextPreloadStatus?.token ?? '',
     nextPreloadStatus?.status ?? '',
@@ -4257,6 +4386,12 @@ export const PlayerPage: React.FC = () => {
         break;
       case 'clear-skip':
         handleClearSkipSegment(cmd.field);
+        break;
+      case 'update-skip-settings':
+        updateSkipSettings(cmd.patch);
+        break;
+      case 'set-seek-step':
+        updatePlayerPreferences({ seekStepSeconds: cmd.seconds });
         break;
       case 'skip-intro':
         handleSkipIntro();
@@ -4464,19 +4599,6 @@ export const PlayerPage: React.FC = () => {
       onContextMenu={handleContextMenu}
       className="nocta-player-scope relative w-screen h-screen overflow-hidden select-none bg-transparent"
     >
-      {/* 屏幕中央播放/暂停瞬时动效徽标 */}
-      {centerIcon && (
-        <div className="absolute inset-0 pointer-events-none flex items-center justify-center z-30">
-          <div className="p-5 rounded-full bg-white/[0.92] dark:bg-[#141416]/[0.88] text-[#1D1D1F] dark:text-white border border-black/[0.12] dark:border-white/[0.14] animate-in zoom-in-75 fade-in duration-150">
-            {centerIcon === 'play' ? (
-              <Play className="w-9 h-9 fill-current translate-x-0.5" />
-            ) : (
-              <Pause className="w-9 h-9 fill-current" />
-            )}
-          </div>
-        </div>
-      )}
-
       {/* 无打扰 Mini HUD & 长按倍速顶部胶囊 */}
       {!osdOverlayActive && (
         <MiniActionHud hud={miniHud} fastForwardRate={fastForwardRate} />
@@ -4484,7 +4606,7 @@ export const PlayerPage: React.FC = () => {
 
       {/* 播放中卡顿/缓冲时仅显示当前加载网速，不遮挡画面 */}
       <BufferingIndicator
-        visible={isBuffering && !isLoadingVideo && !videoError && !osdOverlayActive && !centerIcon}
+        visible={isBuffering && !isLoadingVideo && !videoError && !osdOverlayActive}
         networkSpeed={networkSpeed}
         isSeeking={Boolean(telemetry.isSeeking)}
       />
@@ -4955,6 +5077,8 @@ export const PlayerPage: React.FC = () => {
         danmakuOffset={savedOffset}
         matchedTitle={matchedTitle}
         skipSegments={currentSkipSegments}
+        skipSettings={skipSettings}
+        seekStepSeconds={playerPreferences.seekStepSeconds}
         audioTracks={audioTracks}
         subtitleTracks={subtitleTracks}
         selectedAudioId={selectedAudioId}
@@ -4973,6 +5097,8 @@ export const PlayerPage: React.FC = () => {
         onHome={handleHome}
         onTogglePlay={() => handleTogglePlay(false)}
         onSeek={handleSeek}
+        onSeekDelta={(delta) => handleSeekDelta(delta)}
+        onSeekStepChange={(seconds) => updatePlayerPreferences({ seekStepSeconds: seconds })}
         onVolumeChange={(v) => handleVolumeChange(v, false)}
         onRateChange={(r) => handleRateChange(r, false)}
         onToggleDanmaku={handleToggleDanmakuWithHud}
@@ -5001,6 +5127,7 @@ export const PlayerPage: React.FC = () => {
         onMarkIntroEnd={() => handleMarkIntroEnd()}
         onMarkOutroStart={() => handleMarkOutroStart()}
         onClearSkipSegment={handleClearSkipSegment}
+        onUpdateSkipSettings={updateSkipSettings}
         onVideoClick={handleVideoClick}
         onVideoDoubleClick={handleVideoDoubleClick}
       />

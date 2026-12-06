@@ -16,14 +16,17 @@ import {
   Loader2,
 } from 'lucide-react';
 import { useAuthStore, SavedServer } from '../stores/useAuthStore';
-import { useMediaStore } from '../stores/useMediaStore';
+import { ContinueWatchingCacheData, useMediaStore } from '../stores/useMediaStore';
 import { usePlayerStore } from '../stores/usePlayerStore';
 import {
   EmbyItem,
   FederatedHistoryServerStat,
   FederatedServerTarget,
+  comparePlaybackRecency,
   formatSeriesEpisodeBadge,
   getFederatedPlaybackHistory,
+  isVideoMedia,
+  mergeMediaBySeries,
   resolveItemBackdropUrl,
   stripImageFormatWebp,
   ticksToSeconds,
@@ -90,6 +93,112 @@ function isItemInProgress(item: EmbyItem): boolean {
   return pos > 0 && !item.UserData?.Played;
 }
 
+const HISTORY_CACHE_TTL_MS = 2 * 60 * 1000;
+
+function formatCacheAge(fetchedAt: number): string {
+  if (!fetchedAt) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - fetchedAt) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  return `${Math.floor(diffHour / 24)} 天前`;
+}
+
+function resolveInitialHistorySnapshot(
+  cache: ContinueWatchingCacheData | null,
+  servers: SavedServer[],
+  serverKey: string
+): {
+  items: EmbyItem[];
+  stats: FederatedHistoryServerStat[];
+  serverUsers: Record<string, string>;
+  fetchedAt: number;
+  isFreshInSession: boolean;
+} {
+  if (servers.length === 0) {
+    return { items: [], stats: [], serverUsers: {}, fetchedAt: 0, isFreshInSession: true };
+  }
+
+  const serverById = new Map(servers.map((s) => [s.id, s]));
+
+  if (cache) {
+    const cachedUsers = cache.serverUsers;
+    const isServerCacheAuthorized = (srv: SavedServer): boolean => {
+      if (!srv.userId || !srv.accessToken) return false;
+      if (cachedUsers) {
+        return cachedUsers[srv.id] === srv.userId;
+      }
+      // 兼容早期未存 serverUsers 的缓存：严格要求完整 serverKey 命中
+      return cache.serverKey === serverKey;
+    };
+
+    const validItems: EmbyItem[] = [];
+    const resolvedUsers: Record<string, string> = {};
+    for (const it of cache.items) {
+      if (!it.ServerId) continue;
+      const srv = serverById.get(it.ServerId);
+      if (!srv || !isServerCacheAuthorized(srv)) continue;
+      resolvedUsers[srv.id] = srv.userId;
+      // 切备用线路后同服同账号复用缓存，同时将 ServerUrl/ServerName 刷新为当前激活线路
+      validItems.push(
+        it.ServerUrl === srv.url && it.ServerName === srv.name
+          ? it
+          : { ...it, ServerUrl: srv.url, ServerName: srv.name }
+      );
+    }
+
+    const validStats = cache.stats.filter((st) => {
+      const srv = serverById.get(st.serverId);
+      return Boolean(srv && isServerCacheAuthorized(srv));
+    });
+    const exactMatch = cache.serverKey === serverKey;
+    if (exactMatch || validItems.length > 0) {
+      return {
+        items: validItems,
+        stats: validStats,
+        serverUsers: resolvedUsers,
+        fetchedAt: cache.fetchedAt,
+        isFreshInSession: exactMatch && !cache.hydratedFromDisk,
+      };
+    }
+  }
+
+  // 首次尚无本地历史缓存时，若首页已拉取当前服的续播/最近播放数据，先作为瞬时首屏展示
+  const mediaState = useMediaStore.getState();
+  if (mediaState.isLoaded && mediaState.serverId) {
+    const homeServer = serverById.get(mediaState.serverId);
+    if (homeServer && homeServer.userId && homeServer.accessToken) {
+      const byId = new Map<string, EmbyItem>();
+      for (const it of [...mediaState.resumeItems, ...mediaState.recentlyPlayedItems]) {
+        if (it?.Id && isVideoMedia(it) && !byId.has(it.Id)) {
+          byId.set(it.Id, it);
+        }
+      }
+      const seeded = mergeMediaBySeries(
+        Array.from(byId.values()).sort(comparePlaybackRecency)
+      ).map((it) => ({
+        ...it,
+        ServerId: homeServer.id,
+        ServerName: homeServer.name,
+        ServerUrl: homeServer.url,
+      }));
+      if (seeded.length > 0) {
+        return {
+          items: seeded,
+          stats: [],
+          serverUsers: { [homeServer.id]: homeServer.userId },
+          fetchedAt: 0,
+          isFreshInSession: false,
+        };
+      }
+    }
+  }
+
+  return { items: [], stats: [], serverUsers: {}, fetchedAt: 0, isFreshInSession: false };
+}
+
 export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo(({
   isActive = true,
 }) => {
@@ -108,16 +217,19 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
     [servers]
   );
 
-  const hasValidInitialCache =
-    continueWatchingCache !== null && continueWatchingCache.serverKey === serverKey;
+  const initialSnapshot = useMemo(
+    () => resolveInitialHistorySnapshot(continueWatchingCache, servers, serverKey),
+    // 仅在首次挂载时用于状态初始化
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
 
-  const [items, setItems] = useState<EmbyItem[]>(() =>
-    hasValidInitialCache ? continueWatchingCache.items : []
+  const [items, setItems] = useState<EmbyItem[]>(() => initialSnapshot.items);
+  const [stats, setStats] = useState<FederatedHistoryServerStat[]>(() => initialSnapshot.stats);
+  const [lastFetchedAt, setLastFetchedAt] = useState<number>(() => initialSnapshot.fetchedAt);
+  const [loading, setLoading] = useState(
+    () => initialSnapshot.items.length === 0 && !initialSnapshot.isFreshInSession && servers.length > 0
   );
-  const [stats, setStats] = useState<FederatedHistoryServerStat[]>(() =>
-    hasValidInitialCache ? continueWatchingCache.stats : []
-  );
-  const [loading, setLoading] = useState(() => !hasValidInitialCache && servers.length > 0);
   const [refreshing, setRefreshing] = useState(false);
   const [selectedServerId, setSelectedServerId] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>('all');
@@ -125,34 +237,92 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
   const [playingItemKey, setPlayingItemKey] = useState<string | null>(null);
 
   const reqIdRef = useRef(0);
-  const itemsCountRef = useRef(items.length);
-  itemsCountRef.current = items.length;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const cachedServerUsersRef = useRef<Record<string, string>>({ ...initialSnapshot.serverUsers });
+  const lastFetchedAtRef = useRef(lastFetchedAt);
+  lastFetchedAtRef.current = lastFetchedAt;
   const lastSyncedServerKeyRef = useRef<string | null>(
-    hasValidInitialCache ? serverKey : null
+    initialSnapshot.isFreshInSession ? serverKey : null
   );
   const lastHandledDirtyRef = useRef(playbackDirtyRevision);
 
   useEffect(() => {
-    if (isActive && servers.length === 0) {
-      navigate('/login');
+    if (servers.length === 0) {
+      reqIdRef.current += 1;
+      cachedServerUsersRef.current = {};
+      lastSyncedServerKeyRef.current = null;
+      setItems([]);
+      setStats([]);
+      setLastFetchedAt(0);
+      setLoading(false);
+      setRefreshing(false);
+      setContinueWatchingCache(null);
+      if (isActive) {
+        navigate('/login');
+      }
     }
-  }, [isActive, servers.length, navigate]);
+  }, [isActive, servers.length, navigate, setContinueWatchingCache]);
 
   const fetchHistory = useCallback(
     async (isManual = false) => {
       if (servers.length === 0) {
+        cachedServerUsersRef.current = {};
         setItems([]);
         setStats([]);
+        setLastFetchedAt(0);
+        setContinueWatchingCache(null);
         setLoading(false);
         setRefreshing(false);
         return;
       }
 
       const reqId = ++reqIdRef.current;
-      if (isManual || itemsCountRef.current > 0) {
+      const serverById = new Map(servers.map((s) => [s.id, s]));
+      const itemsByServer = new Map<string, EmbyItem[]>();
+      const retainedUsers: Record<string, string> = {};
+      let hadInvalidatedServers = false;
+
+      for (const existingItem of itemsRef.current) {
+        const sid = existingItem.ServerId;
+        if (!sid) continue;
+        const srv = serverById.get(sid);
+        const cachedUid = cachedServerUsersRef.current[sid];
+        // 仅在同服同账号且已登录有效令牌时保留旧缓存；若删服/登出/换号则立即剔除，防止串号泄漏
+        if (!srv || !srv.userId || !srv.accessToken || cachedUid !== srv.userId) {
+          hadInvalidatedServers = true;
+          continue;
+        }
+        retainedUsers[sid] = srv.userId;
+        const updatedItem =
+          existingItem.ServerUrl === srv.url && existingItem.ServerName === srv.name
+            ? existingItem
+            : { ...existingItem, ServerUrl: srv.url, ServerName: srv.name };
+        const list = itemsByServer.get(sid) || [];
+        list.push(updatedItem);
+        itemsByServer.set(sid, list);
+      }
+
+      const hasCachedDisplay = itemsByServer.size > 0;
+      if (isManual || hasCachedDisplay) {
         setRefreshing(true);
+        setLoading(false);
       } else {
         setLoading(true);
+      }
+
+      const statsByServer = new Map<string, FederatedHistoryServerStat>();
+      const buildMergedItems = () => {
+        const merged: EmbyItem[] = [];
+        for (const list of itemsByServer.values()) {
+          merged.push(...list);
+        }
+        merged.sort(comparePlaybackRecency);
+        return merged;
+      };
+
+      if (hadInvalidatedServers) {
+        setItems(buildMergedItems());
       }
 
       try {
@@ -163,16 +333,53 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
           userId: s.userId,
           accessToken: s.accessToken,
         }));
-        const res = await getFederatedPlaybackHistory(targets, 36);
-        if (reqId !== reqIdRef.current) return;
-        setItems(res.items);
-        setStats(res.stats);
-        setContinueWatchingCache({
-          serverKey,
-          items: res.items,
-          stats: res.stats,
-          fetchedAt: Date.now(),
+
+        const res = await getFederatedPlaybackHistory(targets, 36, {
+          timeoutMs: 10000,
+          onServerResult: ({ stat, items: srvItems }) => {
+            if (reqId !== reqIdRef.current) return;
+            statsByServer.set(stat.serverId, stat);
+            if (stat.ok) {
+              itemsByServer.set(stat.serverId, srvItems);
+              const srv = serverById.get(stat.serverId);
+              if (srv?.userId) {
+                retainedUsers[stat.serverId] = srv.userId;
+              }
+            }
+            const nextItems = buildMergedItems();
+            setItems(nextItems);
+            setStats(Array.from(statsByServer.values()));
+            if (nextItems.length > 0 || statsByServer.size >= targets.length) {
+              setLoading(false);
+            }
+          },
         });
+        if (reqId !== reqIdRef.current) return;
+
+        for (const st of res.stats) {
+          statsByServer.set(st.serverId, st);
+        }
+        const finalItems = buildMergedItems();
+        const finalStats = Array.from(statsByServer.values());
+        const anySucceeded = finalStats.some((st) => st.ok);
+        const now = Date.now();
+
+        cachedServerUsersRef.current = { ...retainedUsers };
+        setItems(finalItems);
+        setStats(finalStats);
+        if (anySucceeded || !hasCachedDisplay || hadInvalidatedServers) {
+          const nextFetchedAt = anySucceeded ? now : lastFetchedAtRef.current;
+          if (anySucceeded) {
+            setLastFetchedAt(now);
+          }
+          setContinueWatchingCache({
+            serverKey,
+            serverUsers: { ...retainedUsers },
+            items: finalItems,
+            stats: finalStats,
+            fetchedAt: nextFetchedAt,
+          });
+        }
       } catch (err) {
         if (reqId !== reqIdRef.current) return;
         console.error('[ContinueWatchingPage] 获取多服播放记录失败:', err);
@@ -191,7 +398,10 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
 
     const serverChanged = lastSyncedServerKeyRef.current !== serverKey;
     const dirtyChanged = lastHandledDirtyRef.current !== playbackDirtyRevision;
-    if (!serverChanged && !dirtyChanged) return;
+    const cacheExpired =
+      lastFetchedAtRef.current > 0 &&
+      Date.now() - lastFetchedAtRef.current >= HISTORY_CACHE_TTL_MS;
+    if (!serverChanged && !dirtyChanged && !cacheExpired) return;
 
     lastSyncedServerKeyRef.current = serverKey;
     lastHandledDirtyRef.current = playbackDirtyRevision;
@@ -292,6 +502,11 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
           </h1>
           <p className="text-xs text-slate-400 mt-1">
             共 {items.length} 条观看记录
+            {refreshing
+              ? ' · 正在后台同步最新记录...'
+              : lastFetchedAt > 0
+              ? ` · 上次同步 ${formatCacheAge(lastFetchedAt)}`
+              : ''}
           </p>
         </div>
 

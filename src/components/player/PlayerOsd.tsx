@@ -531,9 +531,9 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
             onToggleWindowMode();
           }
         }}
-        className={`preserve-dark fixed top-0 left-0 right-0 pt-3 pb-7 pr-5 ${
+        className={`preserve-dark fixed top-0 left-0 right-0 pt-3 pb-8 pr-5 ${
           (isMac || IS_MACOS) && !isFullscreen ? 'pl-20' : 'pl-5'
-        } bg-gradient-to-b from-black/75 via-black/35 to-transparent flex items-center justify-between transition-all duration-300 ${
+        } player-osd-top-scrim flex items-center justify-between transition-[opacity,transform] duration-300 ${
           visible
             ? 'opacity-100 translate-y-0 pointer-events-auto'
             : 'opacity-0 -translate-y-2 pointer-events-none'
@@ -658,7 +658,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
 
       {/* 底部沉浸无框控制栏（对齐 YouTube/Bilibili：轻渐变护底 + 贴底进度条 + 纯图标控制） */}
       <div
-        className={`preserve-dark fixed bottom-0 left-0 right-0 pt-9 pb-2.5 px-5 bg-gradient-to-t from-black/80 via-black/45 to-transparent z-20 transition-all duration-300 ${
+        className={`preserve-dark fixed bottom-0 left-0 right-0 pt-11 pb-2.5 px-5 player-osd-bottom-scrim z-20 transition-[opacity,transform] duration-300 ${
           !visible
             ? 'opacity-0 translate-y-2 pointer-events-none'
             : dimBottomBar

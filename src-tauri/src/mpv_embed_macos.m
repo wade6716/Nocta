@@ -11,6 +11,8 @@ static id g_change_screen_observer = nil;
 static id g_main_enter_fs_observer = nil;
 static id g_main_exit_fs_observer = nil;
 static id g_main_become_key_observer = nil;
+static BOOL g_parent_had_shadow = YES;
+static BOOL g_parent_shadow_captured = NO;
 static BOOL g_app_icon_locked = NO;
 static BOOL g_allow_app_icon_update = NO;
 
@@ -84,11 +86,33 @@ static void reorder_mpv_window_below(void) {
     [g_mpv_window orderWindow:NSWindowBelow relativeTo:[g_parent_window windowNumber]];
 }
 
+static void sync_window_shadows(void) {
+    if (!g_parent_window || !g_mpv_window) {
+        return;
+    }
+
+    // 透明 WebView 父窗体压在 mpv 视频窗体之上时，若保留父窗体原生阴影，
+    // WindowServer 会沿透明渐变层边缘向下方视频投射 1px 深色阴影边框线。
+    // 因此嵌入期间关闭父窗体阴影，并将桌面投影交给底层的 mpv 窗体承担。
+    if ([g_parent_window hasShadow]) {
+        [g_parent_window setHasShadow:NO];
+        [g_parent_window invalidateShadow];
+    }
+
+    BOOL parentFullScreen = (([g_parent_window styleMask] & NSWindowStyleMaskFullScreen) != 0);
+    BOOL desiredMpvShadow = (!parentFullScreen && g_parent_had_shadow);
+    if ([g_mpv_window hasShadow] != desiredMpvShadow) {
+        [g_mpv_window setHasShadow:desiredMpvShadow];
+        [g_mpv_window invalidateShadow];
+    }
+}
+
 static void sync_mpv_window(void) {
     if (!g_parent_window || !g_mpv_window) {
         return;
     }
     [g_mpv_window setFrame:[g_parent_window frame] display:YES];
+    sync_window_shadows();
     reorder_mpv_window_below();
 }
 
@@ -166,6 +190,16 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
         return 0;
     }
 
+    if (g_parent_window && g_parent_window != parent && g_parent_shadow_captured) {
+        [g_parent_window setHasShadow:g_parent_had_shadow];
+        [g_parent_window invalidateShadow];
+        g_parent_shadow_captured = NO;
+    }
+    if (!g_parent_shadow_captured) {
+        g_parent_had_shadow = [parent hasShadow];
+        g_parent_shadow_captured = YES;
+    }
+
     if (mpv_window != g_mpv_window) {
         if (g_mpv_window) {
             [g_parent_window removeChildWindow:g_mpv_window];
@@ -180,7 +214,6 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
         [mpv_window setTitleVisibility:NSWindowTitleHidden];
         [mpv_window setMovable:NO];
         [mpv_window setIgnoresMouseEvents:YES];
-        [mpv_window setHasShadow:NO];
         [mpv_window setReleasedWhenClosed:NO];
         [mpv_window setHidesOnDeactivate:NO];
         [mpv_window setBackgroundColor:[NSColor blackColor]];
@@ -214,10 +247,19 @@ void nocta_detach_mpv_window(void) {
     g_sync_timer = nil;
     stop_observing_parent_window();
 
-    if (g_mpv_window && g_parent_window) {
-        [g_parent_window removeChildWindow:g_mpv_window];
+    if (g_mpv_window) {
+        [g_mpv_window setHasShadow:NO];
+        if (g_parent_window) {
+            [g_parent_window removeChildWindow:g_mpv_window];
+        }
         [g_mpv_window orderOut:nil];
     }
+
+    if (g_parent_window && g_parent_shadow_captured) {
+        [g_parent_window setHasShadow:g_parent_had_shadow];
+        [g_parent_window invalidateShadow];
+    }
+    g_parent_shadow_captured = NO;
 
     g_parent_window = nil;
     g_mpv_window = nil;

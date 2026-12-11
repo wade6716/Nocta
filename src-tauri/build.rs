@@ -7,6 +7,8 @@ fn main() {
             .flag("-fobjc-arc")
             .compile("nocta_mpv_embed");
         println!("cargo:rustc-link-lib=framework=Cocoa");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=CoreAudio");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rerun-if-changed=src/mpv_embed_macos.m");

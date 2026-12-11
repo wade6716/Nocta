@@ -102,8 +102,9 @@
 - **双主题视觉、零重渲染滚动与冷启动约束**：
   - 亮色主画布采用纯净不透明 `#FFFFFF`（`#F5F5F7` 用于侧边栏/分组，`<main>` 须实色 `bg-canvas` 防背后窗口透字，禁叠青/紫径向光斑与亮色 Hero 底部白雾）、暗色 `#0A0A0C`，亮色互动主色收敛为 `#1D1D1F`；新增非播放页裸深色背景须同步检查 [`index.css`](src/index.css) 亮色桥接与 [`light-theme-bridge.test.mjs`](scripts/light-theme-bridge.test.mjs)。
   - 首页与详情页滚动进度已剥离至独立 `rAF` 节流 Store [`useShellScrollStore.ts`](src/stores/useShellScrollStore.ts)（量化 `heroScrollProgress`，仅顶栏订阅），**严禁把滚动进度放回 `App` 根组件 state** 引发整树重渲染；`DetailPage` Hero 背景须在容器内用 `absolute inset-0`（**禁 `fixed -z-10`**）；无服务器冷启动须保留直达 `/settings?tab=sync` 的配置恢复入口。
-- **macOS 原生交通灯、嵌入、Dock 图标与焦点恢复**：
+- **macOS 原生交通灯、嵌入、圆角裁剪、Dock 图标与焦点恢复**：
   - 禁 CSS 模拟交通灯，由 [`tauri.macos.conf.json`](src-tauri/tauri.macos.conf.json) 配置 Overlay 交通灯；[`mpv_embed_macos.m`](src-tauri/src/mpv_embed_macos.m) 在主线程以 `addChildWindow` 嵌入 mpv 窗口（选项为 `input-cursor-passthrough`，AppKit 须经 `run_on_main_thread`）。
+  - 嵌入的 `g_mpv_window` 必须保持 `opaque = NO` 与 `clearColor` 背景，并通过连续圆角 `CALayer`（`kCACornerCurveContinuous` + `masksToBounds`）同步主窗口圆角半径（全屏态置 `0`），**严禁设为实色不透明黑底**导致窗口四角露黑直角；[`build.rs`](src-tauri/build.rs) 须链接 `QuartzCore` 与 `CoreGraphics`。
   - 启动时须经 `mpv_embed::protect_app_icon` 防止 `libmpv` 覆盖 macOS Dock 图标；无边框窗口退全屏后 `tao` 会重置 `firstResponder`，须经 `nocta_configure_main_window` 与 `nocta_focus_webview` 异步恢复 `WKWebView` 焦点，`KeyF` 防 `e.repeat` 连发。
 - **macOS 原生全屏 OSD 浮层 ([`osd_overlay.rs`](src-tauri/src/osd_overlay.rs) / [`OsdOverlayPage.tsx`](src/pages/OsdOverlayPage.tsx))**：
   - **仅 `macOS + engineType === 'mpv' + 原生全屏` 启用** `osd-overlay`；`show()` 后重设 `NSStatusWindowLevel` 与 `FullScreenAuxiliary`，遇 `label already exists` 视为成功。

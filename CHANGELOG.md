@@ -2,6 +2,13 @@
 
 本文件记录 **Nocta · 诺塔** 各正式版本与里程碑的主要功能变更，并在发版时由 [generate-release-notes.mjs](scripts/generate-release-notes.mjs) 自动同步至 GitHub Release 说明与客户端内「检查更新」弹窗。
 
+## [v0.3.24] - 2026-12-11
+
+### 🐛 问题修复
+- **修复 macOS 播放页窗口四角露黑直角（全平台完整发布）**：修正 `mpv_embed_macos.m` 全屏过渡通知兼容问题，补齐 macOS Apple Silicon / Intel 双架构完整圆角裁剪与底部控制栏优化安装包。
+
+---
+
 ## [v0.3.23] - 2026-12-11
 
 ### 🐛 问题修复

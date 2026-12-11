@@ -9,10 +9,8 @@ static NSWindow *g_mpv_window = nil;
 static NSTimer *g_sync_timer = nil;
 static id g_will_enter_fullscreen_observer = nil;
 static id g_enter_fullscreen_observer = nil;
-static id g_fail_enter_fullscreen_observer = nil;
 static id g_will_exit_fullscreen_observer = nil;
 static id g_exit_fullscreen_observer = nil;
-static id g_fail_exit_fullscreen_observer = nil;
 static id g_change_screen_observer = nil;
 static id g_resize_observer = nil;
 static id g_move_observer = nil;
@@ -21,6 +19,7 @@ static id g_main_exit_fs_observer = nil;
 static id g_main_become_key_observer = nil;
 static BOOL g_parent_entering_fullscreen = NO;
 static BOOL g_parent_exiting_fullscreen = NO;
+static CFAbsoluteTime g_fullscreen_transition_until = 0.0;
 static BOOL g_parent_had_shadow = YES;
 static BOOL g_parent_shadow_captured = NO;
 static BOOL g_app_icon_locked = NO;
@@ -185,14 +184,23 @@ static BOOL rect_matches_bounds(CGRect candidate, CGRect bounds) {
            fabs(candidate.size.height - bounds.size.height) <= 2.0;
 }
 
+static BOOL is_parent_fullscreen_active(NSWindow *parent) {
+    if ((g_parent_entering_fullscreen || g_parent_exiting_fullscreen) &&
+        CFAbsoluteTimeGetCurrent() > g_fullscreen_transition_until) {
+        g_parent_entering_fullscreen = NO;
+        g_parent_exiting_fullscreen = NO;
+        g_fullscreen_transition_until = 0.0;
+    }
+    BOOL styleFullScreen = parent ? (([parent styleMask] & NSWindowStyleMaskFullScreen) != 0) : NO;
+    return g_parent_entering_fullscreen || (!g_parent_exiting_fullscreen && styleFullScreen);
+}
+
 static void apply_mpv_window_corner_mask(NSWindow *parent, NSWindow *mpv_window) {
     if (!parent || !mpv_window) {
         return;
     }
 
-    BOOL styleFullScreen = (([parent styleMask] & NSWindowStyleMaskFullScreen) != 0);
-    BOOL isFullScreen =
-        g_parent_entering_fullscreen || (!g_parent_exiting_fullscreen && styleFullScreen);
+    BOOL isFullScreen = is_parent_fullscreen_active(parent);
     CGFloat radius = isFullScreen ? 0.0 : detect_parent_corner_radius(parent);
 
     if ([mpv_window isOpaque]) {
@@ -265,9 +273,7 @@ static void sync_window_shadows(void) {
         [g_parent_window invalidateShadow];
     }
 
-    BOOL styleFullScreen = (([g_parent_window styleMask] & NSWindowStyleMaskFullScreen) != 0);
-    BOOL parentFullScreen =
-        g_parent_entering_fullscreen || (!g_parent_exiting_fullscreen && styleFullScreen);
+    BOOL parentFullScreen = is_parent_fullscreen_active(g_parent_window);
     BOOL desiredMpvShadow = (!parentFullScreen && g_parent_had_shadow);
     if ([g_mpv_window hasShadow] != desiredMpvShadow) {
         [g_mpv_window setHasShadow:desiredMpvShadow];
@@ -310,10 +316,6 @@ static void stop_observing_parent_window(void) {
         [center removeObserver:g_enter_fullscreen_observer];
         g_enter_fullscreen_observer = nil;
     }
-    if (g_fail_enter_fullscreen_observer) {
-        [center removeObserver:g_fail_enter_fullscreen_observer];
-        g_fail_enter_fullscreen_observer = nil;
-    }
     if (g_will_exit_fullscreen_observer) {
         [center removeObserver:g_will_exit_fullscreen_observer];
         g_will_exit_fullscreen_observer = nil;
@@ -321,10 +323,6 @@ static void stop_observing_parent_window(void) {
     if (g_exit_fullscreen_observer) {
         [center removeObserver:g_exit_fullscreen_observer];
         g_exit_fullscreen_observer = nil;
-    }
-    if (g_fail_exit_fullscreen_observer) {
-        [center removeObserver:g_fail_exit_fullscreen_observer];
-        g_fail_exit_fullscreen_observer = nil;
     }
     if (g_change_screen_observer) {
         [center removeObserver:g_change_screen_observer];
@@ -353,6 +351,7 @@ static void observe_parent_window(NSWindow *parent) {
                         usingBlock:^(__unused NSNotification *note) {
         g_parent_entering_fullscreen = YES;
         g_parent_exiting_fullscreen = NO;
+        g_fullscreen_transition_until = CFAbsoluteTimeGetCurrent() + 2.0;
         sync_mpv_window();
     }];
     g_enter_fullscreen_observer =
@@ -362,14 +361,7 @@ static void observe_parent_window(NSWindow *parent) {
                         usingBlock:^(__unused NSNotification *note) {
         g_parent_entering_fullscreen = NO;
         g_parent_exiting_fullscreen = NO;
-        sync_mpv_window();
-    }];
-    g_fail_enter_fullscreen_observer =
-        [center addObserverForName:NSWindowDidFailToEnterFullScreenNotification
-                            object:parent
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        g_parent_entering_fullscreen = NO;
+        g_fullscreen_transition_until = 0.0;
         sync_mpv_window();
     }];
     g_will_exit_fullscreen_observer =
@@ -379,6 +371,7 @@ static void observe_parent_window(NSWindow *parent) {
                         usingBlock:^(__unused NSNotification *note) {
         g_parent_exiting_fullscreen = YES;
         g_parent_entering_fullscreen = NO;
+        g_fullscreen_transition_until = CFAbsoluteTimeGetCurrent() + 2.0;
         sync_mpv_window();
     }];
     g_exit_fullscreen_observer =
@@ -388,14 +381,7 @@ static void observe_parent_window(NSWindow *parent) {
                         usingBlock:^(__unused NSNotification *note) {
         g_parent_exiting_fullscreen = NO;
         g_parent_entering_fullscreen = NO;
-        sync_mpv_window();
-    }];
-    g_fail_exit_fullscreen_observer =
-        [center addObserverForName:NSWindowDidFailToExitFullScreenNotification
-                            object:parent
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        g_parent_exiting_fullscreen = NO;
+        g_fullscreen_transition_until = 0.0;
         sync_mpv_window();
     }];
     g_change_screen_observer =
@@ -475,6 +461,7 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
     g_mpv_window = mpv_window;
     g_parent_entering_fullscreen = NO;
     g_parent_exiting_fullscreen = NO;
+    g_fullscreen_transition_until = 0.0;
     observe_parent_window(parent);
     sync_mpv_window();
 
@@ -499,6 +486,7 @@ void nocta_detach_mpv_window(void) {
     stop_observing_parent_window();
     g_parent_entering_fullscreen = NO;
     g_parent_exiting_fullscreen = NO;
+    g_fullscreen_transition_until = 0.0;
 
     if (g_mpv_window) {
         [g_mpv_window setHasShadow:NO];

@@ -26,6 +26,15 @@ Nocta 支持明暗双主题自由切换，将**“银幕”与“弹幕”**深�
 
 ---
 
+## 🖼️ 效果展示 (Preview)
+
+<div align="center">
+  <img src="docs/images/home-preview.jpg" alt="Nocta 首页界面预览" width="100%" />
+  <p><sub>首页影院界面预览（亮色主题 · 精选轮播、继续观看与分类海报墙）</sub></p>
+</div>
+
+---
+
 ## ✨ 核心特性 (Key Features)
 
 ### 🎬 1. `libmpv` 原生 GPU 硬解 · 100% 零转码原画直出

@@ -35,6 +35,8 @@ import {
   stripImageFormatWebp,
   buildEmbyStreamHeaders,
   resolveEmbyUserAgent,
+  resolveEmbyClientName,
+  isCustomClientUserAgent,
   resolveEmbyFallbackStreamCandidates,
   EMBY_USER_AGENT_PRESETS,
   DEFAULT_EMBY_USER_AGENT,
@@ -106,6 +108,7 @@ import { useDanmakuSession } from '../player/hooks/useDanmakuSession';
 import { useMacOsdOverlaySync } from '../player/hooks/useMacOsdOverlaySync';
 import { useNextEpisodePreloader } from '../player/hooks/useNextEpisodePreloader';
 import { useMediaSessionController } from '../player/hooks/useMediaSessionController';
+import { CustomUaRiskModal } from '../components/common/CustomUaRiskModal';
 import {
   computeEffectiveSubPos,
   DEFAULT_SAFE_MAX_SUB_POS,
@@ -438,6 +441,7 @@ export const PlayerPage: React.FC = () => {
   const [activePanel, setActivePanel] = useState<ActivePanelType>('none');
   const [isProxyModalOpen, setIsProxyModalOpen] = useState(false);
   const [isServerUaModalOpen, setIsServerUaModalOpen] = useState(false);
+  const [pendingUaSwitch, setPendingUaSwitch] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{ visible: boolean; x: number; y: number }>({
     visible: false,
     x: 0,
@@ -466,7 +470,11 @@ export const PlayerPage: React.FC = () => {
   const hideTimerRef = useRef<number | null>(null);
 
   const isAnyPanelOpen =
-    activePanel !== 'none' || isProxyModalOpen || isServerUaModalOpen || contextMenu.visible;
+    activePanel !== 'none' ||
+    isProxyModalOpen ||
+    isServerUaModalOpen ||
+    pendingUaSwitch !== null ||
+    contextMenu.visible;
 
   const resetDeltaSeekSession = useCallback(() => {
     if (deltaSeekTimerRef.current !== null) {
@@ -553,6 +561,7 @@ export const PlayerPage: React.FC = () => {
   const { reportStoppedNow, reportEventProgress } = useEmbyPlaybackReporter({
     serverId: currentServer?.id,
     serverUrl: currentServer?.url,
+    serverUserId: currentServer?.userId,
     serverAccessToken: currentServer?.accessToken,
     item,
     mediaSource,
@@ -2913,6 +2922,21 @@ export const PlayerPage: React.FC = () => {
         return;
       }
 
+      // 模态确认/配置弹窗开启时屏蔽所有播放器快捷键，避免 Space / 方向键 / F 等劫持弹窗按钮或误触发控制
+      if (pendingUaSwitch !== null || isServerUaModalOpen || isProxyModalOpen) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          if (pendingUaSwitch !== null) {
+            setPendingUaSwitch(null);
+          } else if (isServerUaModalOpen) {
+            setIsServerUaModalOpen(false);
+          } else if (isProxyModalOpen) {
+            setIsProxyModalOpen(false);
+          }
+        }
+        return;
+      }
+
       // 优先允许 ? 呼出/关闭快捷键清单
       if (e.key === '?' || (e.shiftKey && e.code === 'Slash')) {
         e.preventDefault();
@@ -3041,7 +3065,9 @@ export const PlayerPage: React.FC = () => {
           setActivePanel((prev) => (prev === 'info' ? 'none' : 'info'));
           break;
         case 'Escape':
-          if (contextMenu.visible) {
+          if (pendingUaSwitch !== null) {
+            setPendingUaSwitch(null);
+          } else if (contextMenu.visible) {
             setContextMenu((prev) => ({ ...prev, visible: false }));
           } else if (isServerUaModalOpen) {
             setIsServerUaModalOpen(false);
@@ -3059,6 +3085,13 @@ export const PlayerPage: React.FC = () => {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
+      if (
+        (pendingUaSwitch !== null || isServerUaModalOpen || isProxyModalOpen) &&
+        !longPressTimerRef.current &&
+        !longPressActiveRef.current
+      ) {
+        return;
+      }
       if (e.code === 'ArrowRight') {
         if (longPressTimerRef.current) {
           window.clearTimeout(longPressTimerRef.current);
@@ -3103,6 +3136,7 @@ export const PlayerPage: React.FC = () => {
     activePanel,
     isProxyModalOpen,
     isServerUaModalOpen,
+    pendingUaSwitch,
     contextMenu.visible,
     isLoadingVideo,
     videoError,
@@ -3375,6 +3409,7 @@ export const PlayerPage: React.FC = () => {
     updateTime,
   ]);
 
+  // 诊断、中转与备选直连探测全程严格复用当前服务器唯一 UA，严禁自动切换或试探其他 UA
   const runStreamDiagnostic = useCallback(
     async (autoRelayIfReachable: boolean) => {
       const liveServer = useAuthStore.getState().getCurrentServer();
@@ -3575,7 +3610,7 @@ export const PlayerPage: React.FC = () => {
     };
   }, [currentStreamUrl, hasFirstFrame, isLoadingVideo, isBuffering, telemetry.isSeeking]);
 
-  // 8 秒 0 首帧卡滞看门狗：探测链路可用性与 Range 支持，必要时切入内置中转并提供从头播放与诊断日志复制
+  // 8 秒 0 首帧卡滞看门狗：探测链路可用性与 Range 支持（严禁自动更换 UA），必要时切入内置中转并提供从头播放与诊断日志复制
   useEffect(() => {
     if (
       engineType !== 'mpv' ||
@@ -4027,11 +4062,25 @@ export const PlayerPage: React.FC = () => {
     }
   };
 
-  const handleQuickSwitchUa = async (nextUa: string) => {
+  const applyUaSwitchAndRetry = async (nextUa: string) => {
     if (!currentServer) return;
     const normalized = nextUa.trim() || undefined;
     useAuthStore.getState().updateServer(currentServer.id, { userAgent: normalized });
     await renegotiateAndRetryPlayback();
+  };
+
+  const handleQuickSwitchUa = async (nextUa: string) => {
+    if (!currentServer) return;
+    const normalized = nextUa.trim();
+    const currentNormalized = (currentServer.userAgent || '').trim();
+    if (normalized === currentNormalized) return;
+
+    if (isCustomClientUserAgent(normalized)) {
+      setPendingUaSwitch(normalized);
+      return;
+    }
+
+    await applyUaSwitchAndRetry(normalized);
   };
 
   const handleCopyDiagnostic = async () => {
@@ -5400,6 +5449,21 @@ export const PlayerPage: React.FC = () => {
           }}
         />
       )}
+
+      {/* 播放页快捷切换非默认 UA 前的 5 秒强制风险确认弹窗 */}
+      <CustomUaRiskModal
+        isOpen={pendingUaSwitch !== null}
+        targetUserAgent={pendingUaSwitch || ''}
+        targetClientName={resolveEmbyClientName(pendingUaSwitch || undefined)}
+        onCancel={() => setPendingUaSwitch(null)}
+        onConfirm={() => {
+          const next = pendingUaSwitch;
+          setPendingUaSwitch(null);
+          if (next !== null) {
+            void applyUaSwitchAndRetry(next);
+          }
+        }}
+      />
     </div>
   );
 };

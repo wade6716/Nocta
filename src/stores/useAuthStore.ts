@@ -343,7 +343,7 @@ function buildAndSyncRuntimeProxy(
     });
 
     for (const line of orderedLines) {
-      const key = normalizeServerUrl(line.url);
+      const key = normalizeServerUrl(line.url).toLowerCase();
       if (!key) continue;
 
       if (!seenUaKeys.has(key)) {
@@ -1074,11 +1074,12 @@ registerPlaybackProxyGetter(() => {
 // 全局注册自定义 User-Agent 解析器，按服务器所有线路 URL 精确匹配对应配置
 registerEmbyUserAgentGetter((serverUrl?: string) => {
   const state = useAuthStore.getState();
+  const current = state.getCurrentServer();
   if (serverUrl) {
     const matched = findMatchingServerLineByUrl(state.servers, state.currentServerId, serverUrl);
     if (matched) {
       return matched.server.userAgent?.trim() || undefined;
     }
   }
-  return state.getCurrentServer()?.userAgent?.trim() || undefined;
+  return current?.userAgent?.trim() || undefined;
 });

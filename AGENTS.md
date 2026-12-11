@@ -64,8 +64,9 @@
   - `buildNativeDirectStreamUrl` 优先 `DirectStreamUrl` → 标准 `/stream.{ext}?static=true` 并规范化容器后缀，**绝不能绕过服务端 302/307 重写直接优先返回 `.strm` (`IsRemote`) 陈旧 `mediaSource.Path`**（仅作末位 fallback）。所有起播统一经 [`playbackSessionService.ts`](src/player/playbackSessionService.ts) `sortMediaSourcesByQuality` 择优（禁直取 `MediaSources[0]`）。
 - **流媒体真实网速测试 ([`speedtest.rs`](src-tauri/src/speedtest.rs) / [`streamSpeedTestService.ts`](src/services/streamSpeedTestService.ts) / [`useSpeedTestStore.ts`](src/stores/useSpeedTestStore.ts))**：
   - 零落盘拉取原画直链且**严禁上报观看历史**；完整遵循线路代理策略、SOCKS5H 远端 DNS 与 302 跨域鉴权剥离；采用 1 秒滑动窗口平滑突发尖峰（有效峰值门限 `>= 500ms`）；全站（含弹窗局部测速 via `registerExternalSpeedTestCanceller`）严格保持**全局单任务互斥**防抢带宽。
-- **统一默认 UA 与客户端名**：
-  - 前后端（`embyClient.ts`、[`preload.rs`](src-tauri/src/preload.rs)、[`proxy.rs`](src-tauri/src/proxy.rs)、[`speedtest.rs`](src-tauri/src/speedtest.rs)）统一默认 UA `Nocta/${APP_VERSION} (Desktop; EmbyClient)` 与 `Client="Nocta"`；`buildEmbyHeaders` 仅在 `isTauriEnvironment()` 为 `true` 时注入 `User-Agent`，避免浏览器 Dev 模式禁改头警告。
+- **统一 UA、会话一致与禁自动切换**：
+  - 前后端（`embyClient.ts`、[`preload.rs`](src-tauri/src/preload.rs)、[`proxy.rs`](src-tauri/src/proxy.rs)、[`speedtest.rs`](src-tauri/src/speedtest.rs)）统一默认 UA `Nocta/${APP_VERSION} (Desktop; EmbyClient)` 与 `Client="Nocta"`；`X-Emby-Authorization` 的 `Client` 与 `Version` 须与生效 UA 对齐，仅 `isTauriEnvironment()` 为 `true` 时注入 `User-Agent`。
+  - **严禁程序自动切换、轮询或试探其他 UA（即使播放失败/403）**；启用非默认模拟客户端 UA 前须经 [`CustomUaRiskModal.tsx`](src/components/common/CustomUaRiskModal.tsx) 强制阅读 5 秒确认（修改 UA 默认不自动换取新会话令牌）。
 
 ---
 

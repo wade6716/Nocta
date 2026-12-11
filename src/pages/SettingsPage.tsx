@@ -113,7 +113,10 @@ import {
   normalizeServerUrl,
   DEFAULT_EMBY_USER_AGENT,
   EMBY_USER_AGENT_PRESETS,
+  isCustomClientUserAgent,
+  resolveEmbyClientName,
 } from '../api/embyClient';
+import { CustomUaRiskModal } from '../components/common/CustomUaRiskModal';
 import { ProxyConfig, ProxyType, formatHttpErrorMessage } from '../api/http';
 import { ReleaseNotesContent } from '../components/common/UpdateBannerModal';
 
@@ -256,6 +259,11 @@ export const SettingsPage: React.FC = () => {
   const [testingAllEmby, setTestingAllEmby] = useState(false);
   const [embyFormTestResult, setEmbyFormTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [revealedPasswords, setRevealedPasswords] = useState<Record<string, boolean>>({});
+  const [confirmedEmbyFormUa, setConfirmedEmbyFormUa] = useState<string | null>(null);
+  const [uaRiskPrompt, setUaRiskPrompt] = useState<{
+    targetUa: string;
+    onConfirmAction: () => void;
+  } | null>(null);
 
   // 支持通过 ?tab=servers&editServer=<id> 从顶栏线路菜单直达对应服务器的线路编辑表单
   useEffect(() => {
@@ -277,6 +285,8 @@ export const SettingsPage: React.FC = () => {
     setEmbyFormError(null);
     setShowEmbyFormPass(false);
     setEmbyFormTestResult(null);
+    setConfirmedEmbyFormUa(null);
+    setUaRiskPrompt(null);
     setIsAddingEmby(false);
     setSearchParams({ tab: 'servers' }, { replace: true });
   }, [searchParams, embyServers, setSearchParams]);
@@ -307,6 +317,30 @@ export const SettingsPage: React.FC = () => {
     setRevealedPasswords((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const needsEmbyUaRiskConfirm = (targetUa: string, originalUa?: string): boolean => {
+    const clean = targetUa.trim();
+    if (!isCustomClientUserAgent(clean)) return false;
+    if (clean === (originalUa || '').trim()) return false;
+    if (clean === (confirmedEmbyFormUa || '').trim()) return false;
+    return true;
+  };
+
+  const handleSelectEmbyUaPreset = (presetValue: string) => {
+    const clean = presetValue.trim();
+    if (clean === embyFormUserAgent.trim()) return;
+    if (needsEmbyUaRiskConfirm(clean, editingEmbyServer?.userAgent)) {
+      setUaRiskPrompt({
+        targetUa: clean,
+        onConfirmAction: () => {
+          setConfirmedEmbyFormUa(clean);
+          setEmbyFormUserAgent(clean);
+        },
+      });
+      return;
+    }
+    setEmbyFormUserAgent(presetValue);
+  };
+
   // 根据快照解析当前 Store 中最新的目标服务器（避免启动/后台同步触发规范 ID 收敛后按旧 ID 更新静默失效）
   const resolveLiveEditingServer = (snapshot: SavedServer): SavedServer | undefined => {
     const latestList = useAuthStore.getState().servers;
@@ -317,8 +351,7 @@ export const SettingsPage: React.FC = () => {
   };
 
   // 保存 Emby 表单
-  const handleSaveEmbyServer = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveEmbyServer = async () => {
     if (!embyFormUrl.trim() || !embyFormUser.trim()) {
       setEmbyFormError('请填写完整的服务器地址和用户名');
       return;
@@ -351,9 +384,10 @@ export const SettingsPage: React.FC = () => {
       const needReauth =
         !initialLiveTarget.accessToken || urlChanged || userChanged || passwordChanged;
 
-      // 仅修改显示名称、User-Agent、直连选项或备用线路时直接就地更新，不强制重新登录
+      // 仅修改显示名称、User-Agent、直连选项或备用线路时直接就地更新，不强制重新登录（不自动换取新会话令牌）
       if (!needReauth) {
         const directLibChanged = Boolean(initialLiveTarget.directLibrary) !== embyFormDirectLibrary;
+        const uaChanged = (initialLiveTarget.userAgent || '').trim() !== (cleanUa || '');
         const lineConfigChanged =
           normalizeRouteProxyMode(initialLiveTarget.primaryProxyMode) !== embyFormPrimaryProxyMode ||
           JSON.stringify(sanitizeBackupLines(initialLiveTarget.backupLines)) !==
@@ -367,12 +401,16 @@ export const SettingsPage: React.FC = () => {
           directLibrary: embyFormDirectLibrary,
           directPlayback: embyFormDirectPlayback,
         });
-        if ((directLibChanged || lineConfigChanged) && initialLiveTarget.id === currentServerId) {
+        if (
+          (directLibChanged || uaChanged || lineConfigChanged) &&
+          initialLiveTarget.id === currentServerId
+        ) {
           clearMediaCache();
         }
         setEmbyTesting(false);
         setIsAddingEmby(false);
         setEditingEmbyServer(null);
+        setConfirmedEmbyFormUa(null);
         return;
       }
     }
@@ -382,7 +420,7 @@ export const SettingsPage: React.FC = () => {
 
     try {
       authRes = await authenticateByName(cleanUrl, cleanUser, embyFormPass, {
-        userAgent: cleanUa,
+        userAgent: embyFormUserAgent.trim(),
         proxy: formProxy,
       });
     } catch (err: any) {
@@ -482,6 +520,27 @@ export const SettingsPage: React.FC = () => {
     setEditingEmbyServer(null);
     setShowEmbyFormPass(false);
     setEmbyFormTestResult(null);
+    setConfirmedEmbyFormUa(null);
+  };
+
+  const handleSaveEmbyServer = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!embyFormUrl.trim() || !embyFormUser.trim()) {
+      setEmbyFormError('请填写完整的服务器地址和用户名');
+      return;
+    }
+    if (needsEmbyUaRiskConfirm(embyFormUserAgent, editingEmbyServer?.userAgent)) {
+      const clean = embyFormUserAgent.trim();
+      setUaRiskPrompt({
+        targetUa: clean,
+        onConfirmAction: () => {
+          setConfirmedEmbyFormUa(clean);
+          void executeSaveEmbyServer();
+        },
+      });
+      return;
+    }
+    void executeSaveEmbyServer();
   };
 
   // 单台 Emby 服务器延迟与通断探测
@@ -490,7 +549,7 @@ export const SettingsPage: React.FC = () => {
     const startTime = performance.now();
     try {
       await testServerConnection(normalizeServerUrl(server.url), {
-        userAgent: server.userAgent,
+        userAgent: server.userAgent ?? '',
         proxy: getServerLibraryProxyConfig(server),
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - startTime));
@@ -528,7 +587,7 @@ export const SettingsPage: React.FC = () => {
   };
 
   // 新增/编辑表单内测试连接（测速 + 可选账号校验）
-  const handleTestEmbyFormConnection = async () => {
+  const executeTestEmbyFormConnection = async () => {
     const rawUrl = embyFormUrl.trim();
     if (!rawUrl) {
       setEmbyFormTestResult({ ok: false, text: '请先填写服务器地址' });
@@ -537,7 +596,7 @@ export const SettingsPage: React.FC = () => {
 
     const cleanUrl = normalizeServerUrl(rawUrl);
     const cleanUser = embyFormUser.trim();
-    const cleanUa = embyFormUserAgent.trim() || undefined;
+    const explicitUa = embyFormUserAgent.trim();
     const proxyCfg = resolveLineProxyPolicy(
       embyFormPrimaryProxyMode,
       { directLibrary: embyFormDirectLibrary, proxyConfig: editingEmbyServer?.proxyConfig },
@@ -551,7 +610,7 @@ export const SettingsPage: React.FC = () => {
 
     try {
       const info = await testServerConnection(cleanUrl, {
-        userAgent: cleanUa,
+        userAgent: explicitUa,
         proxy: proxyCfg,
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - startTime));
@@ -567,7 +626,7 @@ export const SettingsPage: React.FC = () => {
 
       try {
         await authenticateByName(cleanUrl, cleanUser, embyFormPass, {
-          userAgent: cleanUa,
+          userAgent: explicitUa,
           proxy: proxyCfg,
         });
         setEmbyFormTestResult({
@@ -590,6 +649,26 @@ export const SettingsPage: React.FC = () => {
     } finally {
       setEmbyTesting(false);
     }
+  };
+
+  const handleTestEmbyFormConnection = () => {
+    const rawUrl = embyFormUrl.trim();
+    if (!rawUrl) {
+      setEmbyFormTestResult({ ok: false, text: '请先填写服务器地址' });
+      return;
+    }
+    if (needsEmbyUaRiskConfirm(embyFormUserAgent, editingEmbyServer?.userAgent)) {
+      const clean = embyFormUserAgent.trim();
+      setUaRiskPrompt({
+        targetUa: clean,
+        onConfirmAction: () => {
+          setConfirmedEmbyFormUa(clean);
+          void executeTestEmbyFormConnection();
+        },
+      });
+      return;
+    }
+    void executeTestEmbyFormConnection();
   };
 
   // 保存 弹幕节点 表单
@@ -1120,6 +1199,7 @@ export const SettingsPage: React.FC = () => {
                         setEmbyFormError(null);
                         setShowEmbyFormPass(false);
                         setEmbyFormTestResult(null);
+                        setConfirmedEmbyFormUa(null);
                         setIsAddingEmby(true);
                       }}
                       className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-primary hover:bg-primary/90 text-white text-xs font-medium transition cursor-pointer"
@@ -1289,7 +1369,7 @@ export const SettingsPage: React.FC = () => {
                           <button
                             key={preset.id}
                             type="button"
-                            onClick={() => setEmbyFormUserAgent(preset.value)}
+                            onClick={() => handleSelectEmbyUaPreset(preset.value)}
                             className={`px-2 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
                               isSelected
                                 ? 'bg-primary/20 border-primary/50 text-primary font-medium'
@@ -1302,6 +1382,9 @@ export const SettingsPage: React.FC = () => {
                         );
                       })}
                     </div>
+                    <p className="text-[11px] text-amber-300/80 leading-relaxed">
+                      风险提示：模拟其他客户端可能违反部分服务器规则并导致封号；程序绝不会自动为您切换 UA。
+                    </p>
                   </div>
 
                   <div className="space-y-2 pt-1">
@@ -1435,6 +1518,7 @@ export const SettingsPage: React.FC = () => {
                           setIsAddingEmby(false);
                           setEditingEmbyServer(null);
                           setShowEmbyFormPass(false);
+                          setConfirmedEmbyFormUa(null);
                           setEmbyFormTestResult(null);
                         }}
                         className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 text-xs transition cursor-pointer"
@@ -1625,6 +1709,7 @@ export const SettingsPage: React.FC = () => {
                               setEmbyFormError(null);
                               setShowEmbyFormPass(false);
                               setEmbyFormTestResult(null);
+                              setConfirmedEmbyFormUa(null);
                               setIsAddingEmby(false);
                             }}
                             className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer"
@@ -3980,6 +4065,18 @@ export const SettingsPage: React.FC = () => {
         isOpen={Boolean(hostsModalServer)}
         onClose={() => setHostsModalServer(null)}
         server={hostsModalServer}
+      />
+
+      <CustomUaRiskModal
+        isOpen={uaRiskPrompt !== null}
+        targetUserAgent={uaRiskPrompt?.targetUa || ''}
+        targetClientName={resolveEmbyClientName(uaRiskPrompt?.targetUa || undefined)}
+        onCancel={() => setUaRiskPrompt(null)}
+        onConfirm={() => {
+          const action = uaRiskPrompt?.onConfirmAction;
+          setUaRiskPrompt(null);
+          action?.();
+        }}
       />
     </div>
   );

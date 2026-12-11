@@ -89,6 +89,7 @@ const HomeSkeleton: React.FC = () => (
 );
 
 const VIEW_COUNTS_TTL_MS = 5 * 60 * 1000;
+const CONTINUE_WATCHING_COLLAPSED_KEY = 'nocta_home_continue_watching_collapsed';
 
 function getHomeScrollContainer(): HTMLElement | null {
   return (
@@ -145,10 +146,29 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
   const [isDanmuModalOpen, setIsDanmuModalOpen] = useState(false);
   const [isServerModalOpen, setIsServerModalOpen] = useState(false);
   const [isProxyModalOpen, setIsProxyModalOpen] = useState(false);
+  const [continueWatchingCollapsed, setContinueWatchingCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(CONTINUE_WATCHING_COLLAPSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const setPlaybackContext = usePlayerStore((s) => s.setPlaybackContext);
   const loadReqIdRef = useRef(0);
   const lastHandledDirtyRef = useRef(playbackDirtyRevision);
   const reauthAttemptedKeyRef = useRef<string | null>(null);
+
+  const handleToggleContinueWatching = useCallback(() => {
+    setContinueWatchingCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(CONTINUE_WATCHING_COLLAPSED_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const fetchCountsForViews = useCallback(
     async (currentViews: EmbyItem[], targetServer: SavedServer, reqId: number) => {
@@ -557,7 +577,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
 
           {/* 2. 影视墙横向发现轨道区 */}
           <div
-            className={`relative z-10 px-8 lg:px-12 pb-16 space-y-9 ${
+            className={`relative z-10 px-8 lg:px-12 pb-16 ${
               spotlightItems.length > 0 ? 'pt-7' : 'pt-20'
             }`}
           >
@@ -567,6 +587,16 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
                 title="继续观看"
                 actionLabel="查看全部"
                 onActionClick={() => navigate('/continue-watching')}
+                collapsible
+                collapsed={continueWatchingCollapsed}
+                onToggleCollapse={handleToggleContinueWatching}
+                badge={
+                  continueWatchingCollapsed ? (
+                    <span className="ml-1 px-2 py-0.5 rounded-full text-[11px] font-medium tabular-nums bg-black/[0.05] dark:bg-white/[0.08] text-[#86868B] dark:text-white/55 flex-shrink-0">
+                      {continueWatchingItems.length} 项
+                    </span>
+                  ) : undefined
+                }
               >
                 {continueWatchingItems.map((item) => {
                   const posSec = ticksToSeconds(item.UserData?.PlaybackPositionTicks || 0);
@@ -609,17 +639,21 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
               .filter((v) => (latestMap[v.Id] || []).length > 0)
               .map((v, visibleIdx) => {
                 const items = latestMap[v.Id] || [];
-                const showDivider = continueWatchingItems.length > 0 || visibleIdx > 0;
+                const isFirstAfterContinue =
+                  visibleIdx === 0 && continueWatchingItems.length > 0;
+                const spacingClass = isFirstAfterContinue
+                  ? `transition-[margin,padding] duration-200 border-t border-black/[0.06] dark:border-white/[0.07] ${
+                      continueWatchingCollapsed ? 'mt-5 pt-6' : 'mt-9 pt-9'
+                    }`
+                  : visibleIdx > 0
+                  ? 'mt-9 pt-9 border-t border-black/[0.06] dark:border-white/[0.07]'
+                  : '';
 
                 return (
                   <div
                     key={v.Id}
                     id={`view-${v.Id}`}
-                    className={`cv-auto-rail ${
-                      showDivider
-                        ? 'pt-9 border-t border-black/[0.06] dark:border-white/[0.07]'
-                        : ''
-                    }`}
+                    className={`cv-auto-rail ${spacingClass}`}
                   >
                     <MediaRail
                       title={v.Name}

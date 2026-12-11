@@ -17,6 +17,7 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import { InfoHint } from '../common/InfoHint';
+import { CustomUaRiskModal } from '../common/CustomUaRiskModal';
 import { BackupLinesEditor } from './BackupLinesEditor';
 import { ServerRowSpeedBadge, ServerRowSpeedButton } from './StreamSpeedTestControls';
 import { useAuthStore, SavedServer, getServerLibraryProxyConfig } from '../../stores/useAuthStore';
@@ -42,6 +43,8 @@ import {
   EmbyAuthResponse,
   DEFAULT_EMBY_USER_AGENT,
   EMBY_USER_AGENT_PRESETS,
+  isCustomClientUserAgent,
+  resolveEmbyClientName,
 } from '../../api/embyClient';
 
 interface EmbyServerModalProps {
@@ -198,6 +201,12 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
   const [testingId, setTestingId] = useState<string | null>(null);
   // 保存后的提示（例如离线保存成功）
   const [notice, setNotice] = useState<{ tone: Tone; text: string } | null>(null);
+  // 本次编辑会话中已通过 5 秒风险提示确认的自定义 UA
+  const [confirmedCustomUa, setConfirmedCustomUa] = useState<string | null>(null);
+  const [uaRiskPrompt, setUaRiskPrompt] = useState<{
+    targetUa: string;
+    onConfirmAction: () => void;
+  } | null>(null);
 
   const resetFormFeedback = () => {
     setFormError(null);
@@ -216,6 +225,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     setPrimaryProxyMode('follow');
     setBackupLines([]);
     setShowPassword(false);
+    setConfirmedCustomUa(null);
+    setUaRiskPrompt(null);
     resetFormFeedback();
     setEditingId(null);
     setEditingSnapshot(null);
@@ -233,6 +244,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     setPrimaryProxyMode(normalizeRouteProxyMode(server.primaryProxyMode));
     setBackupLines(sanitizeBackupLines(server.backupLines));
     setShowPassword(false);
+    setConfirmedCustomUa(null);
+    setUaRiskPrompt(null);
     resetFormFeedback();
     setEditingId(server.id);
     setEditingSnapshot(server);
@@ -241,7 +254,11 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
   // 每次打开弹窗时重置视图；若指定了 initialEditId 则直接进入该服务器的编辑态
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setUaRiskPrompt(null);
+      setConfirmedCustomUa(null);
+      return;
+    }
 
     const target = initialEditId ? servers.find((s) => s.id === initialEditId) : null;
     if (target) {
@@ -254,6 +271,8 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       setTestResult(null);
       setNotice(null);
       setShowPassword(false);
+      setConfirmedCustomUa(null);
+      setUaRiskPrompt(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialEditId]);
@@ -279,8 +298,33 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
 
   if (!isOpen) return null;
 
+  const needsUaRiskConfirm = (targetUa: string, originalUa?: string): boolean => {
+    const clean = targetUa.trim();
+    if (!isCustomClientUserAgent(clean)) return false;
+    if (clean === (originalUa || '').trim()) return false;
+    if (clean === (confirmedCustomUa || '').trim()) return false;
+    return true;
+  };
+
+  const handleSelectUaPreset = (presetValue: string) => {
+    const clean = presetValue.trim();
+    if (clean === userAgent.trim()) return;
+    const original = editingId ? servers.find((s) => s.id === editingId) : undefined;
+    if (needsUaRiskConfirm(clean, original?.userAgent)) {
+      setUaRiskPrompt({
+        targetUa: clean,
+        onConfirmAction: () => {
+          setConfirmedCustomUa(clean);
+          setUserAgent(clean);
+        },
+      });
+      return;
+    }
+    setUserAgent(presetValue);
+  };
+
   /** 表单内的"测试连接"：只探测不落库，结果实时反馈 */
-  const handleTestConnection = async () => {
+  const executeTestConnection = async () => {
     const rawUrl = url.trim();
     if (!rawUrl) {
       setTestResult({ tone: 'error', text: '请先填写服务器地址' });
@@ -308,7 +352,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
         password,
         attemptAuth: !!username.trim(),
         proxy: formProxy,
-        userAgent: userAgent.trim() || undefined,
+        userAgent: userAgent.trim(),
       });
       setTestResult(describeResult(result));
     } finally {
@@ -316,8 +360,28 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     }
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleTestConnection = () => {
+    const rawUrl = url.trim();
+    if (!rawUrl) {
+      setTestResult({ tone: 'error', text: '请先填写服务器地址' });
+      return;
+    }
+    const original = editingId ? servers.find((s) => s.id === editingId) : undefined;
+    if (needsUaRiskConfirm(userAgent, original?.userAgent)) {
+      const clean = userAgent.trim();
+      setUaRiskPrompt({
+        targetUa: clean,
+        onConfirmAction: () => {
+          setConfirmedCustomUa(clean);
+          void executeTestConnection();
+        },
+      });
+      return;
+    }
+    void executeTestConnection();
+  };
+
+  const executeSave = async () => {
     setFormError(null);
 
     const cleanName = name.trim();
@@ -367,10 +431,11 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
       setSaving(true);
       setNotice(null);
 
-      // 仅修改显示名称、自定义 UA、直连选项或备用线路：无需重新登录，直接原地落库
+      // 仅修改显示名称、自定义 UA、直连选项或备用线路：无需重新登录，直接原地落库（不自动换取新会话令牌）
       if (original && !needReauth) {
         const liveOriginal = resolveLiveOriginal(editAnchor);
         const directLibChanged = Boolean(original.directLibrary) !== directLibrary;
+        const uaChanged = (original.userAgent || '').trim() !== (cleanUserAgent || '');
         const lineConfigChanged =
           normalizeRouteProxyMode(original.primaryProxyMode) !== primaryProxyMode ||
           JSON.stringify(sanitizeBackupLines(original.backupLines)) !==
@@ -386,7 +451,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
             directPlayback,
           });
           if (
-            (directLibChanged || lineConfigChanged) &&
+            (directLibChanged || uaChanged || lineConfigChanged) &&
             useAuthStore.getState().currentServerId === liveOriginal.id
           ) {
             clearMediaCache();
@@ -423,7 +488,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
         password,
         attemptAuth: true,
         proxy: formProxy,
-        userAgent: cleanUserAgent,
+        userAgent: userAgent.trim(),
       });
       const ok = isResultOk(result);
       const testMeta = {
@@ -557,6 +622,34 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     }
   };
 
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+
+    if (!url.trim()) {
+      setFormError('请填写服务器地址');
+      return;
+    }
+    if (!username.trim()) {
+      setFormError('请填写用户名');
+      return;
+    }
+
+    const original = editingId ? servers.find((s) => s.id === editingId) : undefined;
+    if (needsUaRiskConfirm(userAgent, original?.userAgent)) {
+      const clean = userAgent.trim();
+      setUaRiskPrompt({
+        targetUa: clean,
+        onConfirmAction: () => {
+          setConfirmedCustomUa(clean);
+          void executeSave();
+        },
+      });
+      return;
+    }
+    void executeSave();
+  };
+
   /** 列表内的"测试连接"：结果写回该服务器记录 */
   const handleRowTest = async (server: SavedServer) => {
     try {
@@ -568,7 +661,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
         // 未记住密码时只做连通性探测，避免用空密码误判为登录失败
         attemptAuth: server.password !== undefined,
         proxy: getServerLibraryProxyConfig(server),
-        userAgent: server.userAgent,
+        userAgent: server.userAgent ?? '',
       });
       const ok = isResultOk(result);
       updateServer(server.id, {
@@ -925,7 +1018,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                       <button
                         key={preset.id}
                         type="button"
-                        onClick={() => setUserAgent(preset.value)}
+                        onClick={() => handleSelectUaPreset(preset.value)}
                         className={`px-2 py-1 rounded-md text-[11px] border transition cursor-pointer ${
                           isSelected
                             ? 'bg-primary/20 border-primary/50 text-primary font-medium'
@@ -938,6 +1031,9 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                     );
                   })}
                 </div>
+                <p className="text-[11px] text-amber-300/80 leading-relaxed">
+                  风险提示：模拟其他客户端可能违反部分服务器规则并导致封号；程序绝不会自动为您切换 UA。
+                </p>
               </div>
 
               <div className="space-y-2 pt-0.5">
@@ -1087,6 +1183,18 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
           )}
         </div>
       </div>
+
+      <CustomUaRiskModal
+        isOpen={uaRiskPrompt !== null}
+        targetUserAgent={uaRiskPrompt?.targetUa || ''}
+        targetClientName={resolveEmbyClientName(uaRiskPrompt?.targetUa || undefined)}
+        onCancel={() => setUaRiskPrompt(null)}
+        onConfirm={() => {
+          const action = uaRiskPrompt?.onConfirmAction;
+          setUaRiskPrompt(null);
+          action?.();
+        }}
+      />
     </div>
   );
 };

@@ -16,6 +16,7 @@ import { IPlayerEngine } from '../types';
 interface UseEmbyPlaybackReporterParams {
   serverId?: string;
   serverUrl?: string;
+  serverUserId?: string;
   serverAccessToken?: string;
   item: EmbyItem | null;
   mediaSource: EmbyMediaSource | null;
@@ -36,6 +37,7 @@ const LOCAL_HEARTBEAT_INTERVAL_MS = 60_000;
 export function useEmbyPlaybackReporter({
   serverId,
   serverUrl,
+  serverUserId,
   serverAccessToken,
   item,
   mediaSource,
@@ -50,6 +52,7 @@ export function useEmbyPlaybackReporter({
   const mediaSourceIdRef = useRef(mediaSource?.Id);
   const serverIdRef = useRef(serverId);
   const serverUrlRef = useRef(serverUrl);
+  const userIdRef = useRef(serverUserId);
   const tokenRef = useRef(serverAccessToken);
   const lastLedgerHeartbeatRef = useRef<{
     itemId: string;
@@ -61,6 +64,7 @@ export function useEmbyPlaybackReporter({
   mediaSourceIdRef.current = mediaSource?.Id;
   serverIdRef.current = serverId;
   serverUrlRef.current = serverUrl;
+  userIdRef.current = serverUserId;
   tokenRef.current = serverAccessToken;
 
   const resolveLiveDurationSeconds = useCallback(
@@ -117,6 +121,7 @@ export function useEmbyPlaybackReporter({
   useEffect(() => {
     const activeMediaSourceId = mediaSourceIdRef.current;
     const activeUrl = serverUrlRef.current;
+    const activeUserId = userIdRef.current;
     const activeToken = tokenRef.current;
     const sessionServerId = serverId;
     if (!activeUrl || !activeToken || !item || !activeMediaSourceId || !playSessionId) return;
@@ -141,12 +146,14 @@ export function useEmbyPlaybackReporter({
         mediaSourceId: activeMediaSourceId,
         playSessionId,
         seconds: startSec,
+        userId: activeUserId,
       },
       activeToken
     ).catch(console.error);
 
     const interval = window.setInterval(() => {
       const liveUrl = serverUrlRef.current;
+      const liveUserId = userIdRef.current;
       const liveToken = tokenRef.current;
       const liveMediaSourceId = mediaSourceIdRef.current;
       if (!liveUrl || !liveToken || !liveMediaSourceId) return;
@@ -165,6 +172,7 @@ export function useEmbyPlaybackReporter({
           seconds: liveSeconds,
           isPaused: usePlayerStore.getState().paused,
           eventName: 'TimeUpdate',
+          userId: liveUserId,
         },
         liveToken
       ).catch(console.error);
@@ -204,6 +212,7 @@ export function useEmbyPlaybackReporter({
       }
       reportedStoppedSessionRef.current = sessionKey;
       const liveUrl = serverUrlRef.current;
+      const liveUserId = userIdRef.current;
       const liveToken = tokenRef.current;
       const liveMediaSourceId = mediaSourceIdRef.current;
       if (!liveUrl || !liveToken || !liveMediaSourceId) return;
@@ -220,6 +229,7 @@ export function useEmbyPlaybackReporter({
           mediaSourceId: liveMediaSourceId,
           playSessionId,
           seconds: stopSeconds,
+          userId: liveUserId,
         },
         liveToken
       ).catch(console.error);
@@ -266,12 +276,14 @@ export function useEmbyPlaybackReporter({
           mediaSourceId: mediaSource.Id,
           playSessionId,
           seconds: stopSeconds,
+          userId: serverUserId,
         },
         serverAccessToken
       ).catch(() => {});
     },
     [
       serverUrl,
+      serverUserId,
       serverAccessToken,
       item,
       mediaSource?.Id,
@@ -294,6 +306,7 @@ export function useEmbyPlaybackReporter({
           seconds,
           isPaused,
           eventName,
+          userId: serverUserId,
         },
         serverAccessToken
       ).catch(console.error);
@@ -304,7 +317,15 @@ export function useEmbyPlaybackReporter({
         });
       }
     },
-    [serverUrl, serverAccessToken, item, mediaSource?.Id, playSessionId, recordToLocalLedger]
+    [
+      serverUrl,
+      serverUserId,
+      serverAccessToken,
+      item,
+      mediaSource?.Id,
+      playSessionId,
+      recordToLocalLedger,
+    ]
   );
 
   return {

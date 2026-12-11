@@ -50,6 +50,7 @@ export const MusicAudioController: React.FC = () => {
   const preloadedTrackIdRef = useRef<string | null>(null);
   const activeReportRef = useRef<{
     serverUrl: string;
+    userId: string;
     accessToken: string;
     itemId: string;
     mediaSourceId: string;
@@ -89,6 +90,7 @@ export const MusicAudioController: React.FC = () => {
             seconds: seekRequest.time,
             isPaused: !useMusicPlayerStore.getState().isPlaying,
             eventName: 'Seek',
+            userId: rep.userId,
           },
           rep.accessToken
         ).catch(() => {});
@@ -114,6 +116,7 @@ export const MusicAudioController: React.FC = () => {
           mediaSourceId: prevReport.mediaSourceId,
           playSessionId: prevReport.playSessionId,
           seconds: lastSec,
+          userId: prevReport.userId,
         },
         prevReport.accessToken
       ).catch(() => {});
@@ -143,6 +146,7 @@ export const MusicAudioController: React.FC = () => {
 
     activeReportRef.current = {
       serverUrl: sourceServer.url,
+      userId: sourceServer.userId,
       accessToken: sourceServer.accessToken,
       itemId: currentTrack.Id,
       mediaSourceId,
@@ -168,6 +172,7 @@ export const MusicAudioController: React.FC = () => {
         mediaSourceId,
         playSessionId: sessionId,
         seconds: 0,
+        userId: sourceServer.userId,
       },
       sourceServer.accessToken
     ).catch(() => {});
@@ -200,6 +205,7 @@ export const MusicAudioController: React.FC = () => {
           seconds: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
           isPaused: !isPlaying,
           eventName: isPlaying ? 'Unpause' : 'Pause',
+          userId: rep.userId,
         },
         rep.accessToken
       ).catch(() => {});
@@ -222,6 +228,7 @@ export const MusicAudioController: React.FC = () => {
           seconds: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
           isPaused: audio.paused,
           eventName: 'TimeUpdate',
+          userId: rep.userId,
         },
         rep.accessToken
       ).catch(() => {});

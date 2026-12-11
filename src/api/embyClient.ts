@@ -13,44 +13,51 @@ export const EMBY_USER_AGENT_PRESETS: ReadonlyArray<{
   label: string;
   value: string;
   clientName?: string;
+  clientVersion?: string;
 }> = [
-  { id: 'default', label: '默认 (Nocta)', value: '', clientName: 'Nocta' },
+  { id: 'default', label: '默认 (Nocta)', value: '', clientName: 'Nocta', clientVersion: APP_VERSION },
   {
     id: 'chrome',
     label: 'Chrome 浏览器',
     value:
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     clientName: 'Emby Web',
+    clientVersion: '4.8.10',
   },
   {
     id: 'emby',
     label: 'Emby 官方',
     value: 'Emby/4.8.10 (Windows; Desktop)',
     clientName: 'Emby Theater',
+    clientVersion: '4.8.10',
   },
   {
     id: 'infuse',
     label: 'Infuse',
     value: 'Infuse-Direct/7.8.2',
     clientName: 'Infuse',
+    clientVersion: '7.8.2',
   },
   {
     id: 'vidhub',
     label: 'VidHub',
     value: 'VidHub/1.7.0',
     clientName: 'VidHub',
+    clientVersion: '1.7.0',
   },
   {
     id: 'senplayer',
     label: 'SenPlayer',
     value: 'SenPlayer/5.0',
     clientName: 'SenPlayer',
+    clientVersion: '5.0',
   },
   {
     id: 'yamby',
     label: 'Yamby',
     value: 'Yamby/1.0.0',
     clientName: 'Yamby',
+    clientVersion: '1.0.0',
   },
 ];
 
@@ -67,8 +74,10 @@ export function resolveEmbyUserAgent(
   explicitUserAgent?: string,
   serverUrl?: string
 ): string {
-  const explicit = explicitUserAgent?.trim();
-  if (explicit) return explicit;
+  if (explicitUserAgent !== undefined) {
+    const explicit = explicitUserAgent.trim();
+    return explicit || DEFAULT_EMBY_USER_AGENT;
+  }
   const fromStore = activeUserAgentGetter?.(serverUrl)?.trim();
   if (fromStore) return fromStore;
   return DEFAULT_EMBY_USER_AGENT;
@@ -79,8 +88,10 @@ export function resolveEmbyClientName(
   serverUrl?: string
 ): string {
   const customUa =
-    explicitUserAgent?.trim() || activeUserAgentGetter?.(serverUrl)?.trim() || '';
-  if (!customUa) return 'Nocta';
+    explicitUserAgent !== undefined
+      ? explicitUserAgent.trim()
+      : activeUserAgentGetter?.(serverUrl)?.trim() || '';
+  if (!customUa || customUa === DEFAULT_EMBY_USER_AGENT) return 'Nocta';
 
   const preset = EMBY_USER_AGENT_PRESETS.find((p) => p.value && p.value === customUa);
   if (preset?.clientName) return preset.clientName;
@@ -91,6 +102,36 @@ export function resolveEmbyClientName(
     .split(/[\s/]/)[0]
     .replace(/[^A-Za-z0-9._-]/g, '');
   return token || 'Nocta';
+}
+
+export function isCustomClientUserAgent(userAgent?: string): boolean {
+  const normalized = (userAgent || '').trim();
+  return Boolean(normalized && normalized !== DEFAULT_EMBY_USER_AGENT);
+}
+
+export function resolveEmbyClientVersion(
+  explicitUserAgent?: string,
+  serverUrl?: string
+): string {
+  const customUa =
+    explicitUserAgent !== undefined
+      ? explicitUserAgent.trim()
+      : activeUserAgentGetter?.(serverUrl)?.trim() || '';
+  if (!customUa || customUa === DEFAULT_EMBY_USER_AGENT) return APP_VERSION;
+
+  const preset = EMBY_USER_AGENT_PRESETS.find((p) => p.value && p.value === customUa);
+  if (preset?.clientVersion) return preset.clientVersion;
+
+  if (/^Mozilla\//i.test(customUa)) {
+    const browserMatch = customUa.match(/(?:Chrome|Edg|Firefox|Version)\/([0-9]+(?:\.[0-9]+)*)/i);
+    if (browserMatch?.[1]) return browserMatch[1];
+    return APP_VERSION;
+  }
+
+  const productMatch = customUa.match(/^[^\s/]+\/([0-9]+(?:\.[0-9]+)*)/);
+  if (productMatch?.[1]) return productMatch[1];
+
+  return APP_VERSION;
 }
 
 export interface EmbyServerInfo {
@@ -422,12 +463,14 @@ function buildEmbyAuthorizationValue(
     deviceId = 'desktop-default-id';
   }
 
+  // UA / Client / Version 严格派生自用户当前显式保存的服务器配置，严禁程序自动切换或回退试探其他 UA
   const clientName = resolveEmbyClientName(options?.userAgent, options?.serverUrl);
+  const clientVersion = resolveEmbyClientVersion(options?.userAgent, options?.serverUrl);
   const authParts = [
     `Client="${clientName}"`,
     'Device="Desktop"',
     `DeviceId="${deviceId}"`,
-    'Version="0.1.0"',
+    `Version="${clientVersion}"`,
   ];
 
   if (userId) authParts.push(`UserId="${userId}"`);
@@ -1705,13 +1748,14 @@ export async function reportPlaybackStart(
     mediaSourceId: string;
     playSessionId: string;
     seconds: number;
+    userId?: string;
   },
   accessToken: string
 ) {
   const base = normalizeServerUrl(serverUrl);
   return httpClient(`${base}/emby/Sessions/Playing`, {
     method: 'POST',
-    headers: buildEmbyHeaders(undefined, accessToken, { serverUrl: base }),
+    headers: buildEmbyHeaders(params.userId, accessToken, { serverUrl: base }),
     body: JSON.stringify({
       ItemId: params.itemId,
       MediaSourceId: params.mediaSourceId,
@@ -1734,13 +1778,14 @@ export async function reportPlaybackProgress(
     seconds: number;
     isPaused: boolean;
     eventName?: 'TimeUpdate' | 'Pause' | 'Unpause' | 'Seek';
+    userId?: string;
   },
   accessToken: string
 ) {
   const base = normalizeServerUrl(serverUrl);
   return httpClient(`${base}/emby/Sessions/Playing/Progress`, {
     method: 'POST',
-    headers: buildEmbyHeaders(undefined, accessToken, { serverUrl: base }),
+    headers: buildEmbyHeaders(params.userId, accessToken, { serverUrl: base }),
     body: JSON.stringify({
       ItemId: params.itemId,
       MediaSourceId: params.mediaSourceId,
@@ -1763,13 +1808,14 @@ export async function reportPlaybackStopped(
     mediaSourceId: string;
     playSessionId: string;
     seconds: number;
+    userId?: string;
   },
   accessToken: string
 ) {
   const base = normalizeServerUrl(serverUrl);
   return httpClient(`${base}/emby/Sessions/Playing/Stopped`, {
     method: 'POST',
-    headers: buildEmbyHeaders(undefined, accessToken, { serverUrl: base }),
+    headers: buildEmbyHeaders(params.userId, accessToken, { serverUrl: base }),
     body: JSON.stringify({
       ItemId: params.itemId,
       MediaSourceId: params.mediaSourceId,

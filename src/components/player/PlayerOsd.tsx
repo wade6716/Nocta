@@ -35,6 +35,7 @@ import {
 } from '../../api/embyClient';
 import { PlayerTelemetry, ResolvedStreamProxyInfo } from '../../player/types';
 import { formatMediaSourceMeta } from '../../player/playbackSessionService';
+import { hasSeekPositionConverged } from '../../player/playbackStateGuard';
 import { computeSafeMaxSubPos } from '../../player/subtitleStyleUtils';
 import { SkipSegments, SkipSettings } from '../../stores/usePlayerStore';
 
@@ -384,11 +385,18 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
     return () => window.clearInterval(timer);
   }, []);
 
-  // 进度条拖拽防抖状态
+  // 进度条拖拽防抖状态（含松手后短窗口收敛锁，防止异步 IPC / 引擎回弹导致进度条闪回原位）
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubTime, setScrubTime] = useState(0);
+  const [pendingSeekTarget, setPendingSeekTarget] = useState<number | null>(null);
   const isScrubbingRef = useRef(false);
   const scrubTimeRef = useRef(0);
+  const pendingSeekLockRef = useRef<{ target: number; origin: number; at: number } | null>(null);
+  const pendingSeekTimerRef = useRef<number | null>(null);
+  const currentTimeRef = useRef(currentTime);
+  const onSeekRef = useRef(onSeek);
+  currentTimeRef.current = currentTime;
+  onSeekRef.current = onSeek;
 
   // Scrubber Hover Timestamp Preview
   const [hoverTime, setHoverTime] = useState<number | null>(null);
@@ -437,13 +445,82 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
     setHoverTime(null);
   };
 
+  const clearPendingSeekLock = () => {
+    if (pendingSeekTimerRef.current !== null) {
+      window.clearTimeout(pendingSeekTimerRef.current);
+      pendingSeekTimerRef.current = null;
+    }
+    pendingSeekLockRef.current = null;
+    setPendingSeekTarget(null);
+  };
+
   const commitScrub = () => {
     if (isScrubbingRef.current) {
+      const target = scrubTimeRef.current;
       isScrubbingRef.current = false;
       setIsScrubbing(false);
-      onSeek(scrubTimeRef.current);
+      if (Math.abs(target - currentTimeRef.current) < 0.1) {
+        clearPendingSeekLock();
+        onSeekRef.current(target);
+        return;
+      }
+      if (pendingSeekTimerRef.current !== null) {
+        window.clearTimeout(pendingSeekTimerRef.current);
+      }
+      pendingSeekLockRef.current = {
+        target,
+        origin: currentTimeRef.current,
+        at: Date.now(),
+      };
+      setPendingSeekTarget(target);
+      pendingSeekTimerRef.current = window.setTimeout(() => {
+        pendingSeekTimerRef.current = null;
+        pendingSeekLockRef.current = null;
+        setPendingSeekTarget(null);
+      }, 650);
+      onSeekRef.current(target);
     }
   };
+
+  useEffect(() => {
+    const lock = pendingSeekLockRef.current;
+    if (!lock) return;
+    if (
+      hasSeekPositionConverged(lock.origin, lock.target, currentTime) ||
+      Date.now() - lock.at >= 650
+    ) {
+      clearPendingSeekLock();
+    }
+  }, [currentTime, pendingSeekTarget]);
+
+  useEffect(() => {
+    clearPendingSeekLock();
+  }, [duration]);
+
+  useEffect(() => {
+    isScrubbingRef.current = false;
+    setIsScrubbing(false);
+    clearPendingSeekLock();
+  }, [title, subtitle]);
+
+  useEffect(() => {
+    if (!isScrubbing) return;
+    const handleGlobalRelease = () => commitScrub();
+    window.addEventListener('pointerup', handleGlobalRelease);
+    window.addEventListener('pointercancel', handleGlobalRelease);
+    return () => {
+      window.removeEventListener('pointerup', handleGlobalRelease);
+      window.removeEventListener('pointercancel', handleGlobalRelease);
+    };
+  }, [isScrubbing]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingSeekTimerRef.current !== null) {
+        window.clearTimeout(pendingSeekTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleToggleMute = () => {
     if (volume > 0) {
@@ -455,7 +532,11 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
   };
 
   const rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
-  const displayTime = isScrubbing ? scrubTime : currentTime;
+  const displayTime = isScrubbing
+    ? scrubTime
+    : pendingSeekTarget !== null
+    ? pendingSeekTarget
+    : currentTime;
   const progressPercent =
     duration > 0 ? Math.min(100, Math.max(0, (displayTime / duration) * 100)) : 0;
   const maxVolume = engineType === 'mpv' ? 200 : 100;
@@ -778,6 +859,9 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
               value={displayTime}
               onChange={(e) => {
                 const val = parseFloat(e.target.value);
+                if (pendingSeekLockRef.current !== null) {
+                  clearPendingSeekLock();
+                }
                 isScrubbingRef.current = true;
                 scrubTimeRef.current = val;
                 setIsScrubbing(true);
@@ -816,6 +900,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
+                      clearPendingSeekLock();
                       onSeekDelta(-seekStepSeconds);
                     }}
                     className="p-1.5 rounded-l-lg text-white/90 hover:text-white hover:bg-white/15 transition cursor-pointer"
@@ -845,6 +930,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
+                      clearPendingSeekLock();
                       onSeekDelta(seekStepSeconds);
                     }}
                     className="p-1.5 rounded-r-lg text-white/90 hover:text-white hover:bg-white/15 transition cursor-pointer"

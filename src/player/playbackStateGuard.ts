@@ -468,3 +468,152 @@ export function decideMidSeekRecoveryAction(
 
   return 'none';
 }
+
+export interface SeekTimePosGuardState {
+  targetSec: number;
+  originSec: number;
+  issuedAt: number;
+  sawSeeking: boolean;
+  settled: boolean;
+}
+
+export interface EvaluateSeekTimePosParams {
+  guard: SeekTimePosGuardState | null;
+  timePos: number;
+  now: number;
+  isSeeking?: boolean;
+  graceMs?: number;
+}
+
+export interface EvaluateSeekTimePosResult {
+  accept: boolean;
+  nextGuard: SeekTimePosGuardState | null;
+}
+
+export function createSeekTimePosGuard(
+  originSec: number,
+  targetSec: number,
+  issuedAt: number
+): SeekTimePosGuardState {
+  return {
+    targetSec,
+    originSec,
+    issuedAt,
+    sawSeeking: false,
+    settled: false,
+  };
+}
+
+/**
+ * 判断底层上报的 `time-pos` 是否已从 `originSec` 收敛到 `targetSec` 附近（兼容长 GOP 关键帧落点偏移），
+ * 用于区分真正完成定位后的新时间点与 Seek 指令在途期间的旧位置心跳。
+ */
+export function hasSeekPositionConverged(
+  originSec: number,
+  targetSec: number,
+  timePos: number
+): boolean {
+  if (!Number.isFinite(timePos) || !Number.isFinite(targetSec) || !Number.isFinite(originSec)) {
+    return false;
+  }
+  const jumpDist = Math.abs(targetSec - originSec);
+  const distToTarget = Math.abs(timePos - targetSec);
+  const distToOrigin = Math.abs(timePos - originSec);
+
+  if (jumpDist < 0.25) {
+    return distToTarget <= 0.6;
+  }
+
+  const movedPastTargetAwayFromOrigin =
+    (targetSec < originSec && timePos <= targetSec) ||
+    (targetSec > originSec && timePos >= targetSec);
+
+  if (jumpDist < 1.0 - 1e-6) {
+    if (movedPastTargetAwayFromOrigin) {
+      return distToTarget <= 0.6;
+    }
+    return distToTarget <= Math.min(0.6, jumpDist * 0.6) && distToTarget < distToOrigin;
+  }
+
+  if (jumpDist < 10 - 1e-6) {
+    if (movedPastTargetAwayFromOrigin) {
+      return distToTarget <= Math.min(2.5, Math.max(1.0, jumpDist * 0.5));
+    }
+    return distToTarget <= Math.max(0.8, jumpDist * 0.35) && distToTarget < distToOrigin;
+  }
+
+  const keyframeTolerance = Math.min(20, Math.max(14, jumpDist * 0.5));
+  if (movedPastTargetAwayFromOrigin) {
+    return distToTarget <= keyframeTolerance;
+  }
+  return distToTarget <= keyframeTolerance && distToOrigin >= 3.0 && distToTarget < distToOrigin;
+}
+
+/**
+ * 判断在 `seeking=true` 期间收到的 `time-pos` 是否属于已落地的目标位置（而非 Seek 前在途旧心跳），
+ * 用于暂停态或长 GOP 关键帧偏移较大时缓存真实落地秒数，在 `seeking: false` / `playback-restart` 时平滑同步。
+ */
+export function isLikelyPostSeekPosition(
+  originSec: number,
+  targetSec: number,
+  timePos: number
+): boolean {
+  if (!Number.isFinite(timePos) || !Number.isFinite(targetSec) || !Number.isFinite(originSec)) {
+    return false;
+  }
+  if (hasSeekPositionConverged(originSec, targetSec, timePos)) {
+    return true;
+  }
+  const jumpDist = Math.abs(targetSec - originSec);
+  if (jumpDist < 10 - 1e-6) {
+    return false;
+  }
+  const movedPastTargetAwayFromOrigin =
+    (targetSec < originSec && timePos <= targetSec) ||
+    (targetSec > originSec && timePos >= targetSec);
+  if (movedPastTargetAwayFromOrigin) {
+    return true;
+  }
+  const distToOrigin = Math.abs(timePos - originSec);
+  const distToTarget = Math.abs(timePos - targetSec);
+  return distToOrigin >= 3.0 && distToTarget < distToOrigin;
+}
+
+/**
+ * 进度条/Seek 后对底层 `time-pos` 的防回弹守卫：
+ * - 底层仍处于 `seeking` 时抑制在途旧位置（避免先跳到目标 -> 弹回原位 -> 再跳回目标的闪现）；
+ * - 收到 `seeking: true -> false` 或 `playback-restart` 结算标记后立即放行；
+ * - 极快本地缓存跳转（未观测到 `seeking: true`）且已收敛到目标附近时立即放行；
+ * - 超出宽限窗（默认 700ms）后强制放行，确保不可寻址流被忽略跳转时不锁死进度条。
+ */
+export function evaluateSeekTimePosGuard(
+  params: EvaluateSeekTimePosParams
+): EvaluateSeekTimePosResult {
+  const { guard, timePos, now, isSeeking = false } = params;
+  const graceMs = params.graceMs ?? 700;
+
+  if (!guard) {
+    return { accept: true, nextGuard: null };
+  }
+
+  if (isSeeking) {
+    return {
+      accept: false,
+      nextGuard: guard.sawSeeking ? guard : { ...guard, sawSeeking: true },
+    };
+  }
+
+  if (guard.settled || guard.sawSeeking) {
+    return { accept: true, nextGuard: null };
+  }
+
+  if (hasSeekPositionConverged(guard.originSec, guard.targetSec, timePos)) {
+    return { accept: true, nextGuard: null };
+  }
+
+  if (now - guard.issuedAt >= graceMs) {
+    return { accept: true, nextGuard: null };
+  }
+
+  return { accept: false, nextGuard: guard };
+}

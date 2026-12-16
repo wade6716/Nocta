@@ -1,5 +1,10 @@
 import { IPlayerEngine, PlayerLoadOptions, PlayerState, PlayerTelemetry } from './types';
 import { MappedTrack } from '../api/embyClient';
+import {
+  createSeekTimePosGuard,
+  evaluateSeekTimePosGuard,
+  SeekTimePosGuardState,
+} from './playbackStateGuard';
 
 export class Html5PlayerEngine implements IPlayerEngine {
   private video: HTMLVideoElement | null = null;
@@ -8,6 +13,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
 
   private _state: PlayerState = 'idle';
   private _currentTime = 0;
+  private _lastConfirmedTime: number | null = null;
+  private seekGuard: SeekTimePosGuardState | null = null;
   private _duration = 0;
   private _volume = 100;
   private _playbackRate = 1.0;
@@ -106,9 +113,36 @@ export class Html5PlayerEngine implements IPlayerEngine {
       this.setState('ended');
     };
 
+    this.video.onseeking = () => {
+      if (this.seekGuard && !this.seekGuard.sawSeeking) {
+        this.seekGuard = { ...this.seekGuard, sawSeeking: true };
+      }
+    };
+
+    this.video.onseeked = () => {
+      if (!this.video || this.video.seeking) return;
+      this.seekGuard = null;
+      const cur = this.video.currentTime;
+      this._currentTime = cur;
+      this._lastConfirmedTime = cur;
+      this.timeUpdateListeners.forEach((cb) => cb(this._currentTime, this.duration));
+    };
+
     this.video.ontimeupdate = () => {
       if (!this.video || (this._state === 'loading' && this.video.readyState < 1)) return;
-      this._currentTime = this.video.currentTime;
+      const cur = this.video.currentTime;
+      const guardEval = evaluateSeekTimePosGuard({
+        guard: this.seekGuard,
+        timePos: cur,
+        now: Date.now(),
+        isSeeking: this.video.seeking,
+      });
+      this.seekGuard = guardEval.nextGuard;
+      if (!guardEval.accept) {
+        return;
+      }
+      this._currentTime = cur;
+      this._lastConfirmedTime = cur;
       this.timeUpdateListeners.forEach((cb) => cb(this._currentTime, this.duration));
     };
 
@@ -141,6 +175,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
         : 8_000_000;
     this.lastBufferedEnd = 0;
     this._currentTime = 0;
+    this._lastConfirmedTime = null;
+    this.seekGuard = null;
     this._duration = 0;
     this.clearSubtitleTrackElement();
     this.startSpeedPolling();
@@ -200,9 +236,11 @@ export class Html5PlayerEngine implements IPlayerEngine {
 
   async seek(targetSeconds: number): Promise<void> {
     if (!this.video) return;
+    const confirmedTime = this._lastConfirmedTime ?? this._currentTime;
+    const originSec = this.seekGuard ? this.seekGuard.originSec : confirmedTime;
+    this.seekGuard = createSeekTimePosGuard(originSec, targetSeconds, Date.now());
     this.video.currentTime = targetSeconds;
     this._currentTime = targetSeconds;
-    this.timeUpdateListeners.forEach((cb) => cb(targetSeconds, this.duration));
   }
 
   async setVolume(volume: number): Promise<void> {
@@ -330,6 +368,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
   async destroy(): Promise<void> {
     this.stopSpeedPolling();
     this.clearSubtitleTrackElement();
+    this.seekGuard = null;
+    this._lastConfirmedTime = null;
     if (this.video) {
       this.video.pause();
       this.video.src = '';

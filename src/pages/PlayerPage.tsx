@@ -453,6 +453,7 @@ export const PlayerPage: React.FC = () => {
   const [fastForwardRate, setFastForwardRate] = useState<number | null>(null);
   const miniHudIdRef = useRef(1);
   const miniHudTimerRef = useRef<number | null>(null);
+  const [osdSeekSyncTick, setOsdSeekSyncTick] = useState(0);
   const deltaSeekSessionRef = useRef<DeltaSeekSessionState>(createInitialDeltaSeekState());
   const deltaSeekTimerRef = useRef<number | null>(null);
   const deltaSeekOriginTimeRef = useRef<number | null>(null);
@@ -2164,6 +2165,7 @@ export const PlayerPage: React.FC = () => {
     };
     updateTime(clamped);
     bridge.onMpvTimePos(clamped);
+    setOsdSeekSyncTick((n) => n + 1);
 
     const decision = shouldProactivelySliceOnSeek({
       isTauri: isTauriEnvironment(),
@@ -4334,6 +4336,7 @@ export const PlayerPage: React.FC = () => {
     effectiveMkvCuesStatus ?? '',
     effectiveMkvCuesCoverageSec ?? '',
     resolvedTheme,
+    osdSeekSyncTick,
     storeRevisionRef.current,
   ].join('|');
 

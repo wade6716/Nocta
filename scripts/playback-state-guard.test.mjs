@@ -5,8 +5,12 @@ import {
   computeNextDeltaSeekState,
   computeStreamPosSpeed,
   createInitialDeltaSeekState,
+  createSeekTimePosGuard,
   decideMidSeekRecoveryAction,
   decideStallRecoveryAction,
+  evaluateSeekTimePosGuard,
+  hasSeekPositionConverged,
+  isLikelyPostSeekPosition,
   resolveMpvSeekMode,
   shouldDanmakuRun,
   shouldExitInitialLoading,
@@ -689,4 +693,162 @@ test('decideMidSeekRecoveryAction catches 0 KB/s mid-playback seeks and slow seq
     }),
     'try_relay'
   );
+});
+
+test('hasSeekPositionConverged and isLikelyPostSeekPosition handle backward, forward, GOP snap, boundary, and non-finite inputs', () => {
+  // Non-finite inputs always return false
+  assert.equal(hasSeekPositionConverged(NaN, 40, 40), false);
+  assert.equal(hasSeekPositionConverged(120, Infinity, 40), false);
+  assert.equal(hasSeekPositionConverged(120, 40, NaN), false);
+  assert.equal(isLikelyPostSeekPosition(120, 40, NaN), false);
+
+  // Tiny seek (< 0.3s)
+  assert.equal(hasSeekPositionConverged(120, 119.8, 120.0), true);
+  assert.equal(hasSeekPositionConverged(120, 120.2, 120.5), true);
+  assert.equal(hasSeekPositionConverged(120, 120.2, 121.0), false);
+
+  // Boundary 0.3s..1.0s (backward & forward, including 3x playback tick overshoot)
+  assert.equal(hasSeekPositionConverged(120, 119.7, 120.1), false);
+  assert.equal(hasSeekPositionConverged(120, 119.7, 119.7), true);
+  assert.equal(hasSeekPositionConverged(120, 119.5, 119.2), true);
+  assert.equal(hasSeekPositionConverged(120, 120.5, 120.1), false);
+  assert.equal(hasSeekPositionConverged(120, 120.5, 120.8), true); // 3x tick right after forward seek
+
+  // Short exact seek (1.0s..10s, backward & forward)
+  assert.equal(hasSeekPositionConverged(120, 119.0, 120.1), false);
+  assert.equal(hasSeekPositionConverged(120, 119.0, 118.9), true);
+  assert.equal(hasSeekPositionConverged(120, 115, 120.1), false);
+  assert.equal(hasSeekPositionConverged(120, 115, 115.2), true);
+  assert.equal(hasSeekPositionConverged(120, 125, 120.2), false);
+  assert.equal(hasSeekPositionConverged(120, 125, 125.6), true);
+
+  // Standard 10s-12s GOP keyframe snap on 10s..15s backward jump (e.g. 120 -> 108 landing at 99s or 95s)
+  assert.equal(hasSeekPositionConverged(120, 110, 120.1), false);
+  assert.equal(hasSeekPositionConverged(120, 108, 120.1), false);
+  assert.equal(hasSeekPositionConverged(120, 108, 99.0), true);
+  assert.equal(hasSeekPositionConverged(120, 108, 95.0), true);
+  assert.equal(isLikelyPostSeekPosition(120, 108, 86.0), true); // extra-long 22s GOP overshoot while seeking
+
+  // Large backward seek (120s -> 40s) and backward seek to 0s
+  assert.equal(hasSeekPositionConverged(120, 40, 120.2), false);
+  assert.equal(hasSeekPositionConverged(120, 40, 118.0), false);
+  assert.equal(hasSeekPositionConverged(120, 40, 40.0), true);
+  assert.equal(hasSeekPositionConverged(120, 40, 34.5), true);
+  assert.equal(hasSeekPositionConverged(120, 0, 120.1), false);
+  assert.equal(hasSeekPositionConverged(120, 0, 0.2), true);
+
+  // Forward keyframe seek (>= 10s): stale origin tick rejected, landed keyframe accepted
+  assert.equal(hasSeekPositionConverged(100, 125, 100.3), false);
+  assert.equal(hasSeekPositionConverged(100, 125, 102.1), false); // 3x drift within 700ms
+  assert.equal(hasSeekPositionConverged(100, 125, 115.0), true); // keyframe 10s before target
+  assert.equal(hasSeekPositionConverged(100, 125, 126.5), true);
+  assert.equal(isLikelyPostSeekPosition(100, 125, 101.0), false);
+  assert.equal(isLikelyPostSeekPosition(100, 125, 114.0), true);
+});
+
+test('evaluateSeekTimePosGuard suppresses stale rebound and handles null, settled, rapid consecutive, and expired guards', () => {
+  // 0) Null guard always accepts immediately
+  assert.deepEqual(
+    evaluateSeekTimePosGuard({ guard: null, timePos: 42.5, now: 100, isSeeking: false }),
+    { accept: true, nextGuard: null }
+  );
+
+  // 1) Seek backward from 120s to 40s at t=1000ms
+  let guard = createSeekTimePosGuard(120, 40, 1000);
+
+  // In-flight pre-seek time-pos before seeking=true arrives -> suppressed, guard retained
+  let res = evaluateSeekTimePosGuard({
+    guard,
+    timePos: 120.2,
+    now: 1020,
+    isSeeking: false,
+  });
+  assert.equal(res.accept, false);
+  assert.ok(res.nextGuard);
+  guard = res.nextGuard;
+
+  // Engine enters seeking=true -> suppressed, sawSeeking marked true
+  res = evaluateSeekTimePosGuard({
+    guard,
+    timePos: 120.3,
+    now: 1050,
+    isSeeking: true,
+  });
+  assert.equal(res.accept, false);
+  assert.equal(res.nextGuard?.sawSeeking, true);
+  guard = res.nextGuard;
+
+  // Engine finishes seeking (seeking=false) and reports landed keyframe 36.8s -> accepted and guard cleared
+  res = evaluateSeekTimePosGuard({
+    guard,
+    timePos: 36.8,
+    now: 1350,
+    isSeeking: false,
+  });
+  assert.equal(res.accept, true);
+  assert.equal(res.nextGuard, null);
+
+  // 2) Explicitly settled guard immediately accepts next post-seek tick even outside tolerance
+  const settledGuard = { ...createSeekTimePosGuard(120, 108, 1500), settled: true };
+  res = evaluateSeekTimePosGuard({
+    guard: settledGuard,
+    timePos: 85.0,
+    now: 1550,
+    isSeeking: false,
+  });
+  assert.equal(res.accept, true);
+  assert.equal(res.nextGuard, null);
+
+  // 3) Fast cached seek without seeking=true: stale tick suppressed, converged tick accepted immediately
+  let fastGuard = createSeekTimePosGuard(120, 95, 2000);
+  res = evaluateSeekTimePosGuard({
+    guard: fastGuard,
+    timePos: 120.1,
+    now: 2015,
+    isSeeking: false,
+  });
+  assert.equal(res.accept, false);
+  fastGuard = res.nextGuard;
+
+  res = evaluateSeekTimePosGuard({
+    guard: fastGuard,
+    timePos: 95.1,
+    now: 2040,
+    isSeeking: false,
+  });
+  assert.equal(res.accept, true);
+  assert.equal(res.nextGuard, null);
+
+  // 4) Rapid consecutive seek (120 -> 40 replaced by -> 200 preserving origin=120):
+  // stale tick from first seek (38.2) is rejected until second seek converges near 200
+  let rapidGuard = createSeekTimePosGuard(120, 200, 2500);
+  res = evaluateSeekTimePosGuard({
+    guard: rapidGuard,
+    timePos: 38.2,
+    now: 2540,
+    isSeeking: false,
+  });
+  assert.equal(res.accept, false);
+  rapidGuard = res.nextGuard;
+
+  res = evaluateSeekTimePosGuard({
+    guard: rapidGuard,
+    timePos: 196.4,
+    now: 2620,
+    isSeeking: false,
+  });
+  assert.equal(res.accept, true);
+  assert.equal(res.nextGuard, null);
+
+  // 5) Non-seekable stream ignoring seek: releases after graceMs so progress does not freeze
+  const ignoredGuard = createSeekTimePosGuard(120, 40, 3000);
+  res = evaluateSeekTimePosGuard({
+    guard: ignoredGuard,
+    timePos: 120.8,
+    now: 3750,
+    isSeeking: false,
+    graceMs: 700,
+  });
+  assert.equal(res.accept, true);
+  assert.equal(res.nextGuard, null);
 });

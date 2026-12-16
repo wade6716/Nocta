@@ -43,7 +43,11 @@ import {
 } from '../api/http';
 import {
   computeStreamPosSpeed,
+  createSeekTimePosGuard,
+  evaluateSeekTimePosGuard,
+  isLikelyPostSeekPosition,
   resolveMpvSeekMode,
+  SeekTimePosGuardState,
   shouldExitInitialLoading,
 } from './playbackStateGuard';
 import {
@@ -257,6 +261,10 @@ export class MpvPlayerEngine implements IPlayerEngine {
   private _isSeeking = false;
   private _isSeekBuffering = false;
   private seekBufferTimer: number | null = null;
+  private seekSeq = 0;
+  private seekCommandDispatched = true;
+  private seekGuard: SeekTimePosGuardState | null = null;
+  private pendingLandedTimePos: number | null = null;
   private bufferingFreezeTimePos: number | null = null;
   private _videoWidth = 0;
   private _videoHeight = 0;
@@ -474,6 +482,9 @@ export class MpvPlayerEngine implements IPlayerEngine {
             this._telemetry.isSeeking = this._isSeeking;
             this.emitTelemetryThrottled();
             if (this._isSeeking) {
+              if (this.seekCommandDispatched && this.seekGuard && !this.seekGuard.sawSeeking) {
+                this.seekGuard = { ...this.seekGuard, sawSeeking: true };
+              }
               if (
                 this._state !== 'loading' &&
                 !this.awaitingFileLoaded &&
@@ -496,8 +507,23 @@ export class MpvPlayerEngine implements IPlayerEngine {
             } else {
               this.clearSeekBufferTimer();
               this._isSeekBuffering = false;
+              let landedTime: number | null = null;
+              if (this.seekCommandDispatched && this.seekGuard) {
+                if (this.pendingLandedTimePos !== null) {
+                  landedTime = this.pendingLandedTimePos;
+                  this.pendingLandedTimePos = null;
+                  this._currentTime = landedTime;
+                  this._lastTimePos = landedTime;
+                  this.seekGuard = { ...this.seekGuard, settled: true };
+                } else if (this.seekGuard.sawSeeking) {
+                  this.seekGuard = { ...this.seekGuard, settled: true };
+                }
+              }
               if (this._state !== 'loading' && !this.awaitingFileLoaded) {
                 this.updateCurrentState();
+                if (landedTime !== null && this._firstFrameReady) {
+                  this.timeUpdateListeners.forEach((cb) => cb(this._currentTime, this._duration));
+                }
               } else if (this._state === 'loading' && !this.awaitingFileLoaded) {
                 this.tryExitInitialLoading();
               }
@@ -509,6 +535,26 @@ export class MpvPlayerEngine implements IPlayerEngine {
               break;
             }
             if (typeof data === 'number' && !Number.isNaN(data)) {
+              const effectiveSeeking = this.seekCommandDispatched && this._isSeeking;
+              const guardEval = evaluateSeekTimePosGuard({
+                guard: this.seekGuard,
+                timePos: data,
+                now: Date.now(),
+                isSeeking: effectiveSeeking,
+              });
+              this.seekGuard = guardEval.nextGuard;
+              if (!guardEval.accept) {
+                if (
+                  effectiveSeeking &&
+                  this.seekGuard &&
+                  isLikelyPostSeekPosition(this.seekGuard.originSec, this.seekGuard.targetSec, data)
+                ) {
+                  this.pendingLandedTimePos = data;
+                }
+                break;
+              }
+              this.pendingLandedTimePos = null;
+
               if (
                 this._lastTimePos !== null &&
                 data - this._lastTimePos > 0.05 &&
@@ -796,13 +842,32 @@ export class MpvPlayerEngine implements IPlayerEngine {
           this._isSeekBuffering = false;
           this.bufferingFreezeTimePos = null;
           this.clearSeekBufferTimer();
+          let shouldEmitRestartTime = true;
+          if (this.seekGuard) {
+            if (
+              this.seekCommandDispatched &&
+              (this.seekGuard.sawSeeking || this.pendingLandedTimePos !== null)
+            ) {
+              if (this.pendingLandedTimePos !== null) {
+                this._currentTime = this.pendingLandedTimePos;
+                this._lastTimePos = this.pendingLandedTimePos;
+                this.pendingLandedTimePos = null;
+              }
+              this.seekGuard = null;
+            } else {
+              // 若为旧 Seek 的迟到 playback-restart 或新 Seek 尚未派发完毕，不清除新守卫也不回写旧时间
+              shouldEmitRestartTime = false;
+            }
+          }
           this._firstFrameReady = true;
           this._telemetry.firstFrameReady = true;
           this._telemetry.isSeeking = false;
           this._telemetry.pausedForCache = false;
           this.emitTelemetryImmediate();
           this.updateCurrentState();
-          this.timeUpdateListeners.forEach((cb) => cb(this._currentTime, this._duration));
+          if (shouldEmitRestartTime) {
+            this.timeUpdateListeners.forEach((cb) => cb(this._currentTime, this._duration));
+          }
           this.attachMacWindow();
         } else if (evName === 'end-file') {
           const reason = (ev as any).reason;
@@ -1138,6 +1203,10 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this._pausedForCache = false;
     this._isSeeking = false;
     this._isSeekBuffering = false;
+    this.seekSeq += 1;
+    this.seekCommandDispatched = true;
+    this.seekGuard = null;
+    this.pendingLandedTimePos = null;
     this.bufferingFreezeTimePos = null;
     this.clearSeekBufferTimer();
     this.setState('loading');
@@ -1236,33 +1305,53 @@ export class MpvPlayerEngine implements IPlayerEngine {
 
   async seek(targetSeconds: number): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
+    const seq = ++this.seekSeq;
+    const prevCurrentTime = this._currentTime;
+    const confirmedTime = this._lastTimePos ?? prevCurrentTime;
+    const originSec = this.seekGuard ? this.seekGuard.originSec : confirmedTime;
+    const prevBufferingFreezeTimePos = this.bufferingFreezeTimePos;
     try {
-      const prevTime = this._currentTime;
       const effectiveBufferedEnd = Math.max(
         this._telemetry.bufferedEnd ?? 0,
         this._telemetry.cacheDuration && this._telemetry.cacheDuration > 0
-          ? prevTime + this._telemetry.cacheDuration
+          ? confirmedTime + this._telemetry.cacheDuration
           : 0
       );
       const seekMode = resolveMpvSeekMode({
-        currentTime: prevTime,
+        currentTime: confirmedTime,
         targetSeconds,
         bufferedEnd:
           !this._isSeeking && effectiveBufferedEnd > 0 ? effectiveBufferedEnd : undefined,
       });
-      await command('seek', [targetSeconds, seekMode]);
+      this.seekCommandDispatched = false;
+      this.seekGuard = createSeekTimePosGuard(originSec, targetSeconds, Date.now());
+      this.pendingLandedTimePos = null;
       this._currentTime = targetSeconds;
-      if (targetSeconds < prevTime || (effectiveBufferedEnd > 0 && targetSeconds > effectiveBufferedEnd)) {
+      await command('seek', [targetSeconds, seekMode]);
+      if (this.isDestroyed || seq !== this.seekSeq) return;
+      this.seekCommandDispatched = true;
+      if (
+        targetSeconds < confirmedTime ||
+        (effectiveBufferedEnd > 0 && targetSeconds > effectiveBufferedEnd)
+      ) {
         this._telemetry.bufferedEnd = 0;
         this._telemetry.cacheDuration = 0;
       }
       if (this._pausedForCache) {
         this.bufferingFreezeTimePos = targetSeconds;
       }
-      if (this._firstFrameReady) {
-        this.timeUpdateListeners.forEach((cb) => cb(targetSeconds, this._duration));
+      // 若下发时底层已处于 seeking=true（连续跳转被合并进同一次 seeking 状态），补标 sawSeeking 以正确响应后续 seeking:false
+      if (this._isSeeking && this.seekGuard && !this.seekGuard.sawSeeking) {
+        this.seekGuard = { ...this.seekGuard, sawSeeking: true };
       }
     } catch (err) {
+      if (seq === this.seekSeq) {
+        this.seekCommandDispatched = true;
+        this.seekGuard = null;
+        this.pendingLandedTimePos = null;
+        this._currentTime = this._lastTimePos ?? prevCurrentTime;
+        this.bufferingFreezeTimePos = prevBufferingFreezeTimePos;
+      }
       console.warn('[MpvEngine Seek Error]', err);
     }
   }
@@ -1609,6 +1698,10 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this.stopSpeedPolling();
     this.pollingStreamPos = false;
     this.clearSeekBufferTimer();
+    this.seekSeq += 1;
+    this.seekCommandDispatched = true;
+    this.seekGuard = null;
+    this.pendingLandedTimePos = null;
     this._pausedForCache = false;
     this._isSeeking = false;
     this._isSeekBuffering = false;

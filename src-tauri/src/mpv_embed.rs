@@ -5,7 +5,9 @@ mod platform {
     extern "C" {
         fn nocta_attach_mpv_window(parent: *mut c_void, title: *const c_char) -> i32;
         fn nocta_detach_mpv_window();
-        fn nocta_configure_osd_overlay(window: *mut c_void);
+        fn nocta_configure_osd_overlay(parent: *mut c_void, overlay: *mut c_void);
+        fn nocta_show_osd_overlay(parent: *mut c_void, overlay: *mut c_void);
+        fn nocta_detach_osd_overlay();
         fn nocta_configure_main_window(window: *mut c_void);
         fn nocta_focus_webview(window: *mut c_void);
         fn nocta_protect_app_icon(fallback_icon_bytes: *const c_void, fallback_icon_len: usize);
@@ -20,8 +22,16 @@ mod platform {
         unsafe { nocta_detach_mpv_window() };
     }
 
-    pub fn configure_osd_overlay(window: *mut c_void) {
-        unsafe { nocta_configure_osd_overlay(window) };
+    pub fn configure_osd_overlay(parent: *mut c_void, overlay: *mut c_void) {
+        unsafe { nocta_configure_osd_overlay(parent, overlay) };
+    }
+
+    pub fn show_osd_overlay(parent: *mut c_void, overlay: *mut c_void) {
+        unsafe { nocta_show_osd_overlay(parent, overlay) };
+    }
+
+    pub fn detach_osd_overlay() {
+        unsafe { nocta_detach_osd_overlay() };
     }
 
     pub fn configure_main_window(window: *mut c_void) {
@@ -54,7 +64,11 @@ mod platform {
 
     pub fn detach() {}
 
-    pub fn configure_osd_overlay(_window: *mut c_void) {}
+    pub fn configure_osd_overlay(_parent: *mut c_void, _overlay: *mut c_void) {}
+
+    pub fn show_osd_overlay(_parent: *mut c_void, _overlay: *mut c_void) {}
+
+    pub fn detach_osd_overlay() {}
 
     pub fn configure_main_window(_window: *mut c_void) {}
 
@@ -64,5 +78,6 @@ mod platform {
 }
 
 pub use platform::{
-    attach, configure_main_window, configure_osd_overlay, detach, focus_webview, protect_app_icon,
+    attach, configure_main_window, configure_osd_overlay, detach, detach_osd_overlay,
+    focus_webview, protect_app_icon, show_osd_overlay,
 };

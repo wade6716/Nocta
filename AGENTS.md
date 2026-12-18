@@ -107,7 +107,7 @@
   - 嵌入的 `g_mpv_window` 必须保持 `opaque = NO` 与 `clearColor` 背景，并通过连续圆角 `CALayer`（`kCACornerCurveContinuous` + `masksToBounds`）同步主窗口圆角半径（全屏态置 `0`），**严禁设为实色不透明黑底**导致窗口四角露黑直角；[`build.rs`](src-tauri/build.rs) 须链接 `QuartzCore` 与 `CoreGraphics`。
   - 启动时须经 `mpv_embed::protect_app_icon` 防止 `libmpv` 覆盖 macOS Dock 图标；无边框窗口退全屏后 `tao` 会重置 `firstResponder`，须经 `nocta_configure_main_window` 与 `nocta_focus_webview` 异步恢复 `WKWebView` 焦点，`KeyF` 防 `e.repeat` 连发。
 - **macOS 原生全屏 OSD 浮层 ([`osd_overlay.rs`](src-tauri/src/osd_overlay.rs) / [`OsdOverlayPage.tsx`](src/pages/OsdOverlayPage.tsx))**：
-  - **仅 `macOS + engineType === 'mpv' + 原生全屏` 启用** `osd-overlay`；`show()` 后重设 `NSStatusWindowLevel` 与 `FullScreenAuxiliary`，遇 `label already exists` 视为成功。
+  - **仅 `macOS + engineType === 'mpv' + 原生全屏` 启用** `osd-overlay`（遇 `label already exists` 视为成功）；原生侧须以 `addChildWindow:ordered:NSWindowAbove` 绑定全屏主窗口、显式启用 `FullScreenAuxiliary | IgnoresCycle | Managed`（压于 `g_mpv_window` 之上且低于 `NSMainMenuWindowLevel`），并监听 `NSWorkspaceActiveSpaceDidChangeNotification` 校验 `[main isOnActiveSpace]` 与全屏稳态，**严禁以独立窗口 + `NSStatusWindowLevel` + 无条件 `orderFrontRegardless` 展示**（防 `Ctrl+←` 切换桌面时浮层泄漏至普通桌面）。
   - 主窗口与浮层经 [`osdOverlaySync.ts`](src/player/osdOverlaySync.ts) + Revision 防环锁同步；浮层仅 `applyRemoteStoreSnapshot(..., false)` 更新内存，**严禁直接写盘、写同步元数据、触发自动同步、调引擎或 Emby API**，所有操作经 `osd:command` 回传主窗口统一持久化并打标同步时间戳。
 
 ---

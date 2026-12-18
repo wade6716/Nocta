@@ -2939,6 +2939,11 @@ export const PlayerPage: React.FC = () => {
         return;
       }
 
+      // 放行系统组合键（如 macOS Ctrl+←/→ 切换桌面、Cmd+H/Q/M 等），避免误触发快进或静音
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
+
       // 优先允许 ? 呼出/关闭快捷键清单
       if (e.key === '?' || (e.shiftKey && e.code === 'Slash')) {
         e.preventDefault();

@@ -332,6 +332,8 @@ export const OsdOverlayPage: React.FC = () => {
       const state = syncRef.current;
       if (!state) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
+      // 放行系统组合键（如 macOS Ctrl+←/→ 切换桌面、Cmd+H/Q/M 等），避免误触发快进或静音
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === '?' || (e.shiftKey && e.code === 'Slash')) {
         e.preventDefault();

@@ -47,10 +47,13 @@ test('formatHttpErrorMessage preserves Tauri string rejections and Error message
   assert.equal(formatHttpErrorMessage(undefined, 'fallback'), 'fallback');
 });
 
-test('shouldBypassProxy matches IPv4 CIDR rules without hardcoding private networks', () => {
-  assert.equal(shouldBypassProxy('http://192.0.2.10:5005/dav/', ['192.0.2.0/24']), true);
-  assert.equal(shouldBypassProxy('http://192.0.2.10:5005/dav/', ['198.51.100.0/24']), false);
-  assert.equal(shouldBypassProxy('http://192.0.2.10:5005/dav/', []), false);
+test('shouldBypassProxy matches all shared cross-language bypass vectors', () => {
+  const vectorsPath = fileURLToPath(new URL('./http-bypass-vectors.json', import.meta.url));
+  const vectors = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
+  assert.ok(Array.isArray(vectors) && vectors.length >= 10);
+  for (const vec of vectors) {
+    assert.equal(shouldBypassProxy(vec.url, vec.rules), vec.expected, vec.name);
+  }
 });
 
 test('macOS bundle config declares Local Network usage description and ad-hoc signing without hardened runtime', () => {

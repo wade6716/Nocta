@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  push:
+    branches:
+      - main
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -30,6 +34,9 @@ jobs:
       - name: Typecheck & Frontend Build
         run: pnpm build
 
+      - name: Frontend Unit Tests
+        run: pnpm test
+
   rust-check:
     name: Rust Check (${{ matrix.platform }})
     strategy:
@@ -38,6 +45,7 @@ jobs:
         include:
           - platform: ubuntu-22.04
           - platform: windows-latest
+          - platform: macos-latest
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout Code
@@ -73,3 +81,6 @@ jobs:
 
       - name: Cargo Check
         run: cargo check --manifest-path src-tauri/Cargo.toml
+
+      - name: Cargo Test
+        run: cargo test --manifest-path src-tauri/Cargo.toml

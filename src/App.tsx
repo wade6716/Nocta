@@ -4,24 +4,47 @@ import { TitleBar } from './components/layout/TitleBar';
 import { Sidebar } from './components/layout/Sidebar';
 import { HomePage } from './pages/HomePage';
 import { ContinueWatchingPage } from './pages/ContinueWatchingPage';
-import { LoginPage } from './pages/LoginPage';
-import { DetailPage } from './pages/DetailPage';
-import { PlayerPage } from './pages/PlayerPage';
 import { SearchPage } from './pages/SearchPage';
-import { LibraryPage } from './pages/LibraryPage';
-import { SettingsPage } from './pages/SettingsPage';
 import { MusicHomePage } from './pages/music/MusicHomePage';
-import { MusicBrowsePage } from './pages/music/MusicBrowsePage';
-import { MusicAlbumDetailPage } from './pages/music/MusicAlbumDetailPage';
-import { MusicArtistDetailPage } from './pages/music/MusicArtistDetailPage';
-import { MusicPlaylistDetailPage } from './pages/music/MusicPlaylistDetailPage';
-import { MusicSearchPage } from './pages/music/MusicSearchPage';
 import { MusicAudioController } from './music/MusicAudioController';
 import { MusicPlayerDock } from './components/music/MusicPlayerDock';
 import { NowPlayingOverlay } from './components/music/NowPlayingOverlay';
 import { MusicQueueDrawer } from './components/music/MusicQueueDrawer';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { UpdateBannerModal } from './components/common/UpdateBannerModal';
+
+const LoginPage = React.lazy(() =>
+  import('./pages/LoginPage').then((m) => ({ default: m.LoginPage }))
+);
+const DetailPage = React.lazy(() =>
+  import('./pages/DetailPage').then((m) => ({ default: m.DetailPage }))
+);
+const PlayerPage = React.lazy(() =>
+  import('./pages/PlayerPage').then((m) => ({ default: m.PlayerPage }))
+);
+const LibraryPage = React.lazy(() =>
+  import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage }))
+);
+const SettingsPage = React.lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const MusicBrowsePage = React.lazy(() =>
+  import('./pages/music/MusicBrowsePage').then((m) => ({ default: m.MusicBrowsePage }))
+);
+const MusicAlbumDetailPage = React.lazy(() =>
+  import('./pages/music/MusicAlbumDetailPage').then((m) => ({ default: m.MusicAlbumDetailPage }))
+);
+const MusicArtistDetailPage = React.lazy(() =>
+  import('./pages/music/MusicArtistDetailPage').then((m) => ({ default: m.MusicArtistDetailPage }))
+);
+const MusicPlaylistDetailPage = React.lazy(() =>
+  import('./pages/music/MusicPlaylistDetailPage').then((m) => ({
+    default: m.MusicPlaylistDetailPage,
+  }))
+);
+const MusicSearchPage = React.lazy(() =>
+  import('./pages/music/MusicSearchPage').then((m) => ({ default: m.MusicSearchPage }))
+);
 import { getServerAllLines, useAuthStore } from './stores/useAuthStore';
 import { useMediaStore } from './stores/useMediaStore';
 import { useSyncStore } from './stores/useSyncStore';
@@ -476,40 +499,42 @@ export const App: React.FC = () => {
                     : 'h-full w-full overflow-y-auto overflow-x-hidden pt-12'
                 }
               >
-                <Routes>
-                  <Route
-                    path="/"
-                    element={serversCount === 0 ? <HomePage isActive={isHomeTab} /> : null}
-                  />
-                  <Route
-                    path="/continue-watching"
-                    element={
-                      serversCount === 0 ? <ContinueWatchingPage isActive={isContinueTab} /> : null
-                    }
-                  />
-                  <Route
-                    path="/search"
-                    element={serversCount === 0 ? <SearchPage isActive={isSearchTab} /> : null}
-                  />
-                  <Route
-                    path="/music"
-                    element={serversCount === 0 ? <MusicHomePage isActive={isMusicHomeTab} /> : null}
-                  />
-                  <Route path="/music/albums" element={<MusicBrowsePage mode="albums" />} />
-                  <Route path="/music/artists" element={<MusicBrowsePage mode="artists" />} />
-                  <Route path="/music/playlists" element={<MusicBrowsePage mode="playlists" />} />
-                  <Route path="/music/favorites" element={<MusicBrowsePage mode="favorites" />} />
-                  <Route path="/music/library/:libraryId" element={<MusicBrowsePage mode="library" />} />
-                  <Route path="/music/album/:albumId" element={<MusicAlbumDetailPage />} />
-                  <Route path="/music/artist/:artistId" element={<MusicArtistDetailPage />} />
-                  <Route path="/music/playlist/:playlistId" element={<MusicPlaylistDetailPage />} />
-                  <Route path="/music/search" element={<MusicSearchPage />} />
-                  <Route path="/login" element={<LoginPage />} />
-                  <Route path="/library/:libraryId" element={<LibraryPage />} />
-                  <Route path="/settings" element={<SettingsPage />} />
-                  <Route path="/detail/:itemId" element={<DetailPage />} />
-                  <Route path="/player/:itemId" element={<PlayerPage />} />
-                </Routes>
+                <React.Suspense fallback={null}>
+                  <Routes>
+                    <Route
+                      path="/"
+                      element={serversCount === 0 ? <HomePage isActive={isHomeTab} /> : null}
+                    />
+                    <Route
+                      path="/continue-watching"
+                      element={
+                        serversCount === 0 ? <ContinueWatchingPage isActive={isContinueTab} /> : null
+                      }
+                    />
+                    <Route
+                      path="/search"
+                      element={serversCount === 0 ? <SearchPage isActive={isSearchTab} /> : null}
+                    />
+                    <Route
+                      path="/music"
+                      element={serversCount === 0 ? <MusicHomePage isActive={isMusicHomeTab} /> : null}
+                    />
+                    <Route path="/music/albums" element={<MusicBrowsePage mode="albums" />} />
+                    <Route path="/music/artists" element={<MusicBrowsePage mode="artists" />} />
+                    <Route path="/music/playlists" element={<MusicBrowsePage mode="playlists" />} />
+                    <Route path="/music/favorites" element={<MusicBrowsePage mode="favorites" />} />
+                    <Route path="/music/library/:libraryId" element={<MusicBrowsePage mode="library" />} />
+                    <Route path="/music/album/:albumId" element={<MusicAlbumDetailPage />} />
+                    <Route path="/music/artist/:artistId" element={<MusicArtistDetailPage />} />
+                    <Route path="/music/playlist/:playlistId" element={<MusicPlaylistDetailPage />} />
+                    <Route path="/music/search" element={<MusicSearchPage />} />
+                    <Route path="/login" element={<LoginPage />} />
+                    <Route path="/library/:libraryId" element={<LibraryPage />} />
+                    <Route path="/settings" element={<SettingsPage />} />
+                    <Route path="/detail/:itemId" element={<DetailPage />} />
+                    <Route path="/player/:itemId" element={<PlayerPage />} />
+                  </Routes>
+                </React.Suspense>
               </div>
             </div>
 

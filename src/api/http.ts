@@ -30,6 +30,7 @@ export interface SystemProxyResult {
 export interface RuntimeServerProxyEntry {
   mode: string;
   manualUrl?: string;
+  forceProxy?: boolean;
 }
 
 export interface RuntimeProxySyncPayload {

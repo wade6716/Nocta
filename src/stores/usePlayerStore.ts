@@ -21,6 +21,7 @@ import {
   touchConfigMapEntry,
   touchConfigSection,
 } from '../services/configSyncMeta';
+import { usePlaybackTimeStore } from './usePlaybackTimeStore';
 
 export type DanmakuColorMode = 'vibrant' | 'monochrome' | 'blocked';
 
@@ -659,6 +660,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       }
     }
 
+    usePlaybackTimeStore.getState().setPlaybackTime(safeInitialTime, 0);
     set({
       item: payload.item,
       mediaSource: payload.mediaSource,
@@ -727,10 +729,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   updateTime: (currentTime, duration) => {
-    set((state) => ({
-      currentTime,
-      duration: duration !== undefined ? duration : state.duration,
-    }));
+    usePlaybackTimeStore.getState().setPlaybackTime(currentTime, duration);
+    if (duration !== undefined) {
+      set((state) => (state.duration === duration ? state : { duration }));
+    }
   },
 
   setPaused: (paused) => set({ paused }),
@@ -932,6 +934,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   resetPlayer: () => {
+    usePlaybackTimeStore.getState().resetPlaybackTime();
     set({
       item: null,
       mediaSource: null,

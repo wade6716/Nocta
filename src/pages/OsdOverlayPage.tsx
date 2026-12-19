@@ -29,10 +29,12 @@ import {
   OSD_OVERLAY_RAW_COMMENTS_EVENT,
   OSD_OVERLAY_READY_EVENT,
   OSD_OVERLAY_SYNC_EVENT,
+  OSD_OVERLAY_TICK_EVENT,
   OsdCommentsPayload,
   OsdCommand,
   OsdRawCommentsPayload,
   OsdSyncPayload,
+  OsdTickPayload,
 } from '../player/osdOverlaySync';
 
 type ActivePanelType =
@@ -206,6 +208,44 @@ export const OsdOverlayPage: React.FC = () => {
       }
     });
 
+    const unlistenTick = listen<OsdTickPayload>(OSD_OVERLAY_TICK_EVENT, (event) => {
+      const tick = event.payload;
+      setSync((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          currentTime: tick.currentTime,
+          duration: tick.duration,
+          paused: tick.paused,
+          playbackRate: tick.playbackRate,
+          networkSpeed: tick.networkSpeed,
+          speedHistory: tick.speedHistory,
+          isLoading: tick.isLoading,
+          isBuffering: tick.isBuffering,
+          hasFirstFrame: tick.hasFirstFrame,
+          showSkipIntro: tick.showSkipIntro,
+          autoNextCountdown: tick.autoNextCountdown,
+          outroToast: tick.outroToast,
+          telemetry: {
+            ...prev.telemetry,
+            ...tick.telemetry,
+          },
+        };
+      });
+
+      const bridge = bridgeRef.current;
+      bridge.onMpvTimePos(tick.currentTime);
+      const canRunDanmaku = shouldDanmakuRun({
+        paused: tick.paused,
+        isLoadingVideo: tick.isLoading,
+        isBuffering: tick.isBuffering,
+        hasFirstFrame: tick.hasFirstFrame,
+        hasError: false,
+      });
+      bridge.onMpvPauseChange(!canRunDanmaku);
+      bridge.onMpvSpeedChange(tick.playbackRate);
+    });
+
     const unlistenComments = listen<OsdCommentsPayload>(OSD_OVERLAY_COMMENTS_EVENT, (event) => {
       setComments(event.payload);
     });
@@ -221,6 +261,7 @@ export const OsdOverlayPage: React.FC = () => {
 
     return () => {
       unlistenSync.then((unlisten) => unlisten());
+      unlistenTick.then((unlisten) => unlisten());
       unlistenComments.then((unlisten) => unlisten());
       unlistenRawComments.then((unlisten) => unlisten());
     };

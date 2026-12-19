@@ -109,8 +109,12 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   const [isServerModalOpen, setIsServerModalOpen] = useState(false);
 
   // Danmu servers store
-  const { servers: danmuServers, getActiveServer } = useDanmuStore();
-  const activeServer = getActiveServer();
+  const danmuServers = useDanmuStore((s) => s.servers);
+  const activeDanmuServerId = useDanmuStore((s) => s.activeServerId);
+  const activeServer = useMemo(
+    () => danmuServers.find((s) => s.id === activeDanmuServerId) || danmuServers[0] || null,
+    [danmuServers, activeDanmuServerId]
+  );
 
   // Search state
   const defaultKeyword = seriesName || itemTitle.replace(/S\d+E\d+/i, '').trim();

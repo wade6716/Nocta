@@ -9,6 +9,7 @@ import {
 } from '../../api/embyClient';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { usePlayerStore } from '../../stores/usePlayerStore';
+import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
 import { isPlaybackCompleted } from '../../services/watchHistoryLedger';
 import { recordLocalWatchProgress } from '../../services/watchHistoryRecorder';
 import { IPlayerEngine } from '../types';
@@ -161,7 +162,7 @@ export function useEmbyPlaybackReporter({
       const liveSeconds =
         lastValidTimeRef.current ??
         engineRef.current?.currentTime ??
-        usePlayerStore.getState().currentTime;
+        usePlaybackTimeStore.getState().currentTime;
 
       reportPlaybackProgress(
         liveUrl,
@@ -220,7 +221,7 @@ export function useEmbyPlaybackReporter({
       const stopSeconds =
         lastValidTimeRef.current ??
         engineRef.current?.currentTime ??
-        usePlayerStore.getState().currentTime;
+        usePlaybackTimeStore.getState().currentTime;
 
       reportPlaybackStopped(
         liveUrl,
@@ -261,7 +262,7 @@ export function useEmbyPlaybackReporter({
         secondsOverride ??
         lastValidTimeRef.current ??
         engineRef.current?.currentTime ??
-        usePlayerStore.getState().currentTime;
+        usePlaybackTimeStore.getState().currentTime;
 
       recordToLocalLedger(serverIdRef.current, item, stopSeconds, {
         triggerCloudSync: true,

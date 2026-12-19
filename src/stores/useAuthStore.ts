@@ -361,6 +361,7 @@ function buildAndSyncRuntimeProxy(
           serverProxies[key] = {
             mode: resolved.proxyConfig.type || 'system',
             manualUrl: formatProxyUrl(resolved.proxyConfig),
+            forceProxy: true,
           };
         } else if (s.directLibrary) {
           serverProxies[key] = { mode: 'direct' };

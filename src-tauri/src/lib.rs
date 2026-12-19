@@ -112,13 +112,34 @@ fn set_window_glass_effect(window: tauri::WebviewWindow, mode: String) -> Result
 }
 
 #[cfg(windows)]
-fn init_windows_dll_directories() {
+fn apply_windows_dll_search_candidates(candidates: &[std::path::PathBuf]) {
     use std::os::windows::ffi::OsStrExt;
 
     extern "system" {
         fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
     }
 
+    for dir in candidates {
+        if dir.join("libmpv-wrapper.dll").exists() || dir.join("libmpv-2.dll").exists() {
+            let wide: Vec<u16> = dir
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                SetDllDirectoryW(wide.as_ptr());
+            }
+            if let Ok(current_path) = std::env::var("PATH") {
+                let new_path = format!("{};{}", dir.display(), current_path);
+                std::env::set_var("PATH", new_path);
+            }
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn init_windows_dll_directories() {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
             let candidates = [
@@ -126,20 +147,7 @@ fn init_windows_dll_directories() {
                 exe_dir.join("resources").join("lib"),
                 exe_dir.to_path_buf(),
             ];
-
-            for dir in candidates {
-                if dir.join("libmpv-wrapper.dll").exists() || dir.join("libmpv-2.dll").exists() {
-                    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                    unsafe {
-                        SetDllDirectoryW(wide.as_ptr());
-                    }
-                    if let Ok(current_path) = std::env::var("PATH") {
-                        let new_path = format!("{};{}", dir.display(), current_path);
-                        std::env::set_var("PATH", new_path);
-                    }
-                    break;
-                }
-            }
+            apply_windows_dll_search_candidates(&candidates);
         }
     }
 }
@@ -378,30 +386,9 @@ pub fn run() {
 
             #[cfg(windows)]
             {
-                use std::os::windows::ffi::OsStrExt;
-
-                extern "system" {
-                    fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
-                }
-
                 if let Ok(resource_dir) = app.path().resource_dir() {
-                    let candidates = [
-                        resource_dir.join("lib"),
-                        resource_dir.clone(),
-                    ];
-                    for dir in candidates {
-                        if dir.join("libmpv-wrapper.dll").exists() || dir.join("libmpv-2.dll").exists() {
-                            let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                            unsafe {
-                                SetDllDirectoryW(wide.as_ptr());
-                            }
-                            if let Ok(current_path) = std::env::var("PATH") {
-                                let new_path = format!("{};{}", dir.display(), current_path);
-                                std::env::set_var("PATH", new_path);
-                            }
-                            break;
-                        }
-                    }
+                    let candidates = [resource_dir.join("lib"), resource_dir.clone()];
+                    apply_windows_dll_search_candidates(&candidates);
                 }
             }
 
@@ -433,7 +420,6 @@ pub fn run() {
             image_proxy::handle_image_protocol_request(request, responder);
         })
         .plugin(tauri_plugin_http::init())
-        .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_libmpv::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![

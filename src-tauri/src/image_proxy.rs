@@ -23,11 +23,22 @@ fn clients_pool() -> &'static RwLock<HashMap<(String, String), reqwest::Client>>
     IMAGE_CLIENTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn normalize_image_proxy_url(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("socks5://") {
+        format!("socks5h://{}", &raw["socks5://".len()..])
+    } else {
+        raw.to_string()
+    }
+}
+
 fn get_or_build_image_client(
     proxy_url: Option<&str>,
     user_agent: &str,
 ) -> Result<reqwest::Client, String> {
-    let normalized_proxy = proxy_url.and_then(crate::proxy::normalize_proxy_url);
+    let normalized_proxy = proxy_url
+        .and_then(crate::proxy::normalize_proxy_url)
+        .map(|u| normalize_image_proxy_url(&u));
     let proxy_key = normalized_proxy.clone().unwrap_or_default();
     let cache_key = (proxy_key, user_agent.to_string());
 
@@ -131,10 +142,11 @@ pub fn handle_image_protocol_request(
             return;
         };
 
-        let (effective_proxy, resolved_ua) = crate::proxy::resolve_runtime_proxy_and_ua(&target_url);
-        let final_ua = explicit_ua.unwrap_or(resolved_ua);
+        let policy = crate::proxy::resolve_runtime_proxy_policy(&target_url);
+        let effective_proxy = policy.proxy_url.as_deref();
+        let final_ua = explicit_ua.unwrap_or(policy.user_agent);
 
-        let primary_client = match get_or_build_image_client(effective_proxy.as_deref(), &final_ua) {
+        let primary_client = match get_or_build_image_client(effective_proxy, &final_ua) {
             Ok(c) => c,
             Err(err) => {
                 responder.respond(build_error_response(502, &err));
@@ -143,7 +155,7 @@ pub fn handle_image_protocol_request(
         };
 
         let mut resp_result = primary_client.get(&target_url).send().await;
-        if resp_result.is_err() && effective_proxy.is_some() {
+        if resp_result.is_err() && effective_proxy.is_some() && !policy.force_proxy {
             if let Ok(direct_client) = get_or_build_image_client(None, &final_ua) {
                 resp_result = direct_client.get(&target_url).send().await;
             }
@@ -169,12 +181,21 @@ pub fn handle_image_protocol_request(
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
         let mut body = Vec::new();
-        while let Ok(Some(chunk)) = upstream.chunk().await {
-            if body.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                responder.respond(build_error_response(413, "图片体积超过安全上限"));
-                return;
+        loop {
+            match upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                        responder.respond(build_error_response(413, "图片体积超过安全上限"));
+                        return;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    responder.respond(build_error_response(502, &format!("图片流传输中断: {err}")));
+                    return;
+                }
             }
-            body.extend_from_slice(&chunk);
         }
 
         let cache_control = if (200..300).contains(&status_code) {
@@ -214,5 +235,23 @@ mod tests {
         assert!(extract_and_validate_image_target(Some("url=file%3A%2F%2F%2Fetc%2Fpasswd")).is_err());
         assert!(extract_and_validate_image_target(Some("url=javascript%3Aalert(1)")).is_err());
         assert!(extract_and_validate_image_target(Some("v=1")).is_err());
+    }
+
+    #[test]
+    fn test_error_response_disables_caching_and_upgrades_socks5_scheme() {
+        let resp = build_error_response(502, "图片流传输中断");
+        assert_eq!(resp.status().as_u16(), 502);
+        assert_eq!(
+            resp.headers().get("Cache-Control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            normalize_image_proxy_url("socks5://127.0.0.1:10808"),
+            "socks5h://127.0.0.1:10808"
+        );
+        assert_eq!(
+            normalize_image_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
     }
 }

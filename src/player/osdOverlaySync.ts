@@ -14,10 +14,43 @@ import type { MiniHudIconType } from '../components/player/MiniActionHud';
 import type { MkvCuesStatus } from './playbackStateGuard';
 
 export const OSD_OVERLAY_SYNC_EVENT = 'osd:sync';
+export const OSD_OVERLAY_TICK_EVENT = 'osd:tick';
 export const OSD_OVERLAY_COMMENTS_EVENT = 'osd:comments';
 export const OSD_OVERLAY_RAW_COMMENTS_EVENT = 'osd:raw-comments';
 export const OSD_OVERLAY_READY_EVENT = 'osd:ready';
 export const OSD_OVERLAY_COMMAND_EVENT = 'osd:command';
+
+export interface OsdTickPayload {
+  currentTime: number;
+  duration: number;
+  paused: boolean;
+  playbackRate: number;
+  networkSpeed: number;
+  speedHistory: number[];
+  isLoading: boolean;
+  isBuffering: boolean;
+  hasFirstFrame: boolean;
+  telemetry: {
+    isSeeking?: boolean;
+    bufferedEnd?: number;
+    cacheDuration?: number;
+    cacheForwardBytes?: number;
+    fps?: number;
+    droppedFrames?: number;
+    streamPos?: number;
+    fileSize?: number;
+    seekable?: boolean;
+    partiallySeekable?: boolean;
+    currentDemuxer?: string;
+  };
+  showSkipIntro: boolean;
+  autoNextCountdown: number | null;
+  outroToast?: {
+    visible: boolean;
+    remainingMs: number;
+    totalMs: number;
+  };
+}
 
 export interface OsdDanmakuStyle {
   speed: number;

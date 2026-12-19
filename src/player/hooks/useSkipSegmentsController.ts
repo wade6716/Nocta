@@ -3,6 +3,7 @@ import { EmbyChapter, EmbyItem, extractIntroRange, ticksToSeconds } from '../../
 import { formatTime } from '../../components/player/PlayerOsd';
 import { MiniHudState } from '../../components/player/MiniActionHud';
 import { getSkipKey, usePlayerStore } from '../../stores/usePlayerStore';
+import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
 import {
   computeOutroSegmentPatch,
   OUTRO_AUTO_COUNTDOWN_MS,
@@ -28,7 +29,6 @@ interface UseSkipSegmentsControllerParams {
   chapters: EmbyChapter[];
   isLoadingVideo: boolean;
   videoError: string | null;
-  currentTime: number;
   initialTimeRef: MutableRefObject<number>;
   lastValidTimeRef: MutableRefObject<number>;
   engineRef: MutableRefObject<IPlayerEngine | null>;
@@ -49,7 +49,6 @@ export function useSkipSegmentsController({
   chapters,
   isLoadingVideo,
   videoError,
-  currentTime,
   initialTimeRef,
   lastValidTimeRef,
   engineRef,
@@ -413,16 +412,19 @@ export function useSkipSegmentsController({
     [chapters, effectiveDuration]
   );
 
-  const showSkipIntro =
-    !!introRange &&
-    !isLoadingVideo &&
-    !videoError &&
-    currentTime >= introRange.start &&
-    currentTime < introRange.end - 3;
+  const showSkipIntro = usePlaybackTimeStore((s) =>
+    Boolean(
+      introRange &&
+        !isLoadingVideo &&
+        !videoError &&
+        s.currentTime >= introRange.start &&
+        s.currentTime < introRange.end - 3
+    )
+  );
 
   const handleSkipIntro = useCallback(() => {
     const manualIntroEnd = currentSkipSegments?.introEnd;
-    const liveSec = lastValidTimeRef.current ?? usePlayerStore.getState().currentTime;
+    const liveSec = lastValidTimeRef.current ?? usePlaybackTimeStore.getState().currentTime;
     if (manualIntroEnd && liveSec < manualIntroEnd - 1) {
       onSeekRef.current(manualIntroEnd);
       showMiniHudRef.current({

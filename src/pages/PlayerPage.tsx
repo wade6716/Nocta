@@ -16,6 +16,7 @@ import {
 import { getServerLibraryProxyConfig, useAuthStore } from '../stores/useAuthStore';
 import { resolveServerPlaybackProxyOptions } from '../utils/serverLines';
 import { usePlayerStore } from '../stores/usePlayerStore';
+import { usePlaybackTimeStore } from '../stores/usePlaybackTimeStore';
 import { useDanmuStore } from '../stores/useDanmuStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
 import { useThemeStore } from '../stores/useThemeStore';
@@ -197,13 +198,43 @@ function redactUrlForReport(raw?: string | null): string {
 const IS_MACOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 const RATE_STEPS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
 
+// 局部订阅高频播放进度，防止 250ms 刷新唤醒 PlayerPage 整树重渲染
+const PlayerOsdWithLiveTime: React.FC<
+  Omit<React.ComponentProps<typeof PlayerOsd>, 'currentTime'>
+> = React.memo((props) => {
+  const currentTime = usePlaybackTimeStore((s) => s.currentTime);
+  return <PlayerOsd {...props} currentTime={currentTime} />;
+});
+
+const DanmakuDrawerWithLiveTime: React.FC<
+  Omit<React.ComponentProps<typeof DanmakuDrawer>, 'currentTime'>
+> = React.memo((props) => {
+  const currentTime = usePlaybackTimeStore((s) => (props.isOpen ? Math.floor(s.currentTime) : 0));
+  return <DanmakuDrawer {...props} currentTime={currentTime} />;
+});
+
+const PlaybackInfoModalWithLiveTime: React.FC<
+  Omit<React.ComponentProps<typeof PlaybackInfoModal>, 'currentTime'>
+> = React.memo((props) => {
+  const currentTime = usePlaybackTimeStore((s) => s.currentTime);
+  return <PlaybackInfoModal {...props} currentTime={currentTime} />;
+});
+
 export const PlayerPage: React.FC = () => {
   const { itemId } = useParams<{ itemId: string }>();
   const navigate = useNavigate();
 
   const currentServer = useAuthStore((s) => s.getCurrentServer());
-  const { getActiveServer } = useDanmuStore();
-  const activeDanmuServer = getActiveServer();
+  const getActiveDanmuServer = useDanmuStore((s) => s.getActiveServer);
+  const danmuServers = useDanmuStore((s) => s.servers);
+  const activeDanmuServerId = useDanmuStore((s) => s.activeServerId);
+  const activeDanmuServer = useMemo(
+    () =>
+      danmuServers.find((s) => s.id === activeDanmuServerId) ||
+      getActiveDanmuServer() ||
+      null,
+    [danmuServers, activeDanmuServerId, getActiveDanmuServer]
+  );
 
   // 精细化 Store 选择器，防止非播放页配置变更或全量订阅扩大渲染范围
   const item = usePlayerStore((s) => s.item);
@@ -211,7 +242,6 @@ export const PlayerPage: React.FC = () => {
   const availableMediaSources = usePlayerStore((s) => s.availableMediaSources);
   const playSessionId = usePlayerStore((s) => s.playSessionId);
   const streamUrl = usePlayerStore((s) => s.streamUrl);
-  const currentTime = usePlayerStore((s) => s.currentTime);
   const initialTime = usePlayerStore((s) => s.initialTime);
   const duration = usePlayerStore((s) => s.duration);
   const paused = usePlayerStore((s) => s.paused);
@@ -753,7 +783,6 @@ export const PlayerPage: React.FC = () => {
     chapters,
     isLoadingVideo,
     videoError,
-    currentTime,
     initialTimeRef,
     lastValidTimeRef,
     engineRef,
@@ -1669,7 +1698,6 @@ export const PlayerPage: React.FC = () => {
       currentItem: item,
       nextEpisode,
       engineType,
-      currentTime,
       duration: effectiveDuration,
       paused,
       isLoadingVideo,
@@ -1714,7 +1742,9 @@ export const PlayerPage: React.FC = () => {
         engineRef.current?.pause().catch(() => {});
 
         // 先使用准确现场进度上报上一集停止
-        await reportStoppedNow(lastValidTimeRef.current || currentTime);
+        await reportStoppedNow(
+          lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime
+        );
         if (reqId !== episodeSwitchReqIdRef.current) return;
 
         const preloaded = await consumePreloadedSession(targetEp.Id);
@@ -1776,7 +1806,6 @@ export const PlayerPage: React.FC = () => {
     [
       currentServer,
       currentStreamUrl,
-      currentTime,
       engineType,
       navigate,
       reportStoppedNow,
@@ -1803,7 +1832,10 @@ export const PlayerPage: React.FC = () => {
       const reqId = ++mediaSourceSwitchReqIdRef.current;
       releaseActivePreload();
       resetDeltaSeekSession();
-      const liveSec = lastValidTimeRef.current || engineRef.current?.currentTime || currentTime;
+      const liveSec =
+        lastValidTimeRef.current ||
+        engineRef.current?.currentTime ||
+        usePlaybackTimeStore.getState().currentTime;
       const targetItemId = ms.ItemId || item.Id;
 
       initialTimeRef.current = liveSec;
@@ -1927,7 +1959,6 @@ export const PlayerPage: React.FC = () => {
       playSessionId,
       availableMediaSources,
       episodes,
-      currentTime,
       engineType,
       navigate,
       releaseActivePreload,
@@ -1942,7 +1973,7 @@ export const PlayerPage: React.FC = () => {
     ]
   );
 
-  // 自动连播下一集监听（距片尾 <= 15s 出现提示并在倒计时结束切换）
+  // 自动连播下一集监听（订阅高频时间 Store，仅在倒计时整数秒变化时更新 UI 状态）
   useEffect(() => {
     if (
       !nextEpisode ||
@@ -1958,18 +1989,28 @@ export const PlayerPage: React.FC = () => {
       return;
     }
 
-    const remaining = effectiveDuration - currentTime;
-    if (remaining <= 15 && currentTime > 10) {
-      const triggerNow = shouldTriggerAutoNext(remaining, currentTime);
-      const secs = triggerNow ? 0 : Math.max(1, Math.ceil(remaining));
-      setAutoNextCountdown(secs);
-      if (triggerNow && autoSwitchedItemIdRef.current !== nextEpisode.Id) {
-        autoSwitchedItemIdRef.current = nextEpisode.Id;
-        switchToEpisode(nextEpisode);
+    const evaluate = (liveTime: number) => {
+      if (isSwitchingEpisodeRef.current) return;
+      const remaining = effectiveDuration - liveTime;
+      if (remaining <= 15 && liveTime > 10) {
+        const triggerNow = shouldTriggerAutoNext(remaining, liveTime);
+        const secs = triggerNow ? 0 : Math.max(1, Math.ceil(remaining));
+        setAutoNextCountdown((prev) => (prev === secs ? prev : secs));
+        if (triggerNow && autoSwitchedItemIdRef.current !== nextEpisode.Id) {
+          autoSwitchedItemIdRef.current = nextEpisode.Id;
+          switchToEpisode(nextEpisode);
+        }
+      } else {
+        setAutoNextCountdown((prev) => (prev === null ? prev : null));
       }
-    } else if (autoNextCountdown !== null) {
-      setAutoNextCountdown(null);
-    }
+    };
+
+    evaluate(usePlaybackTimeStore.getState().currentTime);
+    return usePlaybackTimeStore.subscribe((state, prev) => {
+      if (state.currentTime !== prev.currentTime) {
+        evaluate(state.currentTime);
+      }
+    });
   }, [
     nextEpisode?.Id,
     playerPreferences.autoPlayNext,
@@ -1978,7 +2019,6 @@ export const PlayerPage: React.FC = () => {
     isBuffering,
     videoError,
     effectiveDuration,
-    currentTime,
     switchToEpisode,
   ]);
 
@@ -2060,7 +2100,7 @@ export const PlayerPage: React.FC = () => {
         resetHideTimer();
       }
 
-      const liveTime = lastValidTimeRef.current || usePlayerStore.getState().currentTime;
+      const liveTime = lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime;
       reportEventProgress(liveTime, nextPaused, nextPaused ? 'Pause' : 'Unpause');
     },
     [
@@ -2101,7 +2141,7 @@ export const PlayerPage: React.FC = () => {
     paused,
     isLoadingVideo,
     hasError: Boolean(videoError),
-    getCurrentTime: () => lastValidTimeRef.current || usePlayerStore.getState().currentTime,
+    getCurrentTime: () => lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime,
     pauseOnHeadphoneDisconnect: playerPreferences.pauseOnHeadphoneDisconnect,
     onPlay: handleExplicitPlay,
     onPause: handleExplicitPause,
@@ -2259,7 +2299,7 @@ export const PlayerPage: React.FC = () => {
       ) {
         return;
       }
-      const liveTime = lastValidTimeRef.current ?? usePlayerStore.getState().currentTime;
+      const liveTime = lastValidTimeRef.current ?? usePlaybackTimeStore.getState().currentTime;
       if (deltaSeekOriginTimeRef.current === null) {
         deltaSeekOriginTimeRef.current = liveTime;
       }
@@ -2631,7 +2671,7 @@ export const PlayerPage: React.FC = () => {
   };
 
   const handleSetAbLoop = async (point: 'a' | 'b' | 'clear') => {
-    const live = lastValidTimeRef.current || currentTime;
+    const live = lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime;
     if (point === 'a') {
       setAbLoopA(live);
       await engineRef.current?.setAbLoop?.('a', live);
@@ -2758,7 +2798,10 @@ export const PlayerPage: React.FC = () => {
       setStallNotice(null);
       setStallReport(null);
 
-      const liveSec = lastValidTimeRef.current || engineRef.current.currentTime || currentTime;
+      const liveSec =
+        lastValidTimeRef.current ||
+        engineRef.current.currentTime ||
+        usePlaybackTimeStore.getState().currentTime;
       initialTimeRef.current = liveSec;
       hasInitialSeekedRef.current = liveSec <= 0;
       setFirstFrameState(false);
@@ -2785,7 +2828,6 @@ export const PlayerPage: React.FC = () => {
     },
     [
       currentStreamUrl,
-      currentTime,
       releaseActivePreload,
       setFirstFrameState,
       setLoadingState,
@@ -4197,7 +4239,7 @@ export const PlayerPage: React.FC = () => {
           ? `${item.SeriesName} · 第 ${item.IndexNumber || 1} 集`
           : undefined,
         paused,
-        currentTime,
+        currentTime: lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime,
         duration: effectiveDuration,
         volume,
         playbackRate,
@@ -4340,6 +4382,15 @@ export const PlayerPage: React.FC = () => {
     effectiveMkvCues ?? '',
     effectiveMkvCuesStatus ?? '',
     effectiveMkvCuesCoverageSec ?? '',
+    matchedTitle ?? '',
+    chapters.length,
+    rawComments.length,
+    danmakuHeatmap.length,
+    seasons.length,
+    episodesLoading,
+    telemetry.hwdecCurrent ?? '',
+    telemetry.videoCodec ?? '',
+    proxyInfo?.mode ?? '',
     resolvedTheme,
     osdSeekSyncTick,
     storeRevisionRef.current,
@@ -5098,7 +5149,7 @@ export const PlayerPage: React.FC = () => {
       )}
 
       {/* 顶层：播放器 OSD 控制栏 */}
-      <PlayerOsd
+      <PlayerOsdWithLiveTime
         title={item.Name}
         subtitle={item.SeriesName ? `${item.SeriesName} · 第 ${item.IndexNumber || 1} 集` : undefined}
         visible={!osdOverlayActive && (isOsdVisible || isLoadingVideo || !!videoError)}
@@ -5106,7 +5157,6 @@ export const PlayerPage: React.FC = () => {
         dimBottomBar={isSubPosPreviewing}
         onBottomBarMetricsChange={setOsdSafeMaxSubPos}
         paused={paused}
-        currentTime={currentTime}
         duration={effectiveDuration}
         volume={volume}
         playbackRate={playbackRate}
@@ -5309,7 +5359,7 @@ export const PlayerPage: React.FC = () => {
       )}
 
       {/* 右侧专注面板 1: 弹幕控制中心（保留搜索筛选本地状态，非打开态下仅传入 0 避免重绘） */}
-      <DanmakuDrawer
+      <DanmakuDrawerWithLiveTime
         isOpen={activePanel === 'danmaku'}
         onClose={() => setActivePanel('none')}
         bridge={bridge}
@@ -5323,7 +5373,6 @@ export const PlayerPage: React.FC = () => {
         sourceDuration={sourceDuration}
         videoDuration={effectiveDuration}
         rawComments={rawComments}
-        currentTime={activePanel === 'danmaku' ? Math.floor(currentTime) : 0}
         onSeekToTime={(sec) => {
           handleSeek(sec);
           showMiniHud({ icon: 'seek-forward', label: `跳转至 ${formatTime(sec)}` });
@@ -5399,14 +5448,13 @@ export const PlayerPage: React.FC = () => {
 
       {/* 居中浮层 5: 实时硬解与媒体技术信息 HUD */}
       {activePanel === 'info' && (
-        <PlaybackInfoModal
+        <PlaybackInfoModalWithLiveTime
           isOpen
           onClose={() => setActivePanel('none')}
           item={item}
           mediaSource={mediaSource}
           streamUrl={upstreamStreamUrlRef.current || currentStreamUrl || streamUrl}
           engineType={engineType}
-          currentTime={currentTime}
           duration={effectiveDuration}
           playbackRate={playbackRate}
           audioTracks={audioTracks}

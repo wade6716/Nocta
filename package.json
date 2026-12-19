@@ -8,14 +8,13 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "test": "pnpm exec tsx --test scripts/test-config-merge.ts && node --test scripts/*.test.mjs",
     "setup-mpv": "node scripts/setup-mpv.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tanstack/react-query": "^5.66.0",
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-http": "^2.2.0",
-    "@tauri-apps/plugin-store": "^2.2.0",
     "aws4fetch": "^1.0.20",
     "clsx": "^2.1.1",
     "danmaku": "github:wade6716/Danmaku",

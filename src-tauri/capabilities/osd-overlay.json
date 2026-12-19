@@ -1,20 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Default capabilities for emby-tauri-player",
-  "windows": ["main", "osd-overlay"],
+  "identifier": "osd-overlay",
+  "description": "Least-privilege capability for macOS fullscreen OSD overlay window",
+  "windows": ["osd-overlay"],
   "permissions": [
     "core:default",
-    "core:window:allow-start-dragging",
-    "core:window:allow-minimize",
-    "core:window:allow-maximize",
-    "core:window:allow-unmaximize",
-    "core:window:allow-close",
-    "core:window:allow-is-maximized",
-    "core:window:allow-set-fullscreen",
-    "core:window:allow-is-fullscreen",
-    "core:window:allow-set-always-on-top",
-    "core:window:allow-is-always-on-top",
     "http:default",
     {
       "identifier": "http:allow-fetch",
@@ -34,9 +24,6 @@
         { "url": "https://*:*/**" },
         { "url": "https://**" }
       ]
-    },
-    "store:default",
-    "libmpv:default",
-    "updater:default"
+    }
   ]
 }

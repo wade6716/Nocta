@@ -19,6 +19,7 @@ import {
   SkipSegments,
   SkipSettings,
 } from '../../stores/usePlayerStore';
+import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
 import {
   fetchAndPreparePlaybackSession,
   PreparedPlaybackSession,
@@ -43,7 +44,6 @@ interface UseNextEpisodePreloaderParams {
   currentItem: EmbyItem | null;
   nextEpisode: EmbyItem | null;
   engineType: 'mpv' | 'html5';
-  currentTime: number;
   duration: number;
   paused: boolean;
   isLoadingVideo: boolean;
@@ -127,7 +127,6 @@ export function useNextEpisodePreloader({
   currentItem,
   nextEpisode,
   engineType,
-  currentTime,
   duration,
   paused,
   isLoadingVideo,
@@ -209,18 +208,50 @@ export function useNextEpisodePreloader({
     nextIntroHint?.startSec,
   ]);
 
+  const [warmupMet, setWarmupMet] = useState(false);
+  const [html5BufferMet, setHtml5BufferMet] = useState(false);
+  const minWarmupSec =
+    playerPreferences.preloadTriggerMode === 'remaining_time' ||
+    playerPreferences.preloadTriggerMode === 'progress'
+      ? 5
+      : 8;
+  const html5BufferTargetSec = Math.min(30, playerPreferences.preloadTriggerBufferSeconds);
+
   // 统计当前集有效连续播放秒数（未出首帧或缓冲卡顿时不计入稳定播放）
   useEffect(() => {
     stablePlaySecRef.current = 0;
+    setWarmupMet(false);
+    setHtml5BufferMet(false);
   }, [currentItem?.Id]);
+
+  useEffect(() => {
+    setWarmupMet(stablePlaySecRef.current >= minWarmupSec);
+    setHtml5BufferMet(stablePlaySecRef.current >= html5BufferTargetSec);
+  }, [minWarmupSec, html5BufferTargetSec]);
 
   useEffect(() => {
     if (isLoadingVideo || isBuffering || !hasFirstFrame || videoError || paused) return;
     const timer = window.setInterval(() => {
       stablePlaySecRef.current += 1;
+      if (stablePlaySecRef.current >= minWarmupSec) {
+        setWarmupMet((prev) => (prev ? prev : true));
+      }
+      if (engineType !== 'mpv' && stablePlaySecRef.current >= html5BufferTargetSec) {
+        setHtml5BufferMet((prev) => (prev ? prev : true));
+      }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [isLoadingVideo, isBuffering, hasFirstFrame, videoError, paused, currentItem?.Id]);
+  }, [
+    isLoadingVideo,
+    isBuffering,
+    hasFirstFrame,
+    videoError,
+    paused,
+    currentItem?.Id,
+    engineType,
+    minWarmupSec,
+    html5BufferTargetSec,
+  ]);
 
   // 当前集进入持续缓冲（> 2.5s）且后台仍在下载下一集时，立即中止预加载释放全部带宽
   useEffect(() => {
@@ -248,21 +279,29 @@ export function useNextEpisodePreloader({
 
   // 当播放稳定于新集后，自动释放已切集会话的内存分块（保留透明代理回源能力）
   useEffect(() => {
-    const active = activePreloadRef.current;
-    if (!active || active.released || currentItem?.Id !== active.itemId) return;
-    if (isLoadingVideo || videoError || !isTauriEnvironment()) return;
+    const checkRelease = (liveTime: number) => {
+      const active = activePreloadRef.current;
+      if (!active || active.released || currentItem?.Id !== active.itemId) return;
+      if (isLoadingVideo || videoError || !isTauriEnvironment()) return;
 
-    const elapsedWallMs = Date.now() - active.startedAt;
-    const playedAdvance = Math.max(0, currentTime - active.anchorTime);
-    const cacheReady = engineType === 'mpv' ? (telemetry.cacheDuration ?? 0) >= 10 : true;
+      const elapsedWallMs = Date.now() - active.startedAt;
+      const playedAdvance = Math.max(0, liveTime - active.anchorTime);
+      const cacheReady = engineType === 'mpv' ? (telemetry.cacheDuration ?? 0) >= 10 : true;
 
-    if ((playedAdvance >= 15 && cacheReady) || elapsedWallMs >= 25_000) {
-      active.released = true;
-      void invoke('release_active_preload_memory', { token: active.token }).catch(() => {});
-    }
+      if ((playedAdvance >= 15 && cacheReady) || elapsedWallMs >= 25_000) {
+        active.released = true;
+        void invoke('release_active_preload_memory', { token: active.token }).catch(() => {});
+      }
+    };
+
+    checkRelease(usePlaybackTimeStore.getState().currentTime);
+    return usePlaybackTimeStore.subscribe((state, prev) => {
+      if (state.currentTime !== prev.currentTime) {
+        checkRelease(state.currentTime);
+      }
+    });
   }, [
     currentItem?.Id,
-    currentTime,
     isLoadingVideo,
     videoError,
     engineType,
@@ -299,6 +338,18 @@ export function useNextEpisodePreloader({
     };
   }, []);
 
+  // 通过布尔 selector 订阅时间阈值，避免 250ms 进度更新唤醒整页重渲染
+  const remainingMet = usePlaybackTimeStore(
+    (s) =>
+      duration > 0 &&
+      duration - s.currentTime <= playerPreferences.preloadTriggerRemainingSeconds
+  );
+  const progressMet = usePlaybackTimeStore(
+    (s) =>
+      duration > 0 &&
+      (s.currentTime / duration) * 100 >= playerPreferences.preloadTriggerProgressPercent
+  );
+
   // 判断当前集是否满足配置的触发时机
   const shouldTrigger = useMemo(() => {
     if (
@@ -318,21 +369,14 @@ export function useNextEpisodePreloader({
     }
 
     const mode = playerPreferences.preloadTriggerMode;
-    const minWarmup = mode === 'remaining_time' || mode === 'progress' ? 5 : 8;
-    if (stablePlaySecRef.current < minWarmup) {
+    if (!warmupMet) {
       return false;
     }
 
     const bufferMet =
       engineType === 'mpv'
         ? (telemetry.cacheDuration ?? 0) >= playerPreferences.preloadTriggerBufferSeconds
-        : stablePlaySecRef.current >= Math.min(30, playerPreferences.preloadTriggerBufferSeconds);
-
-    const remainingMet =
-      duration > 0 && duration - currentTime <= playerPreferences.preloadTriggerRemainingSeconds;
-
-    const progressMet =
-      duration > 0 && (currentTime / duration) * 100 >= playerPreferences.preloadTriggerProgressPercent;
+        : html5BufferMet;
 
     switch (mode) {
       case 'buffer_ready':
@@ -354,13 +398,14 @@ export function useNextEpisodePreloader({
     currentItem?.Id,
     nextEpisode?.Id,
     engineType,
-    currentTime,
     duration,
+    warmupMet,
+    html5BufferMet,
+    remainingMet,
+    progressMet,
     telemetry.cacheDuration,
     playerPreferences.preloadTriggerMode,
     playerPreferences.preloadTriggerBufferSeconds,
-    playerPreferences.preloadTriggerRemainingSeconds,
-    playerPreferences.preloadTriggerProgressPercent,
   ]);
 
   // 启动下一集预加载任务

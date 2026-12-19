@@ -8,8 +8,10 @@ import {
   OSD_OVERLAY_RAW_COMMENTS_EVENT,
   OSD_OVERLAY_READY_EVENT,
   OSD_OVERLAY_SYNC_EVENT,
+  OSD_OVERLAY_TICK_EVENT,
   OsdCommand,
   OsdSyncPayload,
+  OsdTickPayload,
 } from '../osdOverlaySync';
 
 interface UseMacOsdOverlaySyncParams {
@@ -26,6 +28,7 @@ interface UseMacOsdOverlaySyncParams {
 
 /**
  * macOS 原生全屏下 `osd-overlay` 透明浮层窗口的生命周期管理与状态双向同步。
+ * 采用双通道同步：200ms 高频仅广播轻量 `osd:tick` (<300B)，完整 `osd:sync` 仅在状态变更或浮层就绪时推送。
  */
 export function useMacOsdOverlaySync({
   canUseMacOsdOverlay,
@@ -87,10 +90,15 @@ export function useMacOsdOverlaySync({
     };
   }, [canUseMacOsdOverlay]);
 
-  useEffect(() => {
-    if (!osdOverlayActive) return;
+  const lastSyncedKeyRef = useRef<string | null>(null);
 
-    const pushSync = () => {
+  useEffect(() => {
+    if (!osdOverlayActive) {
+      lastSyncedKeyRef.current = null;
+      return;
+    }
+
+    const pushFullSync = () => {
       const payload = osdSyncPayloadRef.current;
       if (!payload) return;
       void emit(OSD_OVERLAY_SYNC_EVENT, {
@@ -99,10 +107,45 @@ export function useMacOsdOverlaySync({
       });
     };
 
-    pushSync();
-    const timer = window.setInterval(pushSync, 200);
+    const pushTick = () => {
+      const payload = osdSyncPayloadRef.current;
+      if (!payload) return;
+      const t = payload.telemetry;
+      const tick: OsdTickPayload = {
+        currentTime: liveTimeRef.current ?? payload.currentTime,
+        duration: payload.duration,
+        paused: payload.paused,
+        playbackRate: payload.playbackRate,
+        networkSpeed: payload.networkSpeed,
+        speedHistory: payload.speedHistory || [],
+        isLoading: payload.isLoading,
+        isBuffering: Boolean(payload.isBuffering),
+        hasFirstFrame: payload.hasFirstFrame !== false,
+        telemetry: {
+          isSeeking: t?.isSeeking,
+          bufferedEnd: t?.bufferedEnd,
+          cacheDuration: t?.cacheDuration,
+          cacheForwardBytes: t?.cacheForwardBytes,
+          fps: t?.fps,
+          droppedFrames: t?.droppedFrames,
+          streamPos: t?.streamPos,
+          fileSize: t?.fileSize,
+          seekable: t?.seekable,
+          partiallySeekable: t?.partiallySeekable,
+          currentDemuxer: t?.currentDemuxer,
+        },
+        showSkipIntro: Boolean(payload.showSkipIntro),
+        autoNextCountdown: payload.autoNextCountdown ?? null,
+        outroToast: payload.outroToast,
+      };
+      void emit(OSD_OVERLAY_TICK_EVENT, tick);
+    };
+
+    pushFullSync();
+    lastSyncedKeyRef.current = instantSyncKey;
+    const timer = window.setInterval(pushTick, 200);
     const unlistenReady = listen(OSD_OVERLAY_READY_EVENT, () => {
-      pushSync();
+      pushFullSync();
       void emit(OSD_OVERLAY_COMMENTS_EVENT, osdCommentsRef.current);
       void emit(OSD_OVERLAY_RAW_COMMENTS_EVENT, osdRawCommentsRef.current);
     });
@@ -113,9 +156,11 @@ export function useMacOsdOverlaySync({
     };
   }, [osdOverlayActive, liveTimeRef]);
 
-  // 关键交互状态变化时零延迟即时推送（不再等 200ms 周期）
+  // 关键交互状态/元数据变化时零延迟推送完整 `osd:sync`
   useEffect(() => {
     if (!osdOverlayActive) return;
+    if (lastSyncedKeyRef.current === instantSyncKey) return;
+    lastSyncedKeyRef.current = instantSyncKey;
     const payload = osdSyncPayloadRef.current;
     if (!payload) return;
     void emit(OSD_OVERLAY_SYNC_EVENT, {

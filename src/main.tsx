@@ -1,30 +1,22 @@
-import React from 'react';
+import React, { Suspense } from 'react';
 import ReactDOM from 'react-dom/client';
 import { HashRouter } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import App from './App';
-import { OsdOverlayPage } from './pages/OsdOverlayPage';
 import './index.css';
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      refetchOnWindowFocus: false,
-      retry: 1,
-    },
-  },
-});
+const isOsdOverlay = new URLSearchParams(window.location.search).get('osd') === '1';
+const LazyApp = React.lazy(() => import('./App'));
+const LazyOsdOverlayPage = React.lazy(() => import('./pages/OsdOverlayPage'));
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
-    {new URLSearchParams(window.location.search).get('osd') === '1' ? (
-      <OsdOverlayPage />
-    ) : (
-      <QueryClientProvider client={queryClient}>
+    <Suspense fallback={null}>
+      {isOsdOverlay ? (
+        <LazyOsdOverlayPage />
+      ) : (
         <HashRouter>
-          <App />
+          <LazyApp />
         </HashRouter>
-      </QueryClientProvider>
-    )}
+      )}
+    </Suspense>
   </React.StrictMode>
 );

@@ -29,6 +29,8 @@ pub struct SystemProxyInfo {
 pub struct RuntimeServerProxyEntry {
     pub mode: String,
     pub manual_url: Option<String>,
+    #[serde(default)]
+    pub force_proxy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -713,50 +715,87 @@ fn matches_server_prefix(target: &str, prefix: &str) -> bool {
     }
 }
 
-/// 解析运行时图片/后端请求的真实代理与 User-Agent
-pub fn resolve_runtime_proxy_and_ua(target_url: &str) -> (Option<String>, String) {
-    let normalized_target = target_url.trim().to_ascii_lowercase();
-    let state = runtime_state()
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+#[derive(Debug, Clone)]
+pub struct ResolvedRuntimeProxyPolicy {
+    pub proxy_url: Option<String>,
+    pub user_agent: String,
+    pub force_proxy: bool,
+}
 
-    let ua = state
-        .server_user_agents
-        .iter()
-        .find(|(prefix, _)| matches_server_prefix(&normalized_target, prefix))
-        .map(|(_, ua)| ua.clone())
-        .unwrap_or_else(|| state.default_user_agent.clone());
-
-    let (mode, manual_url) = state
-        .server_proxies
-        .iter()
-        .find(|(prefix, _)| matches_server_prefix(&normalized_target, prefix))
-        .map(|(_, entry)| (entry.mode.as_str(), entry.manual_url.clone()))
-        .unwrap_or((state.mode.as_str(), state.manual_url.clone()));
-
-    let proxy = match mode {
+fn evaluate_proxy_mode(
+    mode: &str,
+    manual_url: Option<String>,
+    force_proxy: bool,
+    target_url: &str,
+    sys: &SystemProxyInfo,
+) -> Option<String> {
+    match mode {
         "direct" => None,
         "system" => {
-            let sys = detect_system_proxy_cached();
-            if sys.enabled && !should_bypass_proxy(target_url, &sys.bypass) {
-                sys.url
+            if sys.enabled && (force_proxy || !should_bypass_proxy(target_url, &sys.bypass)) {
+                sys.url.clone()
             } else {
                 None
             }
         }
         "manual" | "http" | "socks5" => {
-            let sys = detect_system_proxy_cached();
-            if should_bypass_proxy(target_url, &sys.bypass) {
+            if !force_proxy && should_bypass_proxy(target_url, &sys.bypass) {
                 None
             } else {
                 manual_url
             }
         }
         _ => None,
+    }
+}
+
+/// 解析运行时图片/后端请求的真实代理、User-Agent 与强制代理标志
+pub fn resolve_runtime_proxy_policy(target_url: &str) -> ResolvedRuntimeProxyPolicy {
+    let normalized_target = target_url.trim().to_ascii_lowercase();
+    let state = runtime_state()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let user_agent = state
+        .server_user_agents
+        .iter()
+        .find(|(prefix, _)| matches_server_prefix(&normalized_target, prefix))
+        .map(|(_, ua)| ua.clone())
+        .unwrap_or_else(|| state.default_user_agent.clone());
+
+    let (mode, manual_url, force_proxy) = state
+        .server_proxies
+        .iter()
+        .find(|(prefix, _)| matches_server_prefix(&normalized_target, prefix))
+        .map(|(_, entry)| {
+            (
+                entry.mode.as_str(),
+                entry.manual_url.clone(),
+                entry.force_proxy.unwrap_or(false),
+            )
+        })
+        .unwrap_or((state.mode.as_str(), state.manual_url.clone(), false));
+
+    let proxy_url = if mode == "direct" {
+        None
+    } else {
+        let sys = detect_system_proxy_cached();
+        evaluate_proxy_mode(mode, manual_url, force_proxy, target_url, &sys)
     };
 
-    (proxy, ua)
+    ResolvedRuntimeProxyPolicy {
+        proxy_url,
+        user_agent,
+        force_proxy,
+    }
+}
+
+/// 解析运行时图片/后端请求的真实代理与 User-Agent
+#[allow(dead_code)]
+pub fn resolve_runtime_proxy_and_ua(target_url: &str) -> (Option<String>, String) {
+    let policy = resolve_runtime_proxy_policy(target_url);
+    (policy.proxy_url, policy.user_agent)
 }
 
 // ================= 按需 L4 HTTP CONNECT -> SOCKS5 隧道桥 =================
@@ -1447,5 +1486,65 @@ mod tests {
             t0 + Duration::from_secs(61),
             ttl
         ));
+    }
+
+    #[test]
+    fn test_shared_http_bypass_vectors() {
+        #[derive(Deserialize)]
+        struct BypassVector {
+            name: String,
+            url: String,
+            rules: Vec<String>,
+            expected: bool,
+        }
+
+        let raw = include_str!("../../scripts/http-bypass-vectors.json");
+        let vectors: Vec<BypassVector> =
+            serde_json::from_str(raw).expect("valid shared bypass vectors json");
+        assert!(vectors.len() >= 10);
+        for vec in vectors {
+            assert_eq!(
+                should_bypass_proxy(&vec.url, &vec.rules),
+                vec.expected,
+                "vector failed: {}",
+                vec.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_evaluate_proxy_mode_respects_force_proxy() {
+        let sys = SystemProxyInfo {
+            enabled: true,
+            url: Some("http://127.0.0.1:7890".to_string()),
+            bypass: vec!["192.0.2.0/24".to_string()],
+        };
+        let target = "http://192.0.2.10:8096/emby/Items/1/Images/Primary";
+
+        assert_eq!(
+            evaluate_proxy_mode(
+                "manual",
+                Some("http://127.0.0.1:8888".to_string()),
+                false,
+                target,
+                &sys
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_proxy_mode(
+                "manual",
+                Some("http://127.0.0.1:8888".to_string()),
+                true,
+                target,
+                &sys
+            ),
+            Some("http://127.0.0.1:8888".to_string())
+        );
+        assert_eq!(evaluate_proxy_mode("system", None, false, target, &sys), None);
+        assert_eq!(
+            evaluate_proxy_mode("system", None, true, target, &sys),
+            Some("http://127.0.0.1:7890".to_string())
+        );
     }
 }

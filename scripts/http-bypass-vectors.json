@@ -1,0 +1,86 @@
+[
+  {
+    "name": "empty bypass list never bypasses RFC 5737 IP",
+    "url": "http://192.0.2.10:5005/dav/",
+    "rules": [],
+    "expected": false
+  },
+  {
+    "name": "IPv4 CIDR match",
+    "url": "http://192.0.2.10:5005/dav/",
+    "rules": ["192.0.2.0/24"],
+    "expected": true
+  },
+  {
+    "name": "IPv4 CIDR non-match",
+    "url": "http://192.0.2.10:5005/dav/",
+    "rules": ["198.51.100.0/24"],
+    "expected": false
+  },
+  {
+    "name": "IPv6 CIDR match",
+    "url": "http://[2001:db8::42]:8096/System/Info",
+    "rules": ["2001:db8::/32"],
+    "expected": true
+  },
+  {
+    "name": "IPv6 CIDR non-match",
+    "url": "http://[2001:db8:1::42]:8096/System/Info",
+    "rules": ["2001:db8:2::/48"],
+    "expected": false
+  },
+  {
+    "name": "<local> matches single-label host",
+    "url": "http://media-server:8096/emby",
+    "rules": ["<local>"],
+    "expected": true
+  },
+  {
+    "name": "<local> does not match FQDN",
+    "url": "http://media.example.com:8096/emby",
+    "rules": ["<local>"],
+    "expected": false
+  },
+  {
+    "name": "leading dot suffix matches subdomain and apex",
+    "url": "https://cdn.internal.example.com/item",
+    "rules": [".internal.example.com"],
+    "expected": true
+  },
+  {
+    "name": "glob wildcard matches subdomain",
+    "url": "https://video.corp.test/stream",
+    "rules": ["*.corp.test"],
+    "expected": true
+  },
+  {
+    "name": "explicit port rule matches only exact port",
+    "url": "http://198.51.100.5:8080/emby",
+    "rules": ["198.51.100.5:8080"],
+    "expected": true
+  },
+  {
+    "name": "explicit port rule rejects different port",
+    "url": "http://198.51.100.5:8096/emby",
+    "rules": ["198.51.100.5:8080"],
+    "expected": false
+  },
+  {
+    "name": "scheme prefix matches https only",
+    "url": "https://api.example.com/info",
+    "rules": ["https://api.example.com"],
+    "expected": true
+  },
+  {
+    "name": "scheme prefix skips mismatched scheme",
+    "url": "http://api.example.com/info",
+    "rules": ["https://api.example.com"],
+    "expected": false
+  },
+  {
+    "name": "wildcard * bypasses everything",
+    "url": "https://public.example.com/file",
+    "rules": ["*"],
+    "expected": true
+  }
+]

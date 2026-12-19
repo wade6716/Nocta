@@ -9,7 +9,7 @@ import {
   MpvObservableProperty,
 } from 'tauri-plugin-libmpv-api';
 import { UnlistenFn } from '@tauri-apps/api/event';
-import { invoke } from '@tauri-apps/api/core';
+import { proxyCommands, windowCommands } from '../bridge/tauriCommands';
 import {
   BufferConfigOptions,
   HwdecMode,
@@ -145,9 +145,7 @@ export async function resolveMpvProxyDetailed(
     if (/^socks/i.test(trimmed)) {
       if (isTauriEnvironment()) {
         try {
-          const bridgeUrl = await invoke<string>('ensure_socks5_http_bridge', {
-            socksUrl: trimmed,
-          });
+          const bridgeUrl = await proxyCommands.ensureSocks5HttpBridge(trimmed);
           return {
             mode: 'socks5_bridge',
             effectiveProxy: bridgeUrl,
@@ -905,7 +903,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
       for (let attempt = 0; attempt < 50; attempt++) {
         if (this.isDestroyed || epoch !== this.loadEpoch) return;
         try {
-          if (await invoke<boolean>('attach_mpv_window')) return;
+          if (await windowCommands.attachMpvWindow()) return;
         } catch (err) {
           console.warn('[MpvEngine Attach Window Warning]', err);
           return;
@@ -1675,7 +1673,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this.isDestroyed = true;
     this.loadEpoch++;
     if (IS_MACOS) {
-      invoke('detach_mpv_window').catch(() => {});
+      windowCommands.detachMpvWindow().catch(() => {});
     }
 
     if (this.unlisten) {

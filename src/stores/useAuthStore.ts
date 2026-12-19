@@ -1,5 +1,5 @@
+import { readStorageRaw, removeStorageKey, writeStorageRaw } from '../utils/storageAdapter';
 import { create } from 'zustand';
-import { DanmuConfig } from '../api/danmuClient';
 import { useEmbyHostsStore } from './useEmbyHostsStore';
 import {
   DEFAULT_EMBY_USER_AGENT,
@@ -131,7 +131,6 @@ export interface SavedServer {
 interface AuthState {
   servers: SavedServer[];
   currentServerId: string | null;
-  danmuConfig: DanmuConfig;
   globalProxyConfig: ProxyConfig;
   streamSpeedTestConfig: StreamSpeedTestConfig;
   imageProxyRevision: number;
@@ -165,7 +164,6 @@ interface AuthState {
       error?: string;
     }
   ) => void;
-  updateDanmuConfig: (config: Partial<DanmuConfig>) => void;
   updateGlobalProxyConfig: (config: ProxyConfig) => void;
   updateStreamSpeedTestConfig: (config: Partial<StreamSpeedTestConfig>) => void;
   getCurrentServer: () => SavedServer | null;
@@ -182,13 +180,12 @@ interface AuthState {
 
 const STORAGE_KEY = 'emby_auth_store';
 const CURRENT_SERVER_KEY = 'emby_current_server_id';
-const DANMU_STORAGE_KEY = 'emby_danmu_config';
 const GLOBAL_PROXY_KEY = 'nocta_global_proxy';
 const SPEED_TEST_CONFIG_KEY = 'nocta_stream_speed_test_config';
 
 function loadInitialServers(): SavedServer[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = readStorageRaw(STORAGE_KEY);
     const list: SavedServer[] = raw ? JSON.parse(raw) : [];
     return list
       .map((s) => reconcileServerLines(s))
@@ -200,7 +197,7 @@ function loadInitialServers(): SavedServer[] {
 
 function loadInitialCurrentServerId(servers: SavedServer[]): string | null {
   try {
-    const savedId = localStorage.getItem(CURRENT_SERVER_KEY);
+    const savedId = readStorageRaw(CURRENT_SERVER_KEY);
     if (savedId && servers.some((s) => s.id === savedId)) {
       return savedId;
     }
@@ -208,26 +205,9 @@ function loadInitialCurrentServerId(servers: SavedServer[]): string | null {
   return servers.length > 0 ? servers[0].id : null;
 }
 
-function loadInitialDanmu(): DanmuConfig {
-  try {
-    const raw = localStorage.getItem(DANMU_STORAGE_KEY);
-    return raw
-      ? JSON.parse(raw)
-      : {
-          baseUrl: 'http://127.0.0.1:9321/87654321',
-          preferredPlatform: '',
-        };
-  } catch {
-    return {
-      baseUrl: 'http://127.0.0.1:9321/87654321',
-      preferredPlatform: '',
-    };
-  }
-}
-
 function loadInitialGlobalProxy(): ProxyConfig {
   try {
-    const raw = localStorage.getItem(GLOBAL_PROXY_KEY);
+    const raw = readStorageRaw(GLOBAL_PROXY_KEY);
     return raw ? JSON.parse(raw) : { type: 'system' };
   } catch {
     return { type: 'system' };
@@ -236,7 +216,7 @@ function loadInitialGlobalProxy(): ProxyConfig {
 
 function loadInitialSpeedTestConfig(): StreamSpeedTestConfig {
   try {
-    const raw = localStorage.getItem(SPEED_TEST_CONFIG_KEY);
+    const raw = readStorageRaw(SPEED_TEST_CONFIG_KEY);
     return raw ? normalizeStreamSpeedTestConfig(JSON.parse(raw)) : { ...DEFAULT_STREAM_SPEED_TEST_CONFIG };
   } catch {
     return { ...DEFAULT_STREAM_SPEED_TEST_CONFIG };
@@ -413,7 +393,6 @@ function proxyConfigEqual(a?: ProxyConfig, b?: ProxyConfig): boolean {
 
 export const useAuthStore = create<AuthState>((set, get) => {
   const initialServers = loadInitialServers();
-  const initialDanmu = loadInitialDanmu();
   const initialGlobalProxy = loadInitialGlobalProxy();
   const initialSpeedTestConfig = loadInitialSpeedTestConfig();
   const defaultCurrentId = loadInitialCurrentServerId(initialServers);
@@ -433,7 +412,6 @@ export const useAuthStore = create<AuthState>((set, get) => {
   return {
     servers: initialServers,
     currentServerId: defaultCurrentId,
-    danmuConfig: initialDanmu,
     globalProxyConfig: initialGlobalProxy,
     streamSpeedTestConfig: initialSpeedTestConfig,
     imageProxyRevision: 1,
@@ -545,9 +523,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
             : reconciled.id;
 
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+          writeStorageRaw(STORAGE_KEY, JSON.stringify(newServers));
           if (nextCurrentId) {
-            localStorage.setItem(CURRENT_SERVER_KEY, nextCurrentId);
+            writeStorageRaw(CURRENT_SERVER_KEY, nextCurrentId);
           }
         } catch (e) {
           console.error(e);
@@ -657,7 +635,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         });
 
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+          writeStorageRaw(STORAGE_KEY, JSON.stringify(newServers));
         } catch (e) {
           console.error(e);
         }
@@ -696,11 +674,11 @@ export const useAuthStore = create<AuthState>((set, get) => {
             : state.currentServerId;
 
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+          writeStorageRaw(STORAGE_KEY, JSON.stringify(newServers));
           if (nextId) {
-            localStorage.setItem(CURRENT_SERVER_KEY, nextId);
+            writeStorageRaw(CURRENT_SERVER_KEY, nextId);
           } else {
-            localStorage.removeItem(CURRENT_SERVER_KEY);
+            removeStorageKey(CURRENT_SERVER_KEY);
           }
         } catch (e) {
           console.error(e);
@@ -729,8 +707,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
           .map((s) => (s.id === id ? { ...s, lastActive: now } : s))
           .sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
-          localStorage.setItem(CURRENT_SERVER_KEY, id);
+          writeStorageRaw(STORAGE_KEY, JSON.stringify(newServers));
+          writeStorageRaw(CURRENT_SERVER_KEY, id);
         } catch (e) {
           console.error(e);
         }
@@ -783,7 +761,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         });
 
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+          writeStorageRaw(STORAGE_KEY, JSON.stringify(newServers));
         } catch (e) {
           console.error(e);
         }
@@ -835,7 +813,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         });
 
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+          writeStorageRaw(STORAGE_KEY, JSON.stringify(newServers));
         } catch (e) {
           console.error(e);
         }
@@ -893,23 +871,11 @@ export const useAuthStore = create<AuthState>((set, get) => {
         });
 
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+          writeStorageRaw(STORAGE_KEY, JSON.stringify(newServers));
         } catch (e) {
           console.error(e);
         }
         return { servers: newServers };
-      });
-    },
-
-    updateDanmuConfig: (config) => {
-      set((state) => {
-        const newCfg = { ...state.danmuConfig, ...config };
-        try {
-          localStorage.setItem(DANMU_STORAGE_KEY, JSON.stringify(newCfg));
-        } catch (e) {
-          console.error(e);
-        }
-        return { danmuConfig: newCfg };
       });
     },
 
@@ -920,7 +886,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
           ...config,
         });
         try {
-          localStorage.setItem(SPEED_TEST_CONFIG_KEY, JSON.stringify(next));
+          writeStorageRaw(SPEED_TEST_CONFIG_KEY, JSON.stringify(next));
         } catch (e) {
           console.error(e);
         }
@@ -933,7 +899,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     updateGlobalProxyConfig: (config) => {
       set({ globalProxyConfig: config });
       try {
-        localStorage.setItem(GLOBAL_PROXY_KEY, JSON.stringify(config));
+        writeStorageRaw(GLOBAL_PROXY_KEY, JSON.stringify(config));
       } catch (e) {
         console.error(e);
       }
@@ -1002,11 +968,11 @@ export const useAuthStore = create<AuthState>((set, get) => {
         }
 
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(newServers));
+          writeStorageRaw(STORAGE_KEY, JSON.stringify(newServers));
           if (nextCurrentId) {
-            localStorage.setItem(CURRENT_SERVER_KEY, nextCurrentId);
+            writeStorageRaw(CURRENT_SERVER_KEY, nextCurrentId);
           } else {
-            localStorage.removeItem(CURRENT_SERVER_KEY);
+            removeStorageKey(CURRENT_SERVER_KEY);
           }
         } catch (e) {
           console.error(e);

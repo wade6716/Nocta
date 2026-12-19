@@ -1,3 +1,4 @@
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import { create } from 'zustand';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -32,7 +33,7 @@ export function applyThemeToDom(resolved: ResolvedTheme): void {
 
 function readInitialMode(): ThemeMode {
   try {
-    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    const raw = readStorageRaw(THEME_STORAGE_KEY);
     if (raw === 'light' || raw === 'dark' || raw === 'system') {
       return raw;
     }
@@ -45,12 +46,12 @@ function readInitialMode(): ThemeMode {
 function readInitialNativeGlass(): boolean {
   const isMac = isMacPlatform();
   try {
-    const rawV2 = localStorage.getItem(NATIVE_GLASS_STORAGE_KEY);
+    const rawV2 = readStorageRaw(NATIVE_GLASS_STORAGE_KEY);
     if (rawV2 === '1') return true;
     if (rawV2 === '0') return false;
 
     if (isMac) {
-      const legacy = localStorage.getItem(LEGACY_NATIVE_GLASS_STORAGE_KEY);
+      const legacy = readStorageRaw(LEGACY_NATIVE_GLASS_STORAGE_KEY);
       if (legacy === '0') return false;
       return true;
     }
@@ -81,7 +82,7 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
   setMode: (mode) => {
     const resolved = resolveThemeMode(mode);
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, mode);
+      writeStorageRaw(THEME_STORAGE_KEY, mode);
     } catch {
       // ignore storage errors
     }
@@ -97,8 +98,8 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
   setNativeGlass: (enabled) => {
     try {
       const value = enabled ? '1' : '0';
-      localStorage.setItem(NATIVE_GLASS_STORAGE_KEY, value);
-      localStorage.setItem(LEGACY_NATIVE_GLASS_STORAGE_KEY, value);
+      writeStorageRaw(NATIVE_GLASS_STORAGE_KEY, value);
+      writeStorageRaw(LEGACY_NATIVE_GLASS_STORAGE_KEY, value);
     } catch {
       // ignore storage errors
     }

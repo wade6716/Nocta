@@ -1,3 +1,4 @@
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import { create } from 'zustand';
 import { httpClient } from '../api/http';
 import { recordServerFailure, recordServerSuccess } from '../api/danmuServerHealth';
@@ -61,7 +62,7 @@ function loadInitialServers(): DanmuServerEntry[] {
     if (typeof window === 'undefined' || !window.localStorage) {
       return [DEFAULT_SERVER];
     }
-    const raw = localStorage.getItem(SERVERS_KEY);
+    const raw = readStorageRaw(SERVERS_KEY);
     if (raw) {
       const parsed: DanmuServerEntry[] = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
@@ -80,7 +81,7 @@ function loadInitialServers(): DanmuServerEntry[] {
     }
 
     // Try migrating legacy single danmuConfig
-    const legacyRaw = localStorage.getItem(LEGACY_KEY);
+    const legacyRaw = readStorageRaw(LEGACY_KEY);
     if (legacyRaw) {
       const leg = JSON.parse(legacyRaw);
       if (leg?.baseUrl) {
@@ -110,7 +111,7 @@ function loadInitialActiveId(servers: DanmuServerEntry[]): string {
     if (typeof window === 'undefined' || !window.localStorage) {
       return servers[0]?.id || DEFAULT_SERVER.id;
     }
-    const saved = localStorage.getItem(ACTIVE_SERVER_KEY);
+    const saved = readStorageRaw(ACTIVE_SERVER_KEY);
     if (saved && servers.some((s) => s.id === saved)) {
       return saved;
     }
@@ -124,9 +125,9 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
 
   const persist = (servers: DanmuServerEntry[], activeId?: string) => {
     try {
-      localStorage.setItem(SERVERS_KEY, JSON.stringify(servers));
+      writeStorageRaw(SERVERS_KEY, JSON.stringify(servers));
       if (activeId) {
-        localStorage.setItem(ACTIVE_SERVER_KEY, activeId);
+        writeStorageRaw(ACTIVE_SERVER_KEY, activeId);
       }
     } catch (e) {
       console.error('Failed to persist danmu store:', e);

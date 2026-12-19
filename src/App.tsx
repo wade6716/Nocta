@@ -59,7 +59,7 @@ import {
 import { isTauriEnvironment, registerHttpResponseObserver } from './api/http';
 import { type EmbyHostCategory } from './services/embyHostCollector';
 import { listen } from '@tauri-apps/api/event';
-import { invoke } from '@tauri-apps/api/core';
+import { windowCommands } from './bridge/tauriCommands';
 
 const KeepAliveTabPane: React.FC<{
   id?: string;
@@ -115,7 +115,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!isTauriEnvironment()) return;
     const mode = isPlayerPage || !nativeGlass ? 'off' : resolvedTheme;
-    invoke('set_window_glass_effect', { mode }).catch(() => {});
+    windowCommands.setWindowGlassEffect(mode).catch(() => {});
   }, [isPlayerPage, nativeGlass, resolvedTheme]);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {

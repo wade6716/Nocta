@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { emit, listen } from '@tauri-apps/api/event';
-import { invoke } from '@tauri-apps/api/core';
+import { osdOverlayCommands, systemCommands } from '../bridge/tauriCommands';
 import { AlertCircle, X } from 'lucide-react';
 import { shouldDanmakuRun } from '../player/playbackStateGuard';
 import { PlayerOsd } from '../components/player/PlayerOsd';
@@ -202,7 +202,7 @@ export const OsdOverlayPage: React.FC = () => {
 
       if (!shownRef.current) {
         shownRef.current = true;
-        invoke('show_osd_overlay').catch((err) =>
+        osdOverlayCommands.show().catch((err) =>
           console.warn('[OSD Overlay] show failed:', err)
         );
       }
@@ -607,7 +607,7 @@ export const OsdOverlayPage: React.FC = () => {
           ? {
               actionLabel: '打开目录',
               onAction: () =>
-                invoke('show_in_file_manager', { path: sync.miniHud!.subLabel! }).catch(() => {}),
+                systemCommands.showInFileManager(sync.miniHud!.subLabel!).catch(() => {}),
             }
           : {}),
       }

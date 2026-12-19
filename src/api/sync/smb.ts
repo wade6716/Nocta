@@ -1,6 +1,6 @@
 // src/api/sync/smb.ts
 
-import { invoke } from '@tauri-apps/api/core';
+import { syncCommands } from '../../bridge/tauriCommands';
 import { SyncDriverTestResult } from './webdav';
 
 export interface SmbConfig {
@@ -11,13 +11,6 @@ export interface SmbConfig {
   password?: string;
   domain?: string;
   fileName?: string; // 默认 "nocta-sync.json"
-}
-
-interface RustSmbTestResult {
-  ok: boolean;
-  file_exists: boolean;
-  latency: number;
-  error?: string;
 }
 
 export class SmbSyncDriver {
@@ -37,10 +30,7 @@ export class SmbSyncDriver {
   async testConnection(fileName?: string): Promise<SyncDriverTestResult> {
     try {
       const file = fileName || this.config.fileName || 'nocta-sync.json';
-      const res = await invoke<RustSmbTestResult>('sync_smb_test', {
-        payload: this.getPayload(),
-        fileName: file,
-      });
+      const res = await syncCommands.smbTest(this.getPayload(), file);
 
       return {
         ok: res.ok,
@@ -60,18 +50,11 @@ export class SmbSyncDriver {
 
   async download(fileName?: string): Promise<string> {
     const file = fileName || this.config.fileName || 'nocta-sync.json';
-    return await invoke<string>('sync_smb_read', {
-      payload: this.getPayload(),
-      fileName: file,
-    });
+    return await syncCommands.smbRead(this.getPayload(), file);
   }
 
   async upload(content: string, fileName?: string): Promise<void> {
     const file = fileName || this.config.fileName || 'nocta-sync.json';
-    await invoke('sync_smb_write', {
-      payload: this.getPayload(),
-      fileName: file,
-      content,
-    });
+    await syncCommands.smbWrite(this.getPayload(), file, content);
   }
 }

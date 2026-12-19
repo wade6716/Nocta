@@ -1,3 +1,4 @@
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import { create } from 'zustand';
 import {
   type CollectedHostEntry,
@@ -49,7 +50,7 @@ interface EmbyHostsState {
 
 function loadPersistedState(): PersistedEmbyHostsPayload {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = readStorageRaw(STORAGE_KEY);
     if (!raw) {
       return {
         settings: { ...DEFAULT_EMBY_HOST_COLLECTOR_SETTINGS },
@@ -99,7 +100,7 @@ function flushPendingPersist() {
 
 function writeNow(payload: PersistedEmbyHostsPayload) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    writeStorageRaw(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // 忽略存储配额异常，避免影响主播放流程
   }

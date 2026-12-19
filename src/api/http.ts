@@ -1,5 +1,5 @@
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
-import { invoke } from '@tauri-apps/api/core';
+import { proxyCommands } from '../bridge/tauriCommands.ts';
 
 export type ProxyType = 'direct' | 'system' | 'manual' | 'http' | 'socks5';
 
@@ -136,7 +136,7 @@ export async function fetchSystemProxy(forceRefresh = false): Promise<SystemProx
 
   if (isTauriEnvironment()) {
     try {
-      const res = await invoke<SystemProxyResult>('get_system_proxy');
+      const res = await proxyCommands.getSystemProxy();
       cachedSystemProxy = { time: now, result: res };
       return res;
     } catch (e) {
@@ -386,7 +386,7 @@ export function shouldBypassProxy(targetUrl?: string, bypassRules: string[] = []
 export async function syncRuntimeProxyToRust(payload: RuntimeProxySyncPayload): Promise<void> {
   if (!isTauriEnvironment()) return;
   try {
-    await invoke('sync_runtime_proxy_config', { config: payload });
+    await proxyCommands.syncRuntimeProxyConfig(payload);
   } catch (e) {
     console.warn('[Sync Runtime Proxy Error]', e);
   }

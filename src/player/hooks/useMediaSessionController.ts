@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { mediaSessionCommands } from '../../bridge/tauriCommands';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { MiniHudState } from '../../components/player/MiniActionHud';
 
@@ -99,7 +99,7 @@ export function useMediaSessionController({
     }
 
     if (isTauri) {
-      invoke('sync_media_session_metadata', {
+      mediaSessionCommands.syncMetadata({
         title: title || 'Nocta · 诺塔',
         subtitle: subtitle || null,
         durationSecs: Number.isFinite(duration) && duration > 0 ? duration : null,
@@ -125,7 +125,7 @@ export function useMediaSessionController({
       }
 
       if (isTauri) {
-        invoke('sync_media_session_playback', {
+        mediaSessionCommands.syncPlayback({
           playbackState: stateStr,
           positionSecs: stateStr === 'stopped' ? null : pos,
         }).catch(() => {});
@@ -146,11 +146,11 @@ export function useMediaSessionController({
   useEffect(() => {
     return () => {
       if (isTauri) {
-        invoke('sync_media_session_playback', {
+        mediaSessionCommands.syncPlayback({
           playbackState: 'stopped',
           positionSecs: null,
         }).catch(() => {});
-        invoke('sync_media_session_metadata', {
+        mediaSessionCommands.syncMetadata({
           title: null,
           subtitle: null,
           durationSecs: null,

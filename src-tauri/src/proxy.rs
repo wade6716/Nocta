@@ -200,14 +200,14 @@ pub fn normalize_proxy_url(raw: &str) -> Option<String> {
         return http_proxy.or(socks_proxy);
     }
 
-    if raw.starts_with("http://")
-        || raw.starts_with("https://")
-        || raw.starts_with("socks5://")
-        || raw.starts_with("socks5h://")
-    {
-        Some(raw.to_string())
-    } else if let Some(rest) = raw.strip_prefix("socks://") {
-        Some(format!("socks5://{rest}"))
+    let lower = raw.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "socks5://", "socks5h://"] {
+        if lower.starts_with(scheme) {
+            return Some(format!("{scheme}{}", &raw[scheme.len()..]));
+        }
+    }
+    if lower.starts_with("socks://") {
+        Some(format!("socks5://{}", &raw["socks://".len()..]))
     } else {
         Some(format!("http://{raw}"))
     }

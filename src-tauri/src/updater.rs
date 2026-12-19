@@ -413,8 +413,8 @@ async fn cleanup_before_install_or_restart(app: &tauri::AppHandle) {
     if let Some(overlay) = app.get_webview_window(crate::osd_overlay::OSD_OVERLAY_LABEL) {
         let _ = overlay.close();
     }
-    let _ = crate::preload::clear_all_preloads().await;
-    let _ = crate::preload::stop_stream_relay(None).await;
+    let _ = crate::stream::clear_all_preloads().await;
+    let _ = crate::stream::stop_stream_relay(None).await;
 }
 
 struct ProgressTracker {

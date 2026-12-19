@@ -230,9 +230,9 @@ pub async fn run_stream_speed_test(
     let max_duration = Duration::from_millis(duration_limit_ms);
     let max_bytes = normalize_max_bytes(request.max_bytes);
 
-    let (user_agent, header_map) = crate::preload::parse_request_headers(request.headers);
+    let (user_agent, header_map) = crate::stream::parse_request_headers(request.headers);
     let client =
-        crate::preload::build_no_redirect_http_client(request.proxy_url.as_deref(), &user_agent)?;
+        crate::stream::build_no_redirect_http_client(request.proxy_url.as_deref(), &user_agent)?;
 
     let token = Arc::new(CancelToken::new());
     {
@@ -310,7 +310,7 @@ pub async fn run_stream_speed_test(
             final_url.clone()
         };
 
-        let send_fut = crate::preload::send_with_safe_redirects_from_origin(
+        let send_fut = crate::stream::send_with_safe_redirects_from_origin(
             &client,
             clean_url.as_str(),
             req_target.as_str(),

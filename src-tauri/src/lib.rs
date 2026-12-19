@@ -2,7 +2,7 @@ mod proxy;
 mod sync;
 mod system;
 mod osd_overlay;
-mod preload;
+mod stream;
 mod speedtest;
 mod updater;
 mod image_proxy;
@@ -439,16 +439,16 @@ pub fn run() {
             system::show_in_file_manager,
             system::get_screenshot_dir,
             system::save_temp_subtitle,
-            preload::start_next_episode_preload,
-            preload::activate_preloaded_episode,
-            preload::release_active_preload_memory,
-            preload::get_preload_status,
-            preload::cancel_next_episode_preload,
-            preload::clear_all_preloads,
-            preload::diagnose_stream_url,
-            preload::start_stream_relay,
-            preload::get_stream_transfer_stats,
-            preload::stop_stream_relay,
+            stream::start_next_episode_preload,
+            stream::activate_preloaded_episode,
+            stream::release_active_preload_memory,
+            stream::get_preload_status,
+            stream::cancel_next_episode_preload,
+            stream::clear_all_preloads,
+            stream::diagnose_stream_url,
+            stream::start_stream_relay,
+            stream::get_stream_transfer_stats,
+            stream::stop_stream_relay,
             speedtest::run_stream_speed_test,
             speedtest::cancel_stream_speed_test,
             updater::get_updater_runtime_info,

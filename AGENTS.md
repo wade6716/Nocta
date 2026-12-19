@@ -45,7 +45,7 @@
 ## 二、核心架构红线与排坑指南
 
 ### 1. Emby 媒体库、搜索、多备用线路、原画直链与测速
-- **跨库穿透与多服聚合搜索 ([`embyClient.ts`](src/api/embyClient.ts) / [`SearchPage.tsx`](src/pages/SearchPage.tsx))**：
+- **跨库穿透与多服聚合搜索 ([`src/api/emby/`](src/api/emby/), barrel [`embyClient.ts`](src/api/embyClient.ts) / [`SearchPage.tsx`](src/pages/SearchPage.tsx))**：
   - 许多库被管理员「从全局搜索中排除」，搜索须经 `getCachedSearchViews`（5 分钟 TTL，取 `getUserViews().Items` 并排除 `music`/`photos`）并发带 `ParentId` 穿透检索并注入 `LibraryName`/`LibraryId`。
   - `IncludeItemTypes` 须含 `Movie,Series,Episode,Video,BoxSet`，经 `mergeMediaBySeries(items, { preferSeries: true })` 保留剧集主体；多服联合检索调用 `searchFederatedMediaItems` 流式回调 + 独立 `timeoutMs`，并用 `searchReqIdRef` 防过期竞态。
 - **跨服卡片、切服与切线同步**：
@@ -65,7 +65,7 @@
 - **流媒体真实网速测试 ([`speedtest.rs`](src-tauri/src/speedtest.rs) / [`streamSpeedTestService.ts`](src/services/streamSpeedTestService.ts) / [`useSpeedTestStore.ts`](src/stores/useSpeedTestStore.ts))**：
   - 零落盘拉取原画直链且**严禁上报观看历史**；完整遵循线路代理策略、SOCKS5H 远端 DNS 与 302 跨域鉴权剥离；采用 1 秒滑动窗口平滑突发尖峰（有效峰值门限 `>= 500ms`）；全站（含弹窗局部测速 via `registerExternalSpeedTestCanceller`）严格保持**全局单任务互斥**防抢带宽。
 - **统一 UA、会话一致与禁自动切换**：
-  - 前后端（`embyClient.ts`、[`preload.rs`](src-tauri/src/preload.rs)、[`proxy.rs`](src-tauri/src/proxy.rs)、[`speedtest.rs`](src-tauri/src/speedtest.rs)）统一默认 UA `Nocta/${APP_VERSION} (Desktop; EmbyClient)` 与 `Client="Nocta"`；`X-Emby-Authorization` 的 `Client` 与 `Version` 须与生效 UA 对齐，仅 `isTauriEnvironment()` 为 `true` 时注入 `User-Agent`。
+  - 前后端（`src/api/emby/userAgent.ts`、[`src-tauri/src/stream/`](src-tauri/src/stream/)、[`proxy.rs`](src-tauri/src/proxy.rs)、[`speedtest.rs`](src-tauri/src/speedtest.rs)）统一默认 UA `Nocta/${APP_VERSION} (Desktop; EmbyClient)` 与 `Client="Nocta"`；`X-Emby-Authorization` 的 `Client` 与 `Version` 须与生效 UA 对齐，仅 `isTauriEnvironment()` 为 `true` 时注入 `User-Agent`。
   - **严禁程序自动切换、轮询或试探其他 UA（即使播放失败/403）**；启用非默认模拟客户端 UA 前须经 [`CustomUaRiskModal.tsx`](src/components/common/CustomUaRiskModal.tsx) 强制阅读 5 秒确认（修改 UA 默认不自动换取新会话令牌）。
 
 ---
@@ -78,7 +78,7 @@
   - `X-Emby-Authorization` 含逗号，**严禁 `setProperty('http-header-fields', ...)`**，须用 `change-list clr/append`；`demuxer-max-bytes` 须传 `String(bytes)`；因 `nini22P/libmpv-wrapper` 会把所有 JSON 数字优先按 `as_f64()` 转为 `MPV_FORMAT_DOUBLE`，**`sid`/`secondary-sid`/`aid`/`osd-level` 等 Choices 整型属性严禁传 JS `number`**（必返 `-11: error accessing property`），必须传字符串（如 `'1'`、`'0'`、`'no'`、`'auto'`）。
   - 必须配置 15 秒网络超时（`network-timeout=15` 与 `rw_timeout=15000000`）；`reconnect_streamed=1` 仅用于直播流，点播流严禁附加。
   - **严禁 `file-loaded` 重复下发 `seek` 与强设 `force-seekable: 'yes'`**：起播仅靠 `loadfile` 前预设 `start`；置 `force-seekable: 'no'`、`hr-seek: 'no'`、`demuxer-mkv-probe-start-time: 'no'`、`demuxer-mkv-subtitle-preroll: 'no'`，防 302/MKV 续播废除 Range 从 byte 0 狂拖。仅在 `playback-restart` 且 `!partiallySeekable && seekable !== false && Δ>3s` 时补救 `absolute+keyframes`。
-- **首帧、测速与 MKV `Cues` 切片看门狗 ([`playbackStateGuard.ts`](src/player/playbackStateGuard.ts) / [`preload.rs`](src-tauri/src/preload.rs))**：
+- **首帧、测速与 MKV `Cues` 切片看门狗 ([`playbackStateGuard.ts`](src/player/playbackStateGuard.ts) / [`src-tauri/src/stream/`](src-tauri/src/stream/) / [`useStreamDiagnosticsAndRelay.ts`](src/player/hooks/useStreamDiagnosticsAndRelay.ts))**：
   - 仅当 `voConfigured || playbackRestart` 才退出 `isLoadingVideo`（`hasFirstFrame`）；`shouldDanmakuRun` 在加载/缓冲/`!hasFirstFrame` 时暂停弹幕，[`MpvDanmakuBridge.ts`](src/components/player/MpvDanmakuBridge.ts) 外推限 `1.5s`。
   - `cache-speed` 为 `0` 时用安全 `'int64'` 轮询 `stream-pos` 补齐网速（读取失败不得伪造 `0 KB/s`，直连寻址期展示「定位中」）；Loading 遮罩用 `z-[15]` 配合 [`PlayerOsd.tsx`](src/components/player/PlayerOsd.tsx) `disableCenterClick` 防 `z-20` 透明交互层吞掉居中按钮点击。
   - `diagnose_stream_url` 按 `SeekPosition` 校验 `Cues` 完整度与覆盖时长；无/残缺 `Cues` 且支持中段 Range 的 MKV 深度续播（`> 3min`）或播放中跳转走按需插值二分 Cluster 切片（`parse_mkv_slice_head` 必须中和旧 `SeekHead`/`Cues` 偏移），`< 30s` 退出切片重载；已开流寻址期禁止 8s 看门狗误掐断，中段不支持 Range（200）时引导从 `00:00` 播放并保留一键复制诊断日志。
@@ -124,7 +124,7 @@
 ---
 
 ### 5. 全栈网络代理、域名收集与配置同步
-- **HTTP 作用域与 TLS ([`default.json`](src-tauri/capabilities/default.json) / [`http.ts`](src/api/http.ts))**：
+- **HTTP 作用域与 TLS ([`main.json`](src-tauri/capabilities/main.json) / [`osd-overlay.json`](src-tauri/capabilities/osd-overlay.json) / [`http.ts`](src/api/http.ts))**：
   - `http:allow-fetch` 须包含显式端口通配（`http://*:*`、`http://*:*/*`、`http://*:*/**` 及对应 `https`），避开 WHATWG URLPattern 默认端口限制；`httpClient` 默认容忍自签证书并将 `socks5://` 升为 `socks5h://`。
 - **OS 跳过代理与分层路由**：
   - 前后端对齐 `shouldBypassProxy` / `should_bypass_proxy` 严格遵循系统跳过代理列表（含 CIDR/`<local>`/通配），**严禁硬编码旁路私网/局域网地址**。
@@ -167,3 +167,9 @@
 - **自动更新与双通道清单**：
   - `tauri.ci.conf.json` 默认 `"createUpdaterArtifacts": false`，校验 `TAURI_SIGNING_PRIVATE_KEY` 非空后动态开启；矩阵 `includeUpdaterJson: false`，macOS 须 `--bundles app,dmg`。
   - `finalize-release` 清理旧资产豁免 `latest.json`/`*.sig`/`*.tar.gz`，调用 [`generate-updater-manifest.mjs`](scripts/generate-updater-manifest.mjs) 与 [`generate-release-notes.mjs`](scripts/generate-release-notes.mjs) 推送清单至 `updater-manifests` 分支；`Cargo.toml` 保留 `updater-reqwest-socks` 统一 `reqwest 0.13` SOCKS 特性；发版前优先在 [`CHANGELOG.md`](CHANGELOG.md) 补中文更新亮点。
+
+### 8. 模块化架构与状态/IPC/存储护栏
+- **Tauri IPC 统一出口**：全站 Rust `#[tauri::command]` 调用统一经 [`src/bridge/tauriCommands.ts`](src/bridge/tauriCommands.ts)（按领域分组并内置 `isTauriEnv()` 守卫），严禁业务文件散落裸 `invoke(...)`。
+- **统一同步存储与浮层零写盘**：全站 `src/stores/*.ts` 统一经 [`src/utils/storageAdapter.ts`](src/utils/storageAdapter.ts) 读写（在适配器层对 `?osd=1` 浮层硬拦截一切写入/删除），[`usePlayerStore.ts`](src/stores/usePlayerStore.ts) 字典通过 `pruneRecordByTimestamp` / `pruneRecordMaxEntries` 做无墓碑容量裁剪（严禁对容量淘汰项调用 `touchConfigMapEntry`）。
+- **高频时间与播放器状态机隔离**：250ms 播放进度隔离在 [`usePlaybackTimeStore.ts`](src/stores/usePlaybackTimeStore.ts)（[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 根组件禁订 `currentTime`）；播放生命周期经 [`playbackMachine.ts`](src/player/playbackMachine.ts) 及领域 Hooks（`useStreamDiagnosticsAndRelay`、`useEpisodeNavigation`、`usePlayerKeyboardAndGestures`、`useOsdCommandRouter`）与宿主组件（`PlayerLoadingOverlay`、`PlayerPanelsHost`）编排。
+- **设置页与 Emby API 分层**：设置页已拆分为 [`src/pages/settings/`](src/pages/settings/)（`SettingsPage.tsx` 为轻量导航壳）；Emby 客户端已拆分为 [`src/api/emby/`](src/api/emby/)（`embyClient.ts` 为纯 barrel re-export）。

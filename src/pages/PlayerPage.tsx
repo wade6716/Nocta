@@ -61,7 +61,7 @@ import { PlayerLoadingOverlay } from '../components/player/PlayerLoadingOverlay'
 import { PlayerPanelsHost, type ActivePanelType } from '../components/player/PlayerPanelsHost';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { invoke } from '@tauri-apps/api/core';
+import { streamCommands, systemCommands } from '../bridge/tauriCommands';
 import { OsdSyncPayload } from '../player/osdOverlaySync';
 import {
   buildStreamUrlForEngine,
@@ -394,7 +394,7 @@ export const PlayerPage: React.FC = () => {
         deltaSeekTimerRef.current = null;
       }
       if (isTauriEnvironment()) {
-        invoke('stop_stream_relay', { token: null }).catch(() => {});
+        streamCommands.stopStreamRelay(null).catch(() => {});
       }
     };
   }, []);
@@ -1321,16 +1321,14 @@ export const PlayerPage: React.FC = () => {
           proxyOverrideRef.current,
           resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
         );
-        const report = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
-          request: {
-            url: targetStreamUrl,
-            proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
-            headers: {
-              'User-Agent': ua,
-              ...streamHeaders,
-            },
+        const report = (await streamCommands.diagnoseStreamUrl({
+          url: targetStreamUrl,
+          proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
+          headers: {
+            'User-Agent': ua,
+            ...streamHeaders,
           },
-        });
+        })) as StreamDiagnosticReport;
         if (cancelled) return;
         if (typeof report?.midRangeSupported === 'boolean') {
           setProbedMidRangeSupported(report.midRangeSupported);
@@ -2114,9 +2112,7 @@ export const PlayerPage: React.FC = () => {
             const extMatch = candidateUrl.match(/\.([a-z0-9]{2,5})(?:[?#]|$)/i);
             const ext = extMatch ? extMatch[1].toLowerCase() : fallbackExt;
             const fileName = `sub_${activeItemId}_${activeMediaSourceId}_${track.originalIndex}.${ext}`;
-            const localPath = await invoke<string>('save_temp_subtitle', bytes, {
-              headers: { 'x-subtitle-filename': fileName },
-            });
+            const localPath = await systemCommands.saveTempSubtitle(bytes, fileName);
             if (reqId !== subtitleSelectSeqRef.current || engineRef.current !== engine) return;
 
             await engine.selectSubtitleTrack(localPath);
@@ -2220,7 +2216,7 @@ export const PlayerPage: React.FC = () => {
       return;
     }
     try {
-      const dir = isTauriEnvironment() ? await invoke<string>('get_screenshot_dir') : '';
+      const dir = isTauriEnvironment() ? await systemCommands.getScreenshotDir() : '';
       await engineRef.current.takeScreenshot(dir, 'subtitles');
       showMiniHud(
         {
@@ -2228,7 +2224,7 @@ export const PlayerPage: React.FC = () => {
           label: '截图已保存',
           subLabel: dir || undefined,
           actionLabel: dir ? '打开目录' : undefined,
-          onAction: dir ? () => invoke('show_in_file_manager', { path: dir }).catch(() => {}) : undefined,
+          onAction: dir ? () => systemCommands.showInFileManager(dir).catch(() => {}) : undefined,
         },
         3500
       );

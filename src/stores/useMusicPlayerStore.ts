@@ -1,3 +1,4 @@
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import { create } from 'zustand';
 import { EmbyItem } from '../api/embyClient';
 
@@ -25,7 +26,7 @@ const PREFS_STORAGE_KEY = 'nocta_music_prefs_v1';
 
 function loadPrefs(): PersistedMusicPrefs {
   try {
-    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    const raw = readStorageRaw(PREFS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
@@ -55,7 +56,7 @@ function loadPrefs(): PersistedMusicPrefs {
 
 function savePrefs(prefs: PersistedMusicPrefs) {
   try {
-    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    writeStorageRaw(PREFS_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // ignore storage errors
   }

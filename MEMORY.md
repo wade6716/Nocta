@@ -660,4 +660,20 @@ pnpm tauri build
   - 在 `verify-mpv` 与 `Bundle Self-Contained libmpv & MoltenVK for macOS` 接入 `lipo -archs` 强制架构校验；修复了原 `rm -f src-tauri/lib/libmpv*.dylib` 通配符误删 `libmpv-wrapper.dylib` 并污染 `v1` macOS 缓存的历史缺陷（改为精确删 `libmpv.dylib` 与 `libmpv.2.dylib` 并将 macOS `mpv_cache_version` 升为 `v2`）；针对 Homebrew 拒绝 Rosetta 安装 Intel 版的问题，新增按需前哨任务 `prepare-macos-x64-mpv`——仅当 `main` 上缺失 `mpv-bundle-v2-macos-x86_64-*` 时才拉起 `macos-15-intel` 预打包 `x86_64` 动态库，常规构建 0 秒跳过，全程在 `macos-15` 完成交叉编译。
 - **发版升级**：同步更新 [`package.json`](file:///d:/wade/code/emby-tauri-player/package.json) 至 `0.1.0-alpha.15`，推送 `main` 后由工作流在热缓存上下文自动触发构建与发布。
 
+## 36. 全项目三阶段架构重构 (PR #12 ~ Phase 3)
 
+- **Phase 1（性能、依赖、代理与权限收敛）**：
+  - 移除未使用依赖 `@tanstack/react-query`、`@tauri-apps/plugin-store`、`tauri-plugin-store`；`tauri/devtools` 转为可选 feature。
+  - 拆分高频播放进度至 [`usePlaybackTimeStore.ts`](src/stores/usePlaybackTimeStore.ts)，macOS OSD 浮层升级 `osd:tick` + `osd:sync` 双通道；`App.tsx` 与 `main.tsx` 按需懒加载次级路由与浮层分包。
+  - 修复 `image_proxy.rs` / `proxy.rs` / `http.ts` 的 `forceProxy` 强制代理与 `socks5h://` 规范化，抽取跨语言共享测试向量 [`scripts/http-bypass-vectors.json`](scripts/http-bypass-vectors.json)；权限清单拆分为 [`main.json`](src-tauri/capabilities/main.json) 与最小权限 [`osd-overlay.json`](src-tauri/capabilities/osd-overlay.json)。
+- **Phase 2A（前端大文件模块化）**：
+  - [`SettingsPage.tsx`](src/pages/SettingsPage.tsx) 拆分为 [`src/pages/settings/`](src/pages/settings/) 8 个独立 Tab 组件（轻量壳 134 行）。
+  - [`embyClient.ts`](src/api/embyClient.ts) 拆分为 [`src/api/emby/`](src/api/emby/) 8 个无环子模块，`embyClient.ts` 保留为纯 barrel re-export。
+- **Phase 2B（Rust `preload.rs` 模块化与连接池复用）**：
+  - 删除 4,050 行单体 `src-tauri/src/preload.rs`，拆分为 [`src-tauri/src/stream/`](src-tauri/src/stream/) 8 个子模块；在 `http_client.rs` 建立有界 `NO_REDIRECT_CLIENTS` 连接池（上限 16）供 `stream` 与 `speedtest.rs` 复用，并修复 `normalize_proxy_url` 大小写敏感协议头缺陷。
+- **Phase 2C（`PlayerPage` 显式状态机与 Hooks 解耦）**：
+  - 引入纯函数有限状态机 [`playbackMachine.ts`](src/player/playbackMachine.ts) 与单测 [`scripts/playback-machine.test.mjs`](scripts/playback-machine.test.mjs)。
+  - 提取 `useStreamDiagnosticsAndRelay`、`useEpisodeNavigation`、`usePlayerKeyboardAndGestures`、`useOsdCommandRouter`、`PlayerLoadingOverlay`、`PlayerPanelsHost`，将 [`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 从 5,527 行收敛至 3,173 行且根组件零 `currentTime` 订阅。
+- **Phase 3（Typed IPC Bridge、统一 Storage 治理与 Store 清理）**：
+  - 建立集中式强类型 IPC 桥 [`src/bridge/tauriCommands.ts`](src/bridge/tauriCommands.ts)，封装全部 34 个 Rust `#[tauri::command]` 并替换全仓 14 个前端文件的所有裸 `invoke(...)`。
+  - 建立统一同步存储适配器 [`src/utils/storageAdapter.ts`](src/utils/storageAdapter.ts) 与单测 [`scripts/storage-adapter.test.mjs`](scripts/storage-adapter.test.mjs)，在适配器层硬拦截 `?osd=1` 写盘并提供无墓碑字典容量裁剪（`PLAYER_DICTIONARY_CAPS`）；全站 10 个 Store 完成迁移，移除 `useAuthStore.ts` 中废弃死状态 `danmuConfig` / `updateDanmuConfig`。

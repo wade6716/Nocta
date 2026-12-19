@@ -1,5 +1,5 @@
 import { MutableRefObject, useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { osdOverlayCommands } from '../../bridge/tauriCommands';
 import { emit, listen } from '@tauri-apps/api/event';
 import { FormattedDanmakuItem, RawDanmuComment } from '../../api/danmuClient';
 import {
@@ -61,10 +61,10 @@ export function useMacOsdOverlaySync({
 
     let cancelled = false;
     if (isFullscreen && !videoError) {
-      invoke('open_osd_overlay')
+      osdOverlayCommands.open()
         .then(() => {
           if (cancelled) {
-            invoke('close_osd_overlay').catch(() => {});
+            osdOverlayCommands.close().catch(() => {});
             return;
           }
           setOsdOverlayActive(true);
@@ -74,7 +74,7 @@ export function useMacOsdOverlaySync({
           setOsdOverlayActive(false);
         });
     } else {
-      invoke('close_osd_overlay').catch(() => {});
+      osdOverlayCommands.close().catch(() => {});
       setOsdOverlayActive(false);
     }
 
@@ -86,7 +86,7 @@ export function useMacOsdOverlaySync({
   useEffect(() => {
     if (!canUseMacOsdOverlay) return;
     return () => {
-      invoke('close_osd_overlay').catch(() => {});
+      osdOverlayCommands.close().catch(() => {});
     };
   }, [canUseMacOsdOverlay]);
 

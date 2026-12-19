@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { streamCommands } from '../../bridge/tauriCommands';
 import {
   buildEmbyStreamHeaders,
   EmbyItem,
@@ -271,7 +271,7 @@ export function useNextEpisodePreloader({
       preparedRef.current = null;
       requestSeqRef.current += 1;
       setPreloadStatus(null);
-      void invoke('cancel_next_episode_preload', { token }).catch(() => {});
+      void streamCommands.cancelNextEpisodePreload(token).catch(() => {});
     }, 2500);
 
     return () => window.clearTimeout(timer);
@@ -290,7 +290,7 @@ export function useNextEpisodePreloader({
 
       if ((playedAdvance >= 15 && cacheReady) || elapsedWallMs >= 25_000) {
         active.released = true;
-        void invoke('release_active_preload_memory', { token: active.token }).catch(() => {});
+        void streamCommands.releaseActivePreloadMemory(active.token).catch(() => {});
       }
     };
 
@@ -321,7 +321,7 @@ export function useNextEpisodePreloader({
       requestSeqRef.current += 1;
       setPreloadStatus(null);
       if (isTauriEnvironment()) {
-        void invoke('cancel_next_episode_preload', { token: prevToken ?? null }).catch(() => {});
+        void streamCommands.cancelNextEpisodePreload(prevToken ?? null).catch(() => {});
       }
     }
   }, [configKey]);
@@ -333,7 +333,7 @@ export function useNextEpisodePreloader({
       preparedRef.current = null;
       activePreloadRef.current = null;
       if (isTauriEnvironment()) {
-        void invoke('clear_all_preloads').catch(() => {});
+        void streamCommands.clearAllPreloads().catch(() => {});
       }
     };
   }, []);
@@ -447,8 +447,7 @@ export function useNextEpisodePreloader({
         );
         if (seq !== requestSeqRef.current) return;
 
-        const initialDto = await invoke<NextEpisodePreloadStatus>('start_next_episode_preload', {
-          request: {
+        const initialDto = (await streamCommands.startNextEpisodePreload({
             itemId: session.item.Id,
             itemName: session.item.Name,
             episodeNumber: session.item.IndexNumber,
@@ -466,11 +465,10 @@ export function useNextEpisodePreloader({
                 serverUrl: currentServer.url,
               }),
             },
-          },
-        });
+        })) as NextEpisodePreloadStatus;
 
         if (seq !== requestSeqRef.current) {
-          void invoke('cancel_next_episode_preload', { token: initialDto.token }).catch(() => {});
+          void streamCommands.cancelNextEpisodePreload(initialDto.token).catch(() => {});
           return;
         }
 
@@ -506,9 +504,7 @@ export function useNextEpisodePreloader({
     }
 
     const timer = window.setInterval(() => {
-      void invoke<NextEpisodePreloadStatus | null>('get_preload_status', {
-        token: activeToken,
-      })
+      void streamCommands.getPreloadStatus(activeToken)
         .then((dto) => {
           if (dto && preparedRef.current?.token === activeToken) {
             setPreloadStatus(dto);
@@ -538,18 +534,12 @@ export function useNextEpisodePreloader({
       }
 
       if (!prepared || prepared.itemId !== targetItemId) {
-        await invoke('cancel_next_episode_preload', { token: null }).catch(() => {});
+        await streamCommands.cancelNextEpisodePreload(null).catch(() => {});
         return null;
       }
 
       try {
-        const activated = await invoke<ActivatedPreloadDto | null>(
-          'activate_preloaded_episode',
-          {
-            token: prepared.token,
-            itemId: targetItemId,
-          }
-        );
+        const activated = await streamCommands.activatePreloadedEpisode(prepared.token, targetItemId);
 
         if (!activated) {
           return null;
@@ -583,7 +573,7 @@ export function useNextEpisodePreloader({
     if (active && !active.released) {
       active.released = true;
       if (isTauriEnvironment()) {
-        void invoke('release_active_preload_memory', { token: active.token }).catch(() => {});
+        void streamCommands.releaseActivePreloadMemory(active.token).catch(() => {});
       }
     }
   }, []);

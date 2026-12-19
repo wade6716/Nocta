@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type React from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { streamCommands } from '../../bridge/tauriCommands';
 import {
   buildEmbyStreamHeaders,
   formatFileSize,
@@ -288,7 +288,7 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
   const stopActiveRelay = useCallback(() => {
     relayStartReqIdRef.current += 1;
     if (isTauriEnvironment() && activeRelayTokenRef.current) {
-      invoke('stop_stream_relay', { token: activeRelayTokenRef.current }).catch(() => {});
+      streamCommands.stopStreamRelay(activeRelayTokenRef.current).catch(() => {});
       activeRelayTokenRef.current = null;
     }
     transferSampleRef.current = null;
@@ -410,13 +410,7 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
         proxyOverrideRef.current,
         resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
       );
-      const started = await invoke<{
-        token: string;
-        localUrl: string;
-        sliced?: boolean;
-        sliceStartSec?: number | null;
-      }>('start_stream_relay', {
-        request: {
+      const started = await streamCommands.startStreamRelay({
           url: target,
           proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
           headers: {
@@ -425,7 +419,6 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
           },
           sliceTargetSec: opts?.sliceTargetSec ?? null,
           durationSec: effectiveDuration > 0 ? effectiveDuration : null,
-        },
       });
 
       if (
@@ -433,18 +426,18 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
         reqId !== relayStartReqIdRef.current ||
         (!opts?.allowAfterFirstFrame && hasFirstFrameRef.current)
       ) {
-        invoke('stop_stream_relay', { token: started.token }).catch(() => {});
+        streamCommands.stopStreamRelay(started.token).catch(() => {});
         return false;
       }
 
       if (opts?.requireSlice && !started.sliced) {
-        invoke('stop_stream_relay', { token: started.token }).catch(() => {});
+        streamCommands.stopStreamRelay(started.token).catch(() => {});
         return false;
       }
 
       const prevToken = activeRelayTokenRef.current;
       if (prevToken && prevToken !== started.token) {
-        invoke('stop_stream_relay', { token: prevToken }).catch(() => {});
+        streamCommands.stopStreamRelay(prevToken).catch(() => {});
       }
 
       activeRelayTokenRef.current = started.token;
@@ -580,16 +573,14 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
           proxyOverrideRef.current,
           resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
         );
-        const report = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
-          request: {
-            url: target,
-            proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
-            headers: {
-              'User-Agent': ua,
-              ...streamHeaders,
-            },
+        const report = (await streamCommands.diagnoseStreamUrl({
+          url: target,
+          proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
+          headers: {
+            'User-Agent': ua,
+            ...streamHeaders,
           },
-        });
+        })) as StreamDiagnosticReport;
         if (reqId !== diagReqIdRef.current) return;
         if (typeof report.midRangeSupported === 'boolean') {
           setProbedMidRangeSupported(report.midRangeSupported);
@@ -639,16 +630,14 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
               proxyOverrideRef.current,
               resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
             );
-            const altReport = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
-              request: {
-                url: candidateUrl,
-                proxyUrl: (candidateProxy.rustProxy ?? candidateProxy.effectiveProxy) || null,
-                headers: {
-                  'User-Agent': ua,
-                  ...streamHeaders,
-                },
+            const altReport = (await streamCommands.diagnoseStreamUrl({
+              url: candidateUrl,
+              proxyUrl: (candidateProxy.rustProxy ?? candidateProxy.effectiveProxy) || null,
+              headers: {
+                'User-Agent': ua,
+                ...streamHeaders,
               },
-            });
+            })) as StreamDiagnosticReport;
             if (reqId !== diagReqIdRef.current) return;
 
             if (altReport.reachable) {
@@ -728,9 +717,7 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
     const poll = async () => {
       if (cancelled) return;
       try {
-        const stats = await invoke<StreamTransferStats | null>('get_stream_transfer_stats', {
-          token: localToken,
-        });
+        const stats = await streamCommands.getStreamTransferStats(localToken);
         if (cancelled || !stats) return;
         setTransferStats(stats);
         const now = Date.now();
@@ -809,16 +796,14 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
             proxyOverrideRef.current,
             resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
           );
-          const probed = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
-            request: {
-              url: target,
-              proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
-              headers: {
-                'User-Agent': ua,
-                ...streamHeaders,
-              },
+          const probed = (await streamCommands.diagnoseStreamUrl({
+            url: target,
+            proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
+            headers: {
+              'User-Agent': ua,
+              ...streamHeaders,
             },
-          });
+          })) as StreamDiagnosticReport;
           if (cancelled || reqId !== diagReqIdRef.current || hasFirstFrameRef.current) return;
           report = probed;
           if (typeof probed.midRangeSupported === 'boolean') {

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import { invoke } from '@tauri-apps/api/core';
+import { mediaSessionCommands } from '../bridge/tauriCommands';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { useMusicPlayerStore } from '../stores/useMusicPlayerStore';
 import { usePlayerStore } from '../stores/usePlayerStore';
@@ -255,7 +255,7 @@ export const MusicAudioController: React.FC = () => {
     }
 
     if (isTauri) {
-      invoke('sync_media_session_metadata', {
+      mediaSessionCommands.syncMetadata({
         title,
         subtitle: artist,
         durationSecs: Number.isFinite(duration) && duration > 0 ? duration : null,
@@ -277,7 +277,7 @@ export const MusicAudioController: React.FC = () => {
         }
       }
       if (isTauri) {
-        invoke('sync_media_session_playback', {
+        mediaSessionCommands.syncPlayback({
           playbackState: stateStr,
           positionSecs: pos,
         }).catch(() => {});

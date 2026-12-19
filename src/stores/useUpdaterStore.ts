@@ -1,5 +1,6 @@
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import { create } from 'zustand';
-import { invoke } from '@tauri-apps/api/core';
+import { updaterCommands } from '../bridge/tauriCommands';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import {
   getGlobalProxyConfig,
@@ -108,7 +109,7 @@ function getDefaultPreferences(): UpdaterPreferences {
 function loadPreferences(): UpdaterPreferences {
   const defaults = getDefaultPreferences();
   try {
-    const raw = localStorage.getItem(UPDATER_PREFS_KEY);
+    const raw = readStorageRaw(UPDATER_PREFS_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
     return {
@@ -137,7 +138,7 @@ function loadPreferences(): UpdaterPreferences {
 
 function savePreferences(prefs: UpdaterPreferences) {
   try {
-    localStorage.setItem(UPDATER_PREFS_KEY, JSON.stringify(prefs));
+    writeStorageRaw(UPDATER_PREFS_KEY, JSON.stringify(prefs));
   } catch (e) {
     console.warn('[Nocta Updater] 保存更新偏好失败:', e);
   }
@@ -234,7 +235,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
   initRuntimeInfo: async () => {
     if (!isTauriEnvironment()) return;
     try {
-      const info = await invoke<RustUpdaterRuntimeInfo>('get_updater_runtime_info');
+      const info = await updaterCommands.getRuntimeInfo();
       set({
         runtimeVersion: info.version || APP_VERSION,
         platformTarget: info.target || '',
@@ -275,12 +276,10 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       const { channel, mirrorPrefix, ignoredVersion } = get();
       const proxyUrl = await resolveUpdaterProxy(mirrorPrefix);
 
-      const res = await invoke<RustUpdateCheckResult>('check_app_update', {
-        options: {
-          channel,
-          proxyUrl: proxyUrl || null,
-          mirrorPrefix: mirrorPrefix.trim() || null,
-        },
+      const res = await updaterCommands.checkAppUpdate({
+        channel,
+        proxyUrl: proxyUrl || null,
+        mirrorPrefix: mirrorPrefix.trim() || null,
       });
 
       const checkedAt = Date.now();
@@ -357,12 +356,10 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       if (currentStatus === 'error' || !get().updateInfo) {
         const { channel, mirrorPrefix } = get();
         const proxyUrl = await resolveUpdaterProxy(mirrorPrefix);
-        const recheck = await invoke<RustUpdateCheckResult>('check_app_update', {
-          options: {
-            channel,
-            proxyUrl: proxyUrl || null,
-            mirrorPrefix: mirrorPrefix.trim() || null,
-          },
+        const recheck = await updaterCommands.checkAppUpdate({
+          channel,
+          proxyUrl: proxyUrl || null,
+          mirrorPrefix: mirrorPrefix.trim() || null,
         });
         if (!recheck.available || !recheck.version) {
           set({
@@ -406,7 +403,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
         },
       });
 
-      const res = await invoke<RustInstallUpdateResult>('download_and_install_update');
+      const res = await updaterCommands.downloadAndInstallUpdate();
       set({
         status: res.requiresRestart ? 'ready_to_restart' : 'idle',
         progress: {
@@ -433,7 +430,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
   relaunchToApply: async () => {
     if (!isTauriEnvironment()) return;
     try {
-      await invoke('relaunch_app');
+      await updaterCommands.relaunchApp();
     } catch (err: any) {
       const msg = err?.message || (typeof err === 'string' ? err : '重启应用失败');
       set({ status: 'error', error: msg });

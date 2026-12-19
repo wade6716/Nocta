@@ -7,7 +7,7 @@ import { useMediaStore } from '../stores/useMediaStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
 import { usePlaybackSyncStore } from '../stores/usePlaybackSyncStore';
 import { isTauriEnvironment } from '../api/http';
-import { invoke } from '@tauri-apps/api/core';
+import { systemCommands } from '../bridge/tauriCommands';
 import { encryptData, decryptData } from '../utils/crypto';
 import {
   getMapEntryTimestampsSnapshot,
@@ -382,16 +382,7 @@ export async function downloadBackupFile(
 
   if (isTauriEnvironment()) {
     try {
-      const res = await invoke<{
-        success: boolean;
-        file_path: string;
-        file_name: string;
-        directory: string;
-      }>('save_backup_file', {
-        content: jsonStr,
-        filename: defaultName,
-        reveal: true,
-      });
+      const res = await systemCommands.saveBackupFile(jsonStr, defaultName, true);
 
       return {
         success: true,
@@ -429,7 +420,7 @@ export async function downloadBackupFile(
 export async function revealBackupInFileManager(filePath: string): Promise<void> {
   if (isTauriEnvironment() && filePath) {
     try {
-      await invoke('show_in_file_manager', { path: filePath });
+      await systemCommands.showInFileManager(filePath);
     } catch (err) {
       console.warn('[revealBackupInFileManager] failed:', err);
     }

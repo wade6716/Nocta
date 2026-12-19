@@ -1,3 +1,4 @@
+import { readStorageRaw, removeStorageKey, writeStorageRaw } from '../utils/storageAdapter';
 import { create } from 'zustand';
 import { EmbyItem, EmbyMediaSource, FederatedHistoryServerStat, ViewCounts } from '../api/embyClient';
 import { clearAllPageCaches } from '../services/pageCache';
@@ -86,7 +87,7 @@ function compactHistoryItemForCache(item: EmbyItem): EmbyItem {
 
 function loadPersistedContinueWatchingCache(): ContinueWatchingCacheData | null {
   try {
-    const raw = localStorage.getItem(CONTINUE_WATCHING_CACHE_KEY);
+    const raw = readStorageRaw(CONTINUE_WATCHING_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (
@@ -118,7 +119,7 @@ function loadPersistedContinueWatchingCache(): ContinueWatchingCacheData | null 
 function persistContinueWatchingCache(cache: ContinueWatchingCacheData | null): void {
   try {
     if (!cache) {
-      localStorage.removeItem(CONTINUE_WATCHING_CACHE_KEY);
+      removeStorageKey(CONTINUE_WATCHING_CACHE_KEY);
       return;
     }
     const payload = {
@@ -128,7 +129,7 @@ function persistContinueWatchingCache(cache: ContinueWatchingCacheData | null): 
       stats: cache.stats,
       fetchedAt: cache.fetchedAt,
     };
-    localStorage.setItem(CONTINUE_WATCHING_CACHE_KEY, JSON.stringify(payload));
+    writeStorageRaw(CONTINUE_WATCHING_CACHE_KEY, JSON.stringify(payload));
   } catch {
     // ignore storage quota errors
   }

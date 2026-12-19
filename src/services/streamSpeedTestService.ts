@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { speedtestCommands } from '../bridge/tauriCommands';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import {
   EmbyItem,
@@ -91,7 +91,7 @@ export async function cancelStreamSpeedTestById(testId: string): Promise<void> {
   }
   if (isTauriEnvironment()) {
     try {
-      await invoke('cancel_stream_speed_test', { testId });
+      await speedtestCommands.cancel(testId);
     } catch {
       // ignore if already finished
     }
@@ -625,15 +625,13 @@ export async function runStreamSpeedTestForLine(
       };
     }
 
-    const res = await invoke<RustStreamSpeedTestResult>('run_stream_speed_test', {
-      request: {
-        testId,
-        url: streamUrl,
-        proxyUrl: (proxyInfo.rustProxy ?? proxyInfo.effectiveProxy) || null,
-        headers: fullHeaders,
-        maxDurationMs: durationLimitMs,
-        maxBytes,
-      },
+    const res = await speedtestCommands.run({
+      testId,
+      url: streamUrl,
+      proxyUrl: (proxyInfo.rustProxy ?? proxyInfo.effectiveProxy) || null,
+      headers: fullHeaders,
+      maxDurationMs: durationLimitMs,
+      maxBytes,
     });
 
     return {

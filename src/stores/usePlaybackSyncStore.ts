@@ -1,3 +1,4 @@
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 // src/stores/usePlaybackSyncStore.ts
 // 本地通用观影进度账本与同步配置 Store（零循环依赖：不导入 useAuthStore；严格拦截 ?osd=1 浮层写盘）
 
@@ -64,8 +65,8 @@ function loadInitialSettings(): PlaybackSyncSettings {
   }
   try {
     const raw =
-      window.localStorage.getItem(SETTINGS_STORAGE_KEY) ??
-      window.localStorage.getItem(LEGACY_SETTINGS_KEY);
+      readStorageRaw(SETTINGS_STORAGE_KEY) ??
+      readStorageRaw(LEGACY_SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_PLAYBACK_SYNC_SETTINGS };
     return normalizePlaybackSyncSettings(JSON.parse(raw));
   } catch {
@@ -76,7 +77,7 @@ function loadInitialSettings(): PlaybackSyncSettings {
 function loadInitialRecords(): Record<string, CanonicalWatchRecord> {
   if (!hasLocalStorage()) return {};
   try {
-    const raw = window.localStorage.getItem(LEDGER_STORAGE_KEY);
+    const raw = readStorageRaw(LEDGER_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return {};
@@ -96,7 +97,7 @@ function loadInitialRecords(): Record<string, CanonicalWatchRecord> {
 function persistSettings(settings: PlaybackSyncSettings): void {
   if (!hasLocalStorage() || isOsdOverlayWindow()) return;
   try {
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    writeStorageRaw(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   } catch (e) {
     console.warn('[usePlaybackSyncStore] 写入设置失败:', e);
   }
@@ -105,7 +106,7 @@ function persistSettings(settings: PlaybackSyncSettings): void {
 function persistRecordsImmediate(records: Record<string, CanonicalWatchRecord>): void {
   if (!hasLocalStorage() || isOsdOverlayWindow()) return;
   try {
-    window.localStorage.setItem(LEDGER_STORAGE_KEY, JSON.stringify(records));
+    writeStorageRaw(LEDGER_STORAGE_KEY, JSON.stringify(records));
   } catch (e) {
     console.warn('[usePlaybackSyncStore] 写入观影进度账本失败:', e);
   }

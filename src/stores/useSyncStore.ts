@@ -1,3 +1,4 @@
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 // src/stores/useSyncStore.ts
 
 import { create } from 'zustand';
@@ -110,7 +111,7 @@ const DEFAULT_SMB: SmbConfig = {
 
 function loadInitialSyncState() {
   try {
-    const raw = localStorage.getItem(SYNC_CONFIG_KEY);
+    const raw = readStorageRaw(SYNC_CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       const autoSyncOnStartup = parsed.autoSyncOnStartup ?? false;
@@ -162,7 +163,7 @@ function persistSyncState(state: Partial<SyncState>) {
       lastSyncStatus: state.lastSyncStatus,
       lastSyncMessage: state.lastSyncMessage,
     };
-    localStorage.setItem(SYNC_CONFIG_KEY, JSON.stringify(payload));
+    writeStorageRaw(SYNC_CONFIG_KEY, JSON.stringify(payload));
   } catch (e) {
     console.error('Failed to persist sync state:', e);
   }

@@ -74,11 +74,11 @@ test('all non-player bare dark hex backgrounds are mapped in src/index.css light
 
   // Intentional dark-only surfaces (light ink accent #1D1D1F or elements inside .preserve-dark)
   const allowedIntentional = new Map([
-    ['bg-[#1D1D1F]', new Set(['src/components/layout/ServerSwitcherDropdown.tsx', 'src/pages/SettingsPage.tsx'])],
+    ['bg-[#1D1D1F]', new Set(['src/components/layout/ServerSwitcherDropdown.tsx', 'src/pages/settings/AppearanceTab.tsx'])],
     ['bg-[#1D1D1F]/10', new Set(['src/pages/DetailPage.tsx'])],
     ['bg-[#0A0A0C]', new Set(['src/pages/DetailPage.tsx'])],
     ['bg-[#1C1C1E]', new Set(['src/pages/DetailPage.tsx'])],
-    ['bg-[#1C1C1E]/95', new Set(['src/pages/SettingsPage.tsx'])],
+    ['bg-[#1C1C1E]/95', new Set(['src/pages/settings/AppearanceTab.tsx'])],
     ['bg-[#181E30]', new Set(['src/pages/music/MusicHomePage.tsx'])],
     ['bg-[#121215]', new Set(['src/components/common/Skeletons.tsx'])],
     ['bg-[#0A0A0C]/[0.84]', new Set(['src/components/layout/TitleBar.tsx'])],

@@ -1,18 +1,5 @@
-import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useReducer, useRef, useState, useCallback, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import {
-  AlertCircle,
-  X,
-  ArrowLeft,
-  RefreshCw,
-  AlertTriangle,
-  Zap,
-  Globe,
-  Wifi,
-  Copy,
-  Check,
-  ChevronDown,
-} from 'lucide-react';
 import { getServerLibraryProxyConfig, useAuthStore } from '../stores/useAuthStore';
 import { resolveServerPlaybackProxyOptions } from '../utils/serverLines';
 import { usePlayerStore } from '../stores/usePlayerStore';
@@ -29,37 +16,29 @@ import {
   ticksToSeconds,
   getItemDetail,
   getPlaybackInfo,
-  getSeriesSeasons,
-  getSeriesEpisodes,
   mapStreamTracks,
   resolveItemBackdropUrl,
-  stripImageFormatWebp,
   buildEmbyStreamHeaders,
   resolveEmbyUserAgent,
-  resolveEmbyClientName,
-  isCustomClientUserAgent,
-  resolveEmbyFallbackStreamCandidates,
-  EMBY_USER_AGENT_PRESETS,
-  DEFAULT_EMBY_USER_AGENT,
-  formatFileSize,
 } from '../api/embyClient';
 import { resolveMpvProxyDetailed } from '../player/MpvPlayerEngine';
 import {
   computeNextDeltaSeekState,
   createInitialDeltaSeekState,
-  decideMidSeekRecoveryAction,
-  decideStallRecoveryAction,
   DeltaSeekSessionState,
   MkvCuesStatus,
   shouldDanmakuRun,
   shouldProactivelySliceOnSeek,
 } from '../player/playbackStateGuard';
 import {
+  INITIAL_PLAYBACK_MACHINE_STATE,
+  playbackMachineReducer,
+} from '../player/playbackMachine';
+import {
   IPlayerEngine,
   PlayerTelemetry,
   ResolvedStreamProxyInfo,
   StreamProxyOverride,
-  VideoAspectPreset,
 } from '../player/types';
 import { PlayerEngineFactory } from '../player/PlayerEngineFactory';
 import { httpClient, isTauriEnvironment } from '../api/http';
@@ -74,42 +53,35 @@ import {
 } from '../player/subtitleTrackUtils';
 import { MpvDanmakuBridge } from '../components/player/MpvDanmakuBridge';
 import { DanmakuLayer } from '../components/player/DanmakuLayer';
-import { PlayerOsd, formatNetworkSpeed, formatTime } from '../components/player/PlayerOsd';
-import { DanmakuDrawer } from '../components/player/DanmakuDrawer';
-import { PlaybackInfoModal } from '../components/player/PlaybackInfoModal';
+import { PlayerOsd, formatTime } from '../components/player/PlayerOsd';
 import { BufferingIndicator } from '../components/player/BufferingIndicator';
 import { MiniActionHud, MiniHudState } from '../components/player/MiniActionHud';
-import { PlayerContextMenu } from '../components/player/PlayerContextMenu';
-import { ShortcutsModal } from '../components/player/ShortcutsModal';
-import { EpisodeDrawer } from '../components/player/EpisodeDrawer';
-import { VideoProPanel } from '../components/player/VideoProPanel';
-import { NetworkProxyPopover } from '../components/player/NetworkProxyPopover';
 import { UpNextOverlay } from '../components/player/UpNextOverlay';
-import { NetworkProxyModal } from '../components/settings/NetworkProxyModal';
-import { EmbyServerModal } from '../components/settings/EmbyServerModal';
-import { OutroSkipToast } from '../components/player/OutroSkipToast';
-import { SkipNoticeToast } from '../components/player/SkipNoticeToast';
+import { PlayerLoadingOverlay } from '../components/player/PlayerLoadingOverlay';
+import { PlayerPanelsHost, type ActivePanelType } from '../components/player/PlayerPanelsHost';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { invoke } from '@tauri-apps/api/core';
-import { OsdCommand, OsdSyncPayload } from '../player/osdOverlaySync';
+import { OsdSyncPayload } from '../player/osdOverlaySync';
 import {
   buildStreamUrlForEngine,
-  collectSiblingEpisodeMediaSources,
   fetchAndPreparePlaybackSession,
-  mergeMediaSources,
 } from '../player/playbackSessionService';
 import { useEmbyPlaybackReporter } from '../player/hooks/useEmbyPlaybackReporter';
-import {
-  OUTRO_TOAST_MS,
-  useSkipSegmentsController,
-} from '../player/hooks/useSkipSegmentsController';
-import { shouldTriggerAutoNext } from '../player/skipSegmentsUtils';
+import { OUTRO_TOAST_MS, useSkipSegmentsController } from '../player/hooks/useSkipSegmentsController';
 import { useDanmakuSession } from '../player/hooks/useDanmakuSession';
 import { useMacOsdOverlaySync } from '../player/hooks/useMacOsdOverlaySync';
-import { useNextEpisodePreloader } from '../player/hooks/useNextEpisodePreloader';
+import { useNextEpisodePreloader, type ConsumedPreloadResult } from '../player/hooks/useNextEpisodePreloader';
+import { useEpisodeNavigation } from '../player/hooks/useEpisodeNavigation';
 import { useMediaSessionController } from '../player/hooks/useMediaSessionController';
-import { CustomUaRiskModal } from '../components/common/CustomUaRiskModal';
+import { usePlayerKeyboardAndGestures } from '../player/hooks/usePlayerKeyboardAndGestures';
+import { useOsdCommandRouter } from '../player/hooks/useOsdCommandRouter';
+import {
+  useStreamDiagnosticsAndRelay,
+  type PendingSeekEntry,
+  type ProbedMkvCuesCacheEntry,
+  type StreamDiagnosticReport,
+} from '../player/hooks/useStreamDiagnosticsAndRelay';
 import {
   computeEffectiveSubPos,
   DEFAULT_SAFE_MAX_SUB_POS,
@@ -124,77 +96,6 @@ import {
 } from '../services/watchHistoryLedger';
 import { getOrFetchSeriesDetailForLedger } from '../services/watchHistoryRecorder';
 
-type ActivePanelType =
-  | 'none'
-  | 'danmaku'
-  | 'videoPro'
-  | 'episodes'
-  | 'network'
-  | 'info'
-  | 'shortcuts';
-
-interface DiagnosticHop {
-  hop: number;
-  url: string;
-  status?: number | null;
-  statusText?: string | null;
-  location?: string | null;
-  server?: string | null;
-  contentType?: string | null;
-  contentRange?: string | null;
-  acceptRanges?: string | null;
-  cfRay?: string | null;
-  cfMitigated?: string | null;
-  bodySnippet?: string | null;
-  error?: string | null;
-}
-
-interface StreamDiagnosticReport {
-  reachable: boolean;
-  finalStatus?: number | null;
-  userAgent: string;
-  summary: string;
-  hops: DiagnosticHop[];
-  midRangeSupported?: boolean | null;
-  totalSize?: number | null;
-  isMkv?: boolean;
-  hasMkvCues?: boolean | null;
-  mkvCuesStatus?: MkvCuesStatus | null;
-  mkvCuesCoverageSec?: number | null;
-}
-
-interface StreamTransferStats {
-  token: string;
-  bytesSent: number;
-  requestCount: number;
-  recentRequests: string[];
-}
-
-function redactUrlForReport(raw?: string | null): string {
-  if (!raw) return '-';
-  try {
-    const u = new URL(raw);
-    const secretKeys = new Set([
-      'api_key',
-      'x-emby-token',
-      'token',
-      'auth',
-      'signature',
-      'sig',
-      'sign',
-      'x-amz-signature',
-    ]);
-    u.searchParams.forEach((_, k) => {
-      if (secretKeys.has(k.toLowerCase())) {
-        u.searchParams.set(k, '***');
-      }
-    });
-    return u.toString();
-  } catch {
-    return raw;
-  }
-}
-
 const IS_MACOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 const RATE_STEPS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
 
@@ -204,20 +105,6 @@ const PlayerOsdWithLiveTime: React.FC<
 > = React.memo((props) => {
   const currentTime = usePlaybackTimeStore((s) => s.currentTime);
   return <PlayerOsd {...props} currentTime={currentTime} />;
-});
-
-const DanmakuDrawerWithLiveTime: React.FC<
-  Omit<React.ComponentProps<typeof DanmakuDrawer>, 'currentTime'>
-> = React.memo((props) => {
-  const currentTime = usePlaybackTimeStore((s) => (props.isOpen ? Math.floor(s.currentTime) : 0));
-  return <DanmakuDrawer {...props} currentTime={currentTime} />;
-});
-
-const PlaybackInfoModalWithLiveTime: React.FC<
-  Omit<React.ComponentProps<typeof PlaybackInfoModal>, 'currentTime'>
-> = React.memo((props) => {
-  const currentTime = usePlaybackTimeStore((s) => s.currentTime);
-  return <PlaybackInfoModal {...props} currentTime={currentTime} />;
 });
 
 export const PlayerPage: React.FC = () => {
@@ -292,31 +179,17 @@ export const PlayerPage: React.FC = () => {
   const activateSubtitleTrackRef = useRef<(track: MappedTrack | null) => Promise<void>>(
     async () => {}
   );
-  const [isLoadingVideo, setIsLoadingVideo] = useState(true);
-  const [isBuffering, setIsBuffering] = useState(false);
-  const [hasFirstFrame, setHasFirstFrame] = useState(false);
-  const [stallNotice, setStallNotice] = useState<string | null>(null);
-  const [stallReport, setStallReport] = useState<StreamDiagnosticReport | null>(null);
-  const [videoError, setVideoError] = useState<string | null>(null);
-  const [showErrorDiagnostics, setShowErrorDiagnostics] = useState(false);
-  const [diagnosticReport, setDiagnosticReport] = useState<StreamDiagnosticReport | null>(null);
-  const [diagnosingStream, setDiagnosingStream] = useState(false);
-  const [diagnosticCopied, setDiagnosticCopied] = useState(false);
-  const [usingRelayStream, setUsingRelayStream] = useState(false);
-  const [transferStats, setTransferStats] = useState<StreamTransferStats | null>(null);
+  const [playbackState, dispatchPlayback] = useReducer(
+    playbackMachineReducer,
+    INITIAL_PLAYBACK_MACHINE_STATE
+  );
+  const { isLoadingVideo, isBuffering, hasFirstFrame, videoError } = playbackState;
   const [videoDimensions, setVideoDimensions] = useState<{ width: number; height: number } | null>(null);
   const [networkSpeed, setNetworkSpeed] = useState<number>(0);
   const [speedHistory, setSpeedHistory] = useState<number[]>([]);
   const [telemetry, setTelemetry] = useState<PlayerTelemetry>({});
   const [proxyOverride, setProxyOverride] = useState<StreamProxyOverride>('follow');
   const [proxyInfo, setProxyInfo] = useState<ResolvedStreamProxyInfo | null>(null);
-  const [currentRedirectHosts, setCurrentRedirectHosts] = useState<string[]>([]);
-  const [probedMkvCues, setProbedMkvCues] = useState<boolean | null>(null);
-  const [probedMkvCuesDetail, setProbedMkvCuesDetail] = useState<{
-    status: MkvCuesStatus;
-    coverageSec: number | null;
-  } | null>(null);
-  const [probedMidRangeSupported, setProbedMidRangeSupported] = useState<boolean | null>(null);
   const [pendingSeekSeq, setPendingSeekSeq] = useState(0);
   const [osdSafeMaxSubPos, setOsdSafeMaxSubPos] = useState<number>(DEFAULT_SAFE_MAX_SUB_POS);
   const [overlayOsdVisible, setOverlayOsdVisible] = useState<boolean>(false);
@@ -332,24 +205,8 @@ export const PlayerPage: React.FC = () => {
     })
   );
   const probedRedirectKeysRef = useRef<Set<string>>(new Set());
-  const probedMkvCuesByKeyRef = useRef<
-    Map<
-      string,
-      {
-        hasMkvCues: boolean;
-        status: MkvCuesStatus;
-        coverageSec: number | null;
-        midRangeSupported: boolean | null;
-      }
-    >
-  >(new Map());
-  const pendingSeekRef = useRef<{
-    targetSec: number;
-    startedAt: number;
-    seq: number;
-    sliceAttempted: boolean;
-    relayAttempted: boolean;
-  } | null>(null);
+  const probedMkvCuesByKeyRef = useRef<Map<string, ProbedMkvCuesCacheEntry>>(new Map());
+  const pendingSeekRef = useRef<PendingSeekEntry | null>(null);
   const seekSeqCounterRef = useRef(0);
   const preserveInitialTimeOnceRef = useRef(false);
   const [abLoopA, setAbLoopA] = useState<number | null>(null);
@@ -357,12 +214,7 @@ export const PlayerPage: React.FC = () => {
 
   // Chapters & Series Episodes state
   const [chapters, setChapters] = useState<EmbyChapter[]>(item?.Chapters || []);
-  const [seasons, setSeasons] = useState<EmbyItem[]>([]);
-  const [selectedSeasonId, setSelectedSeasonId] = useState<string | null>(null);
-  const [episodes, setEpisodes] = useState<EmbyItem[]>([]);
-  const [episodesLoading, setEpisodesLoading] = useState(false);
-  const [cancelAutoNext, setCancelAutoNext] = useState(false);
-  const [autoNextCountdown, setAutoNextCountdown] = useState<number | null>(null);
+  // Seasons/episodes & auto-next state are managed by useEpisodeNavigation
 
   // Refs to prevent stale closures, race conditions & accidental 0s progress wipe
   const hasInitialSeekedRef = useRef(false);
@@ -418,10 +270,12 @@ export const PlayerPage: React.FC = () => {
   const nextEpisodeRef = useRef<EmbyItem | null>(null);
   const cancelAutoNextRef = useRef(false);
   const switchToEpisodeRef = useRef<(targetEp: EmbyItem) => Promise<void>>(async () => {});
+  const consumePreloadedSessionRef = useRef<(targetEpId: string) => Promise<ConsumedPreloadResult | null>>(async () => null);
+  const releaseActivePreloadRef = useRef<() => void>(() => {});
 
-  cancelAutoNextRef.current = cancelAutoNext;
   pausedRef.current = paused;
   videoErrorRef.current = videoError;
+  hasFirstFrameRef.current = hasFirstFrame;
   isLoadingVideoRef.current = isLoadingVideo;
   isBufferingRef.current = isBuffering;
   telemetryRef.current = telemetry;
@@ -487,18 +341,12 @@ export const PlayerPage: React.FC = () => {
   const deltaSeekSessionRef = useRef<DeltaSeekSessionState>(createInitialDeltaSeekState());
   const deltaSeekTimerRef = useRef<number | null>(null);
   const deltaSeekOriginTimeRef = useRef<number | null>(null);
-  const longPressTimerRef = useRef<number | null>(null);
-  const longPressActiveRef = useRef(false);
-  const preLongPressRateRef = useRef(1.0);
-  const preOverlayTempRateRef = useRef<number | null>(null);
-
   // OSD and Window interaction
   const [isOsdVisible, setIsOsdVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
   const [isPinned, setIsPinned] = useState(false);
-  const clickTimerRef = useRef<number | null>(null);
-  const hideTimerRef = useRef<number | null>(null);
+  const resetHideTimerRef = useRef<() => void>(() => {});
 
   const isAnyPanelOpen =
     activePanel !== 'none' ||
@@ -797,24 +645,56 @@ export const PlayerPage: React.FC = () => {
     showMiniHud,
   });
 
+  const beginLoadState = useCallback(() => {
+    isLoadingVideoRef.current = true;
+    hasFirstFrameRef.current = false;
+    isBufferingRef.current = false;
+    videoErrorRef.current = null;
+    dispatchPlayback({ type: 'BEGIN_LOAD' });
+  }, []);
+
+  const startRelayState = useCallback(() => {
+    isLoadingVideoRef.current = true;
+    hasFirstFrameRef.current = false;
+    isBufferingRef.current = false;
+    videoErrorRef.current = null;
+    dispatchPlayback({ type: 'START_RELAY' });
+  }, []);
+
   const setLoadingState = useCallback((loading: boolean) => {
+    if (loading && videoErrorRef.current) return;
     isLoadingVideoRef.current = loading;
-    setIsLoadingVideo(loading);
+    dispatchPlayback({ type: 'SET_LOADING', loading });
   }, []);
 
   const setFirstFrameState = useCallback((ready: boolean) => {
     hasFirstFrameRef.current = ready;
-    setHasFirstFrame(ready);
+    if (ready) {
+      isLoadingVideoRef.current = false;
+      dispatchPlayback({ type: 'FIRST_FRAME_READY' });
+    } else {
+      dispatchPlayback({ type: 'RESET_FIRST_FRAME' });
+    }
   }, []);
 
   const updateBuffering = useCallback(
     (next: boolean) => {
+      if (next && videoErrorRef.current) return;
       isBufferingRef.current = next;
-      setIsBuffering(next);
+      dispatchPlayback({ type: 'SET_BUFFERING', buffering: next });
       setBuffering(next);
     },
     [setBuffering]
   );
+
+  const setVideoErrorState = useCallback((error: string | null) => {
+    videoErrorRef.current = error;
+    if (error !== null) {
+      isLoadingVideoRef.current = false;
+      isBufferingRef.current = false;
+    }
+    dispatchPlayback({ type: 'SET_ERROR', error });
+  }, []);
 
   const syncBridgePlaybackState = useCallback(() => {
     const canRun = shouldDanmakuRun({
@@ -827,18 +707,123 @@ export const PlayerPage: React.FC = () => {
     bridge.onMpvPauseChange(!canRun);
   }, [bridge]);
 
-  const stopActiveRelay = useCallback(() => {
-    relayStartReqIdRef.current += 1;
-    if (isTauriEnvironment() && activeRelayTokenRef.current) {
-      invoke('stop_stream_relay', { token: activeRelayTokenRef.current }).catch(() => {});
-      activeRelayTokenRef.current = null;
-    }
-    transferSampleRef.current = null;
-    activeSliceStartSecRef.current = null;
-    preserveStreamTimestampsRef.current = false;
-    setTransferStats(null);
-    setUsingRelayStream(false);
-  }, []);
+  const proxySummaryLabel =
+    proxyInfo?.mode === 'system_http' ||
+    proxyInfo?.mode === 'manual_http' ||
+    proxyInfo?.mode === 'socks5_bridge'
+      ? '代理'
+      : '直连';
+
+  const {
+    stallNotice,
+    setStallNotice,
+    stallReport,
+    setStallReport,
+    showErrorDiagnostics,
+    setShowErrorDiagnostics,
+    diagnosticReport,
+    setDiagnosticReport,
+    diagnosingStream,
+    diagnosticCopied,
+    setDiagnosticCopied,
+    usingRelayStream,
+    currentRedirectHosts,
+    setCurrentRedirectHosts,
+    setProbedMkvCues,
+    setProbedMkvCuesDetail,
+    setProbedMidRangeSupported,
+    currentUserAgent,
+    directStreamCandidate,
+    canRetryDirectStreamCandidate,
+    effectiveMkvCues,
+    effectiveMkvCuesStatus,
+    effectiveMkvCuesCoverageSec,
+    stopActiveRelay,
+    startRelayPlayback,
+    handlePlayFromStart,
+    runStreamDiagnostic,
+    handleRetryDirect,
+    handleRetryWithUrl,
+    renegotiateAndRetryPlayback,
+    applyUaSwitchAndRetry,
+    handleQuickSwitchUa,
+    handleCopyDiagnostic,
+    handleSwitchToMpv,
+  } = useStreamDiagnosticsAndRelay({
+    currentServer,
+    item,
+    mediaSource,
+    playSessionId,
+    engineType,
+    effectiveDuration,
+    currentStreamUrl,
+    setCurrentStreamUrl,
+    reloadToken,
+    setReloadToken,
+    hasFirstFrame,
+    isLoadingVideo,
+    isBuffering,
+    videoError,
+    telemetry,
+    proxyInfo,
+    proxySummaryLabel,
+    pendingSeekSeq,
+    setPendingSeekSeq,
+    setProxyOverride,
+    setPaused,
+    setEngineType,
+    setPendingUaSwitch,
+    setNetworkSpeed,
+    setChapters,
+    setPlaybackContext,
+    updateTime,
+    beginLoadState,
+    startRelayState,
+    setLoadingState,
+    setFirstFrameState,
+    updateBuffering,
+    setVideoErrorState,
+    syncBridgePlaybackState,
+    resetDeltaSeekSession,
+    resetOutroForNewStream,
+    resolveInitialPlaybackTime,
+    showMiniHud,
+    isMountedRef,
+    engineRef,
+    telemetryRef,
+    pausedRef,
+    hasFirstFrameRef,
+    isLoadingVideoRef,
+    isBufferingRef,
+    videoErrorRef,
+    networkSpeedRef,
+    lastMpvNonZeroSpeedAtRef,
+    upstreamStreamUrlRef,
+    proxyOverrideRef,
+    initialTimeRef,
+    lastValidTimeRef,
+    hasInitialSeekedRef,
+    preserveInitialTimeOnceRef,
+    skipInitialIntroOnceRef,
+    pendingSeekRef,
+    probedMkvCuesByKeyRef,
+    diagReqIdRef,
+    relayStartReqIdRef,
+    activeRelayTokenRef,
+    transferSampleRef,
+    relayFallbackAttemptedRef,
+    altCandidateFallbackAttemptedRef,
+    sliceAttemptedRef,
+    activeSliceStartSecRef,
+    preserveStreamTimestampsRef,
+    handleVideoErrorRef,
+    runStreamDiagnosticRef,
+    isMkvMediaRef,
+    effectiveMkvCuesRef,
+    effectiveMkvCuesStatusRef,
+    effectiveMkvCuesCoverageSecRef,
+    effectiveMidRangeSupportedRef,
+  });
 
   // Sync streamUrl when store changes
   useEffect(() => {
@@ -862,13 +847,9 @@ export const PlayerPage: React.FC = () => {
       pendingSeekRef.current = null;
       setPendingSeekSeq(0);
       setCurrentStreamUrl(streamUrl);
-      setFirstFrameState(false);
-      setLoadingState(true);
-      updateBuffering(false);
+      beginLoadState();
       setStallNotice(null);
       setStallReport(null);
-      setVideoError(null);
-      videoErrorRef.current = null;
       setAbLoopA(null);
       setAbLoopB(null);
       setCancelAutoNext(false);
@@ -884,11 +865,9 @@ export const PlayerPage: React.FC = () => {
     streamUrl,
     resetDeltaSeekSession,
     resetOutroForNewStream,
-    setFirstFrameState,
-    setLoadingState,
+    beginLoadState,
     stopActiveRelay,
     syncBridgePlaybackState,
-    updateBuffering,
   ]);
 
   // 采样 30 秒实时下载速率历史曲线
@@ -988,7 +967,6 @@ export const PlayerPage: React.FC = () => {
         setPendingSeekSeq(0);
       }
       setFirstFrameState(true);
-      setLoadingState(false);
       setStallNotice(null);
       setStallReport(null);
       syncBridgePlaybackState();
@@ -1019,8 +997,7 @@ export const PlayerPage: React.FC = () => {
           setFirstFrameState(false);
           setLoadingState(true);
           updateBuffering(false);
-          setVideoError(null);
-          videoErrorRef.current = null;
+          setVideoErrorState(null);
           syncBridgePlaybackState();
           break;
         case 'playing': {
@@ -1044,7 +1021,6 @@ export const PlayerPage: React.FC = () => {
             !(!hasInitialSeekedRef.current && initialTimeRef.current > 0)
           ) {
             setFirstFrameState(true);
-            setLoadingState(false);
             setStallNotice(null);
             setStallReport(null);
           }
@@ -1511,7 +1487,7 @@ export const PlayerPage: React.FC = () => {
       let cancelled = false;
       (async () => {
         try {
-          setIsLoadingVideo(true);
+          setLoadingState(true);
           const session = await fetchAndPreparePlaybackSession(
             currentServer,
             itemId,
@@ -1522,8 +1498,7 @@ export const PlayerPage: React.FC = () => {
           setPlaybackContext(session);
         } catch (err: any) {
           if (cancelled) return;
-          setVideoError(err.message || '加载媒体失败');
-          setIsLoadingVideo(false);
+          setVideoErrorState(err.message || '加载媒体失败');
         }
       })();
       return () => {
@@ -1567,129 +1542,66 @@ export const PlayerPage: React.FC = () => {
   }, [item?.Id, currentServer?.id, mergeAvailableMediaSources]);
 
   // 若当前是剧集，后台加载全部季与当前季分集，支持选集列表与自动连播下一集
-  useEffect(() => {
-    if (!item || !currentServer) {
-      setSeasons([]);
-      setEpisodes([]);
-      return;
-    }
-    const targetSeriesId = item.Type === 'Series' ? item.Id : item.SeriesId;
-    if (!targetSeriesId) {
-      setSeasons([]);
-      setEpisodes([]);
-      return;
-    }
-
-    let cancelled = false;
-    (async () => {
-      try {
-        const seasonsRes = await getSeriesSeasons(
-          currentServer.url,
-          currentServer.userId,
-          targetSeriesId,
-          currentServer.accessToken
-        );
-        if (cancelled) return;
-        const seasonList = seasonsRes.Items || [];
-        setSeasons(seasonList);
-
-        const matchSeason =
-          seasonList.find((s) => s.Id === item.SeasonId) || seasonList[0];
-        if (matchSeason) {
-          setSelectedSeasonId(matchSeason.Id);
-          setEpisodesLoading(true);
-          const epRes = await getSeriesEpisodes(
-            currentServer.url,
-            currentServer.userId,
-            targetSeriesId,
-            matchSeason.Id,
-            currentServer.accessToken
-          );
-          if (!cancelled) {
-            setEpisodes(epRes.Items || []);
-            setEpisodesLoading(false);
-          }
-        }
-      } catch (e) {
-        if (!cancelled) setEpisodesLoading(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [item?.SeriesId, item?.SeasonId, currentServer?.id]);
-
-  const handleSelectSeasonInDrawer = async (seasonId: string) => {
-    setSelectedSeasonId(seasonId);
-    const targetSeriesId = item?.Type === 'Series' ? item.Id : item?.SeriesId;
-    if (!currentServer || !targetSeriesId) return;
-    try {
-      setEpisodesLoading(true);
-      const epRes = await getSeriesEpisodes(
-        currentServer.url,
-        currentServer.userId,
-        targetSeriesId,
-        seasonId,
-        currentServer.accessToken
-      );
-      setEpisodes(epRes.Items || []);
-    } catch (e) {
-      console.warn(e);
-    } finally {
-      setEpisodesLoading(false);
-    }
-  };
-
-  // 当同季分集加载完毕后，同步合并当前集的多版本源（兼容 Emby 已合并 MediaSources 与未合并的同集多条目）
-  useEffect(() => {
-    if (!item || episodes.length === 0) return;
-    const siblingSources = collectSiblingEpisodeMediaSources(item, episodes);
-    if (siblingSources.length > 0) {
-      mergeAvailableMediaSources(siblingSources);
-    }
-  }, [item?.Id, item?.IndexNumber, item?.ParentIndexNumber, episodes, mergeAvailableMediaSources]);
-
-  // 计算上一集 / 下一集（若同集存在未合并的多版本条目，自动跳过同集号的其他版本）
-  const currentEpisodeIndex = useMemo(() => {
-    if (!item || episodes.length === 0) return -1;
-    return episodes.findIndex((e) => e.Id === item.Id);
-  }, [item?.Id, episodes]);
-
-  const isSameEpisodeNumber = useCallback(
-    (ep: EmbyItem | undefined | null) => {
-      if (!item || !ep) return false;
-      if (ep.Id === item.Id) return true;
-      if (
-        item.Type === 'Episode' &&
-        typeof item.IndexNumber === 'number' &&
-        item.IndexNumber > 0 &&
-        ep.IndexNumber === item.IndexNumber &&
-        (ep.ParentIndexNumber ?? null) === (item.ParentIndexNumber ?? null)
-      ) {
-        return true;
-      }
-      return false;
-    },
-    [item?.Id, item?.Type, item?.IndexNumber, item?.ParentIndexNumber]
-  );
-
-  const prevEpisode = useMemo(() => {
-    if (currentEpisodeIndex <= 0) return null;
-    for (let i = currentEpisodeIndex - 1; i >= 0; i--) {
-      if (!isSameEpisodeNumber(episodes[i])) return episodes[i];
-    }
-    return null;
-  }, [currentEpisodeIndex, episodes, isSameEpisodeNumber]);
-
-  const nextEpisode = useMemo(() => {
-    if (currentEpisodeIndex < 0) return null;
-    for (let i = currentEpisodeIndex + 1; i < episodes.length; i++) {
-      if (!isSameEpisodeNumber(episodes[i])) return episodes[i];
-    }
-    return null;
-  }, [currentEpisodeIndex, episodes, isSameEpisodeNumber]);
-  nextEpisodeRef.current = nextEpisode;
+  const {
+    seasons,
+    selectedSeasonId,
+    episodes,
+    episodesLoading,
+    prevEpisode,
+    nextEpisode,
+    cancelAutoNext,
+    setCancelAutoNext,
+    autoNextCountdown,
+    setAutoNextCountdown,
+    handleSelectSeasonInDrawer,
+    switchToEpisode,
+    switchMediaSource,
+  } = useEpisodeNavigation({
+    currentServer,
+    item,
+    mediaSource,
+    availableMediaSources,
+    playSessionId,
+    currentStreamUrl,
+    engineType,
+    effectiveDuration,
+    autoPlayNext: playerPreferences.autoPlayNext,
+    isLoadingVideo,
+    isBuffering,
+    videoError,
+    navigate,
+    setActivePanel,
+    setChapters,
+    setReloadToken,
+    setPlaybackContext,
+    mergeAvailableMediaSources,
+    updateTime,
+    beginLoadState,
+    setVideoErrorState,
+    setStallNotice,
+    setStallReport,
+    syncBridgePlaybackState,
+    resetDeltaSeekSession,
+    reportStoppedNow,
+    consumePreloadedSessionRef,
+    releaseActivePreloadRef,
+    showMiniHud,
+    isMountedRef,
+    engineRef,
+    upstreamStreamUrlRef,
+    hasInitialSeekedRef,
+    initialTimeRef,
+    lastValidTimeRef,
+    lastStoreTimeUpdateRef,
+    autoSwitchedItemIdRef,
+    isSwitchingEpisodeRef,
+    switchingTargetIdRef,
+    episodeSwitchReqIdRef,
+    mediaSourceSwitchReqIdRef,
+    nextEpisodeRef,
+    cancelAutoNextRef,
+    switchToEpisodeRef,
+  });
 
   // 领域 Hook 4：下一集纯内存预加载与片头跳过缓存调度
   const { nextPreloadStatus, consumePreloadedSession, releaseActivePreload } =
@@ -1710,346 +1622,8 @@ export const PlayerPage: React.FC = () => {
       skipSegments,
       skipSettings,
     });
-
-  // 原地无缝切换到其它分集（带 ReqId 竞态防护、防并发双击切集锁，不销毁底层 mpv 实例）
-  const switchToEpisode = useCallback(
-    async (targetEp: EmbyItem) => {
-      if (!currentServer || !targetEp) return;
-      if (isSwitchingEpisodeRef.current && switchingTargetIdRef.current === targetEp.Id) {
-        return;
-      }
-
-      resetDeltaSeekSession();
-      isSwitchingEpisodeRef.current = true;
-      switchingTargetIdRef.current = targetEp.Id;
-      autoSwitchedItemIdRef.current = targetEp.Id;
-
-      const reqId = ++episodeSwitchReqIdRef.current;
-      mediaSourceSwitchReqIdRef.current += 1;
-      try {
-        setFirstFrameState(false);
-        setLoadingState(true);
-        updateBuffering(false);
-        setStallNotice(null);
-        setStallReport(null);
-        setVideoError(null);
-        videoErrorRef.current = null;
-        setActivePanel('none');
-        setAutoNextCountdown(null);
-        syncBridgePlaybackState();
-
-        // 立刻暂停旧流，防止在拉取 Emby 会话期间继续触发旧流进度或 EOF 事件
-        engineRef.current?.pause().catch(() => {});
-
-        // 先使用准确现场进度上报上一集停止
-        await reportStoppedNow(
-          lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime
-        );
-        if (reqId !== episodeSwitchReqIdRef.current) return;
-
-        const preloaded = await consumePreloadedSession(targetEp.Id);
-        if (reqId !== episodeSwitchReqIdRef.current) return;
-
-        if (preloaded) {
-          upstreamStreamUrlRef.current = preloaded.session.streamUrl;
-          const targetStart = Math.max(
-            preloaded.session.initialTime,
-            preloaded.skippedIntro ? preloaded.startSec : 0
-          );
-          hasInitialSeekedRef.current = targetStart <= 0;
-          initialTimeRef.current = targetStart;
-          lastValidTimeRef.current = targetStart;
-          lastStoreTimeUpdateRef.current = { at: 0, time: targetStart, dur: 0 };
-          setChapters(preloaded.session.item.Chapters || []);
-          updateTime(targetStart, 0);
-          setPlaybackContext({
-            ...preloaded.session,
-            streamUrl: preloaded.localStreamUrl,
-            initialTime: targetStart,
-          });
-          if (preloaded.localStreamUrl === currentStreamUrl) {
-            setReloadToken((t) => t + 1);
-          }
-          navigate(`/player/${preloaded.session.item.Id}`, { replace: true });
-          return;
-        }
-
-        const session = await fetchAndPreparePlaybackSession(
-          currentServer,
-          targetEp.Id,
-          engineType
-        );
-        if (reqId !== episodeSwitchReqIdRef.current) return;
-
-        upstreamStreamUrlRef.current = session.streamUrl;
-        hasInitialSeekedRef.current = session.initialTime <= 0;
-        initialTimeRef.current = session.initialTime;
-        lastValidTimeRef.current = session.initialTime;
-        lastStoreTimeUpdateRef.current = { at: 0, time: session.initialTime, dur: 0 };
-        setChapters(session.item.Chapters || []);
-        updateTime(session.initialTime, 0);
-        setPlaybackContext(session);
-        if (session.streamUrl === currentStreamUrl) {
-          setReloadToken((t) => t + 1);
-        }
-        navigate(`/player/${session.item.Id}`, { replace: true });
-      } catch (err: any) {
-        if (reqId !== episodeSwitchReqIdRef.current) return;
-        isSwitchingEpisodeRef.current = false;
-        switchingTargetIdRef.current = null;
-        setVideoError(err?.message || '切换剧集失败');
-        videoErrorRef.current = err?.message || '切换剧集失败';
-        setLoadingState(false);
-        syncBridgePlaybackState();
-      }
-    },
-    [
-      currentServer,
-      currentStreamUrl,
-      engineType,
-      navigate,
-      reportStoppedNow,
-      resetDeltaSeekSession,
-      consumePreloadedSession,
-      setPlaybackContext,
-      setFirstFrameState,
-      setLoadingState,
-      showMiniHud,
-      syncBridgePlaybackState,
-      updateBuffering,
-      updateTime,
-    ]
-  );
-  switchToEpisodeRef.current = switchToEpisode;
-
-  // 原地切换多版本片源 (4K / 1080p 原画直连热切，兼容已合并 MediaSources 与同集多条目，保留播放进度)
-  const switchMediaSource = useCallback(
-    async (ms: EmbyMediaSource) => {
-      if (!currentServer || !item || !playSessionId) return;
-      if (mediaSource?.Id === ms.Id) return;
-      if (isSwitchingEpisodeRef.current) return;
-
-      const reqId = ++mediaSourceSwitchReqIdRef.current;
-      releaseActivePreload();
-      resetDeltaSeekSession();
-      const liveSec =
-        lastValidTimeRef.current ||
-        engineRef.current?.currentTime ||
-        usePlaybackTimeStore.getState().currentTime;
-      const targetItemId = ms.ItemId || item.Id;
-
-      initialTimeRef.current = liveSec;
-      hasInitialSeekedRef.current = liveSec <= 0;
-      setFirstFrameState(false);
-      setLoadingState(true);
-      updateBuffering(false);
-      setStallNotice(null);
-      setStallReport(null);
-      setVideoError(null);
-      videoErrorRef.current = null;
-      syncBridgePlaybackState();
-      showMiniHud({
-        icon: 'info',
-        label: '正在切换原画版本',
-        subLabel: ms.Name || ms.Container?.toUpperCase(),
-      });
-
-      // 立刻暂停旧流，防止在拉取 PlaybackInfo 期间继续播放或触发 EOF
-      engineRef.current?.pause().catch(() => {});
-      if (targetItemId !== item.Id) {
-        await reportStoppedNow(liveSec);
-        if (
-          !isMountedRef.current ||
-          reqId !== mediaSourceSwitchReqIdRef.current ||
-          isSwitchingEpisodeRef.current
-        ) {
-          return;
-        }
-      }
-
-      let resolvedMs: EmbyMediaSource = { ...ms, ItemId: targetItemId };
-      let resolvedPlaySessionId = playSessionId;
-      let mergedSources = availableMediaSources;
-
-      try {
-        const pbInfo = await getPlaybackInfo(
-          currentServer.url,
-          currentServer.userId,
-          targetItemId,
-          currentServer.accessToken
-        );
-        if (
-          !isMountedRef.current ||
-          reqId !== mediaSourceSwitchReqIdRef.current ||
-          isSwitchingEpisodeRef.current
-        ) {
-          return;
-        }
-        if (pbInfo.PlaySessionId) {
-          resolvedPlaySessionId = pbInfo.PlaySessionId;
-        }
-        const pbSources = (pbInfo.MediaSources || []).map((s) => ({
-          ...s,
-          ItemId: s.ItemId || targetItemId,
-        }));
-        const matched =
-          pbSources.find((s) => s.Id === ms.Id) ||
-          (targetItemId !== item.Id ? pbSources[0] : undefined);
-        if (matched) {
-          resolvedMs = {
-            ...resolvedMs,
-            ...matched,
-            ItemId: matched.ItemId || targetItemId,
-          };
-        }
-        if (pbSources.length > 0) {
-          mergedSources = mergeMediaSources(pbSources, availableMediaSources);
-        }
-      } catch (err) {
-        console.warn('[PlayerPage] 切换版本刷新 PlaybackInfo 失败，回退本地元数据:', err);
-        if (
-          !isMountedRef.current ||
-          reqId !== mediaSourceSwitchReqIdRef.current ||
-          isSwitchingEpisodeRef.current
-        ) {
-          return;
-        }
-      }
-
-      const targetItem =
-        targetItemId !== item.Id
-          ? episodes.find((ep) => ep.Id === targetItemId) || { ...item, Id: targetItemId }
-          : item;
-
-      const sUrl = buildStreamUrlForEngine(
-        currentServer.url,
-        targetItem.Id,
-        resolvedMs,
-        resolvedPlaySessionId,
-        currentServer.accessToken,
-        engineType
-      );
-      upstreamStreamUrlRef.current = sUrl;
-      const { audioTracks: aTracks, subtitleTracks: sTracks } = mapStreamTracks(
-        currentServer.url,
-        targetItem.Id,
-        resolvedMs,
-        currentServer.accessToken
-      );
-
-      setPlaybackContext({
-        item: targetItem,
-        mediaSource: resolvedMs,
-        availableMediaSources: mergedSources,
-        playSessionId: resolvedPlaySessionId,
-        streamUrl: sUrl,
-        audioTracks: aTracks,
-        subtitleTracks: sTracks,
-        initialTime: liveSec,
-      });
-      setReloadToken((t) => t + 1);
-      if (targetItem.Id !== item.Id) {
-        navigate(`/player/${targetItem.Id}`, { replace: true });
-      }
-    },
-    [
-      currentServer,
-      item,
-      mediaSource?.Id,
-      playSessionId,
-      availableMediaSources,
-      episodes,
-      engineType,
-      navigate,
-      releaseActivePreload,
-      reportStoppedNow,
-      resetDeltaSeekSession,
-      setFirstFrameState,
-      setLoadingState,
-      setPlaybackContext,
-      showMiniHud,
-      syncBridgePlaybackState,
-      updateBuffering,
-    ]
-  );
-
-  // 自动连播下一集监听（订阅高频时间 Store，仅在倒计时整数秒变化时更新 UI 状态）
-  useEffect(() => {
-    if (
-      !nextEpisode ||
-      !playerPreferences.autoPlayNext ||
-      cancelAutoNext ||
-      isSwitchingEpisodeRef.current ||
-      isLoadingVideo ||
-      isBuffering ||
-      videoError ||
-      effectiveDuration <= 60
-    ) {
-      setAutoNextCountdown(null);
-      return;
-    }
-
-    const evaluate = (liveTime: number) => {
-      if (isSwitchingEpisodeRef.current) return;
-      const remaining = effectiveDuration - liveTime;
-      if (remaining <= 15 && liveTime > 10) {
-        const triggerNow = shouldTriggerAutoNext(remaining, liveTime);
-        const secs = triggerNow ? 0 : Math.max(1, Math.ceil(remaining));
-        setAutoNextCountdown((prev) => (prev === secs ? prev : secs));
-        if (triggerNow && autoSwitchedItemIdRef.current !== nextEpisode.Id) {
-          autoSwitchedItemIdRef.current = nextEpisode.Id;
-          switchToEpisode(nextEpisode);
-        }
-      } else {
-        setAutoNextCountdown((prev) => (prev === null ? prev : null));
-      }
-    };
-
-    evaluate(usePlaybackTimeStore.getState().currentTime);
-    return usePlaybackTimeStore.subscribe((state, prev) => {
-      if (state.currentTime !== prev.currentTime) {
-        evaluate(state.currentTime);
-      }
-    });
-  }, [
-    nextEpisode?.Id,
-    playerPreferences.autoPlayNext,
-    cancelAutoNext,
-    isLoadingVideo,
-    isBuffering,
-    videoError,
-    effectiveDuration,
-    switchToEpisode,
-  ]);
-
-  // 5. Mouse inactivity auto-hide OSD
-  const resetHideTimer = useCallback(() => {
-    setIsOsdVisible(true);
-    document.body.style.cursor = 'default';
-
-    if (hideTimerRef.current) {
-      window.clearTimeout(hideTimerRef.current);
-    }
-
-    if (!isAnyPanelOpen && !paused && !isLoadingVideo && !videoError) {
-      hideTimerRef.current = window.setTimeout(() => {
-        setIsOsdVisible(false);
-        document.body.style.cursor = 'none';
-      }, 3500);
-    }
-  }, [isAnyPanelOpen, paused, isLoadingVideo, videoError]);
-
-  useEffect(() => {
-    const handleMouseMove = () => resetHideTimer();
-    window.addEventListener('mousemove', handleMouseMove);
-    resetHideTimer();
-
-    return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-      document.body.style.cursor = 'default';
-    };
-  }, [resetHideTimer]);
+  consumePreloadedSessionRef.current = consumePreloadedSession;
+  releaseActivePreloadRef.current = releaseActivePreload;
 
   // Sync window fullscreen, maximized & alwaysOnTop states
   useEffect(() => {
@@ -2097,7 +1671,7 @@ export const PlayerPage: React.FC = () => {
         nextPaused ? engineRef.current.pause() : engineRef.current.play();
       }
       if (!fromKeyboard) {
-        resetHideTimer();
+        resetHideTimerRef.current();
       }
 
       const liveTime = lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime;
@@ -2108,7 +1682,6 @@ export const PlayerPage: React.FC = () => {
       videoError,
       setPaused,
       syncBridgePlaybackState,
-      resetHideTimer,
       reportEventProgress,
     ]
   );
@@ -2171,9 +1744,8 @@ export const PlayerPage: React.FC = () => {
     updateBuffering(false);
     setStallNotice(null);
     setStallReport(null);
-    setVideoError(null);
-    videoErrorRef.current = null;
-    syncBridgePlaybackState();
+    setVideoErrorState(null);
+        syncBridgePlaybackState();
     if (upstreamStreamUrlRef.current && upstreamStreamUrlRef.current !== currentStreamUrl) {
       setCurrentStreamUrl(upstreamStreamUrlRef.current);
     } else {
@@ -2804,11 +2376,7 @@ export const PlayerPage: React.FC = () => {
         usePlaybackTimeStore.getState().currentTime;
       initialTimeRef.current = liveSec;
       hasInitialSeekedRef.current = liveSec <= 0;
-      setFirstFrameState(false);
-      setLoadingState(true);
-      updateBuffering(false);
-      setVideoError(null);
-      videoErrorRef.current = null;
+      beginLoadState();
       syncBridgePlaybackState();
       if (upstreamStreamUrlRef.current && upstreamStreamUrlRef.current !== currentStreamUrl) {
         releaseActivePreload();
@@ -2829,12 +2397,10 @@ export const PlayerPage: React.FC = () => {
     [
       currentStreamUrl,
       releaseActivePreload,
-      setFirstFrameState,
-      setLoadingState,
+      beginLoadState,
       showMiniHud,
       stopActiveRelay,
       syncBridgePlaybackState,
-      updateBuffering,
     ]
   );
 
@@ -2849,7 +2415,7 @@ export const PlayerPage: React.FC = () => {
           const max = await win.isMaximized();
           setIsMaximized(max);
         }
-        resetHideTimer();
+        resetHideTimerRef.current();
       } catch (e) {
         console.warn(e);
       }
@@ -2879,7 +2445,7 @@ export const PlayerPage: React.FC = () => {
           const max = await win.isMaximized();
           setIsMaximized(max);
         }
-        resetHideTimer();
+        resetHideTimerRef.current();
       } catch (e) {
         console.warn(e);
       }
@@ -2887,60 +2453,6 @@ export const PlayerPage: React.FC = () => {
       document.exitFullscreen();
       setIsFullscreen(false);
     }
-  };
-
-  const handleVideoClick = () => {
-    if (contextMenu.visible) {
-      setContextMenu((prev) => ({ ...prev, visible: false }));
-      return;
-    }
-    if (activePanel !== 'none') {
-      setActivePanel('none');
-      return;
-    }
-    if (clickTimerRef.current) {
-      window.clearTimeout(clickTimerRef.current);
-      clickTimerRef.current = null;
-    } else {
-      clickTimerRef.current = window.setTimeout(() => {
-        handleTogglePlay();
-        clickTimerRef.current = null;
-      }, 240);
-    }
-  };
-
-  const handleVideoDoubleClick = (e?: React.MouseEvent) => {
-    if (e) e.stopPropagation();
-    if (activePanel !== 'none') {
-      setActivePanel('none');
-      return;
-    }
-    if (clickTimerRef.current) {
-      window.clearTimeout(clickTimerRef.current);
-      clickTimerRef.current = null;
-    }
-    handleToggleFullscreen();
-  };
-
-  const handleVideoWheel = (e: React.WheelEvent) => {
-    if (isAnyPanelOpen || isLoadingVideo || videoError) return;
-    if (Math.abs(e.deltaY) < 2) return;
-    const up = e.deltaY < 0;
-    if (e.shiftKey) {
-      handleSeekDelta(up ? 5 : -5);
-    } else {
-      handleVolumeChange(volume + (up ? 5 : -5), true);
-    }
-  };
-
-  const handleContextMenu = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setContextMenu({
-      visible: true,
-      x: e.clientX,
-      y: e.clientY,
-    });
   };
 
   const handleBack = () => {
@@ -2959,238 +2471,38 @@ export const PlayerPage: React.FC = () => {
     navigate('/', { replace: true });
   };
 
-  // 7. Global Keyboard Shortcuts（支持无打扰 Mini HUD 与长按 → 临时倍速）
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) {
-        return;
-      }
-
-      // 模态确认/配置弹窗开启时屏蔽所有播放器快捷键，避免 Space / 方向键 / F 等劫持弹窗按钮或误触发控制
-      if (pendingUaSwitch !== null || isServerUaModalOpen || isProxyModalOpen) {
-        if (e.code === 'Escape') {
-          e.preventDefault();
-          if (pendingUaSwitch !== null) {
-            setPendingUaSwitch(null);
-          } else if (isServerUaModalOpen) {
-            setIsServerUaModalOpen(false);
-          } else if (isProxyModalOpen) {
-            setIsProxyModalOpen(false);
-          }
-        }
-        return;
-      }
-
-      // 放行系统组合键（如 macOS Ctrl+←/→ 切换桌面、Cmd+H/Q/M 等），避免误触发快进或静音
-      if (e.ctrlKey || e.metaKey || e.altKey) {
-        return;
-      }
-
-      // 优先允许 ? 呼出/关闭快捷键清单
-      if (e.key === '?' || (e.shiftKey && e.code === 'Slash')) {
-        e.preventDefault();
-        setActivePanel((prev) => (prev === 'shortcuts' ? 'none' : 'shortcuts'));
-        return;
-      }
-
-      switch (e.code) {
-        case 'Space':
-          e.preventDefault();
-          handleTogglePlay(true);
-          break;
-        case 'ArrowLeft':
-          e.preventDefault();
-          handleSeekDelta(-5);
-          break;
-        case 'ArrowRight':
-          e.preventDefault();
-          if (e.repeat) break;
-          if (!longPressActiveRef.current && !longPressTimerRef.current) {
-            preLongPressRateRef.current = playbackRate;
-            longPressTimerRef.current = window.setTimeout(() => {
-              longPressTimerRef.current = null;
-              longPressActiveRef.current = true;
-              const targetRate = playerPreferences.longPressSpeed;
-              setFastForwardRate(targetRate);
-              handleRateChange(targetRate, false);
-            }, 280);
-          }
-          break;
-        case 'ArrowUp':
-          e.preventDefault();
-          handleVolumeChange(volume + 5, true);
-          break;
-        case 'ArrowDown':
-          e.preventDefault();
-          handleVolumeChange(volume - 5, true);
-          break;
-        case 'KeyM':
-          e.preventDefault();
-          handleVolumeChange(volume > 0 ? 0 : 100, true);
-          break;
-        case 'BracketLeft':
-          e.preventDefault();
-          handleStepRate('down');
-          break;
-        case 'BracketRight':
-          e.preventDefault();
-          handleStepRate('up');
-          break;
-        case 'Backslash':
-          e.preventDefault();
-          handleStepRate('reset');
-          break;
-        case 'Period':
-          if (!isLoadingVideo && engineType === 'mpv') {
-            e.preventDefault();
-            handleFrameStep('forward');
-          }
-          break;
-        case 'Comma':
-          if (!isLoadingVideo && engineType === 'mpv') {
-            e.preventDefault();
-            handleFrameStep('backward');
-          }
-          break;
-        case 'KeyD':
-          e.preventDefault();
-          handleToggleDanmakuWithHud();
-          break;
-        case 'KeyG':
-          e.preventDefault();
-          handleAdjustDanmakuOffset(-0.5);
-          break;
-        case 'KeyH':
-          e.preventDefault();
-          handleAdjustDanmakuOffset(0.5);
-          break;
-        case 'KeyZ':
-          e.preventDefault();
-          handleAdjustSubDelay(-0.5);
-          break;
-        case 'KeyX':
-          e.preventDefault();
-          handleAdjustSubDelay(0.5);
-          break;
-        case 'KeyC':
-          e.preventDefault();
-          handleCycleSubtitle();
-          break;
-        case 'KeyA':
-          e.preventDefault();
-          handleCycleAudio();
-          break;
-        case 'KeyL':
-          e.preventDefault();
-          handleSkipIntro();
-          break;
-        case 'KeyN':
-          if (nextEpisode) {
-            e.preventDefault();
-            switchToEpisode(nextEpisode);
-          }
-          break;
-        case 'KeyP':
-          if (prevEpisode) {
-            e.preventDefault();
-            switchToEpisode(prevEpisode);
-          }
-          break;
-        case 'KeyT':
-          e.preventDefault();
-          handleTogglePin();
-          break;
-        case 'KeyS':
-          e.preventDefault();
-          handleTakeScreenshot();
-          break;
-        case 'KeyF':
-          e.preventDefault();
-          if (e.repeat) break;
-          handleToggleFullscreen();
-          break;
-        case 'KeyI':
-          e.preventDefault();
-          setActivePanel((prev) => (prev === 'info' ? 'none' : 'info'));
-          break;
-        case 'Escape':
-          if (pendingUaSwitch !== null) {
-            setPendingUaSwitch(null);
-          } else if (contextMenu.visible) {
-            setContextMenu((prev) => ({ ...prev, visible: false }));
-          } else if (isServerUaModalOpen) {
-            setIsServerUaModalOpen(false);
-          } else if (isProxyModalOpen) {
-            setIsProxyModalOpen(false);
-          } else if (activePanel !== 'none') {
-            setActivePanel('none');
-          } else if (isFullscreen) {
-            handleToggleFullscreen();
-          } else {
-            handleBack();
-          }
-          break;
-      }
-    };
-
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (
-        (pendingUaSwitch !== null || isServerUaModalOpen || isProxyModalOpen) &&
-        !longPressTimerRef.current &&
-        !longPressActiveRef.current
-      ) {
-        return;
-      }
-      if (e.code === 'ArrowRight') {
-        if (longPressTimerRef.current) {
-          window.clearTimeout(longPressTimerRef.current);
-          longPressTimerRef.current = null;
-          handleSeekDelta(5);
-        } else if (longPressActiveRef.current) {
-          longPressActiveRef.current = false;
-          setFastForwardRate(null);
-          handleRateChange(preLongPressRateRef.current, false);
-        }
-      }
-    };
-
-    const handleWindowBlur = () => {
-      if (longPressTimerRef.current) {
-        window.clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
-      if (longPressActiveRef.current) {
-        longPressActiveRef.current = false;
-        setFastForwardRate(null);
-        handleRateChange(preLongPressRateRef.current, false);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [
+  const {
+    resetHideTimer,
+    handleVideoClick,
+    handleVideoDoubleClick,
+    handleVideoWheel,
+    handleContextMenu,
+  } = usePlayerKeyboardAndGestures<ActivePanelType>({
+    activePanel,
+    setActivePanel,
+    isAnyPanelOpen,
+    isProxyModalOpen,
+    setIsProxyModalOpen,
+    isServerUaModalOpen,
+    setIsServerUaModalOpen,
+    pendingUaSwitch,
+    setPendingUaSwitch,
+    contextMenu,
+    setContextMenu,
+    setIsOsdVisible,
+    setFastForwardRate,
     paused,
     volume,
     playbackRate,
-    playerPreferences.longPressSpeed,
-    nextEpisode,
-    prevEpisode,
-    isFullscreen,
-    activePanel,
-    isProxyModalOpen,
-    isServerUaModalOpen,
-    pendingUaSwitch,
-    contextMenu.visible,
+    longPressSpeed: playerPreferences.longPressSpeed,
     isLoadingVideo,
     videoError,
     engineType,
+    isFullscreen,
     isPinned,
+    nextEpisode,
+    prevEpisode,
+    handleTogglePlay,
     handleSeekDelta,
     handleVolumeChange,
     handleRateChange,
@@ -3202,1034 +2514,25 @@ export const PlayerPage: React.FC = () => {
     handleCycleSubtitle,
     handleCycleAudio,
     handleSkipIntro,
+    handleTogglePin,
+    handleTakeScreenshot,
+    handleToggleFullscreen,
+    handleBack,
     switchToEpisode,
-  ]);
+  });
+  resetHideTimerRef.current = resetHideTimer;
 
-  // 零转码原画直连策略下的错误处理
-  const handleVideoError = useCallback(
-    (errMsg?: string) => {
-      console.warn('[Video Error Event] engine:', engineType, 'err:', errMsg);
+  // macOS 原生全屏时，mpv 窗口会盖住 WebView；改用独立透明浮层承载 OSD 与弹幕。
+  // 其他平台与窗口模式完全沿用原有单窗口渲染路径。
+  const canUseMacOsdOverlay = isTauriEnvironment() && IS_MACOS && engineType === 'mpv';
 
-      setLoadingState(false);
-      setFirstFrameState(false);
-      updateBuffering(false);
-      pausedRef.current = true;
-      setPaused(true);
-
-      if (!currentServer || !item || !mediaSource || !playSessionId) {
-        const msg = '未获取到影片播放信息';
-        videoErrorRef.current = msg;
-        setVideoError(msg);
-        syncBridgePlaybackState();
-        return;
-      }
-
-      if (engineType === 'html5') {
-        const msg = '当前视频格式暂不支持兼容模式播放，请切换为原生播放器。';
-        videoErrorRef.current = msg;
-        setVideoError(msg);
-        syncBridgePlaybackState();
-        return;
-      }
-
-      if (errMsg && (errMsg.includes('播放器初始化失败') || errMsg.includes('初始化 libmpv') || errMsg.includes('FFI error'))) {
-        videoErrorRef.current = errMsg;
-        setVideoError(errMsg);
-        syncBridgePlaybackState();
-        return;
-      }
-
-      const msg = errMsg
-        ? '视频播放中断，请检查网络连接或稍后重试。'
-        : '无法加载该视频，请检查网络连接或代理设置。';
-      videoErrorRef.current = msg;
-      setVideoError(msg);
-      syncBridgePlaybackState();
-
-      if (isTauriEnvironment()) {
-        runStreamDiagnosticRef.current(true);
-      }
-    },
-    [
-      currentServer,
-      item,
-      mediaSource,
-      playSessionId,
-      engineType,
-      setFirstFrameState,
-      setLoadingState,
-      setPaused,
-      syncBridgePlaybackState,
-      updateBuffering,
-    ]
-  );
-
-  useEffect(() => {
-    handleVideoErrorRef.current = handleVideoError;
-  }, [handleVideoError]);
-
-  useEffect(() => {
-    if (!videoError) {
-      setShowErrorDiagnostics(false);
-    }
-  }, [videoError]);
-
-  // 顶部标题旁画质微标（如 4K · HDR）与代理摘要
+  // 顶部标题旁画质微标（如 4K · HDR）
   const vStream = mediaSource?.MediaStreams?.find((s) => s.Type === 'Video');
   const specParts: string[] = [];
   if (vStream?.Width && vStream.Width >= 3800) specParts.push('4K');
   else if (vStream?.Width && vStream.Width >= 1900) specParts.push('1080p');
   if (vStream?.VideoRange && vStream.VideoRange !== 'SDR') specParts.push(vStream.VideoRange);
   const videoSpecLabel = specParts.join(' · ') || undefined;
-
-  const proxySummaryLabel =
-    proxyInfo?.mode === 'system_http' || proxyInfo?.mode === 'manual_http' || proxyInfo?.mode === 'socks5_bridge'
-      ? '代理'
-      : '直连';
-
-  const currentUserAgent = resolveEmbyUserAgent(currentServer?.userAgent, currentServer?.url);
-
-  const fallbackStreamCandidates =
-    currentServer && item && mediaSource && playSessionId
-      ? resolveEmbyFallbackStreamCandidates(
-          currentServer.url,
-          item.Id,
-          mediaSource,
-          playSessionId,
-          currentServer.accessToken,
-          upstreamStreamUrlRef.current || currentStreamUrl
-        )
-      : [];
-  const directStreamCandidate = fallbackStreamCandidates[0] || null;
-  const canRetryDirectStreamCandidate = Boolean(directStreamCandidate);
-
-  const startRelayPlayback = useCallback(
-    async (
-      targetUrl?: string,
-      opts?: { sliceTargetSec?: number; allowAfterFirstFrame?: boolean; requireSlice?: boolean }
-    ): Promise<boolean> => {
-      const liveServer = useAuthStore.getState().getCurrentServer();
-      const target =
-        targetUrl ||
-        upstreamStreamUrlRef.current ||
-        (currentStreamUrl && !/\/relay\//.test(currentStreamUrl) ? currentStreamUrl : null);
-      if (!liveServer || !target || !isTauriEnvironment()) return false;
-
-      const reqId = ++relayStartReqIdRef.current;
-      const ua = resolveEmbyUserAgent(liveServer.userAgent, liveServer.url);
-      const streamHeaders = buildEmbyStreamHeaders(liveServer.userId, liveServer.accessToken, {
-        userAgent: liveServer.userAgent,
-        serverUrl: liveServer.url,
-      });
-      const resolvedProxy = await resolveMpvProxyDetailed(
-        target,
-        proxyOverrideRef.current,
-        resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
-      );
-      const started = await invoke<{
-        token: string;
-        localUrl: string;
-        sliced?: boolean;
-        sliceStartSec?: number | null;
-      }>('start_stream_relay', {
-        request: {
-          url: target,
-          proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
-          headers: {
-            'User-Agent': ua,
-            ...streamHeaders,
-          },
-          sliceTargetSec: opts?.sliceTargetSec ?? null,
-          durationSec: effectiveDuration > 0 ? effectiveDuration : null,
-        },
-      });
-
-      if (
-        !isMountedRef.current ||
-        reqId !== relayStartReqIdRef.current ||
-        (!opts?.allowAfterFirstFrame && hasFirstFrameRef.current)
-      ) {
-        invoke('stop_stream_relay', { token: started.token }).catch(() => {});
-        return false;
-      }
-
-      if (opts?.requireSlice && !started.sliced) {
-        invoke('stop_stream_relay', { token: started.token }).catch(() => {});
-        return false;
-      }
-
-      const prevToken = activeRelayTokenRef.current;
-      if (prevToken && prevToken !== started.token) {
-        invoke('stop_stream_relay', { token: prevToken }).catch(() => {});
-      }
-
-      activeRelayTokenRef.current = started.token;
-      setUsingRelayStream(true);
-      setVideoError(null);
-      videoErrorRef.current = null;
-      setDiagnosticReport(null);
-      setDiagnosticCopied(false);
-      setStallNotice(null);
-      setStallReport(null);
-      setFirstFrameState(false);
-      setLoadingState(true);
-      updateBuffering(false);
-      hasInitialSeekedRef.current = false;
-      resetOutroForNewStream();
-      if (started.sliced) {
-        const sliceStart =
-          typeof started.sliceStartSec === 'number' && Number.isFinite(started.sliceStartSec)
-            ? started.sliceStartSec
-            : opts?.sliceTargetSec ?? initialTimeRef.current;
-        activeSliceStartSecRef.current = sliceStart;
-        preserveStreamTimestampsRef.current = true;
-        initialTimeRef.current = sliceStart;
-      } else {
-        activeSliceStartSecRef.current = null;
-        preserveStreamTimestampsRef.current = false;
-        preserveInitialTimeOnceRef.current = Boolean(opts?.allowAfterFirstFrame);
-        const resolvedInit = opts?.allowAfterFirstFrame
-          ? { seconds: initialTimeRef.current, skippedIntro: false }
-          : skipInitialIntroOnceRef.current
-          ? { seconds: 0, skippedIntro: false }
-          : resolveInitialPlaybackTime(initialTimeRef.current);
-        initialTimeRef.current = resolvedInit.seconds;
-      }
-      resetDeltaSeekSession();
-      pendingSeekRef.current = null;
-      setPendingSeekSeq(0);
-      syncBridgePlaybackState();
-      setCurrentStreamUrl(started.localUrl);
-      setReloadToken((t) => t + 1);
-      return true;
-    },
-    [
-      currentStreamUrl,
-      effectiveDuration,
-      resetDeltaSeekSession,
-      resetOutroForNewStream,
-      resolveInitialPlaybackTime,
-      setFirstFrameState,
-      setLoadingState,
-      syncBridgePlaybackState,
-      updateBuffering,
-    ]
-  );
-
-  const handlePlayFromStart = useCallback(() => {
-    resetDeltaSeekSession();
-    skipInitialIntroOnceRef.current = true;
-    preserveInitialTimeOnceRef.current = false;
-    relayFallbackAttemptedRef.current = false;
-    sliceAttemptedRef.current = false;
-    pendingSeekRef.current = null;
-    setPendingSeekSeq(0);
-    stopActiveRelay();
-    initialTimeRef.current = 0;
-    hasInitialSeekedRef.current = true;
-    lastValidTimeRef.current = 0;
-    updateTime(0);
-    setFirstFrameState(false);
-    setLoadingState(true);
-    updateBuffering(false);
-    setStallNotice(null);
-    setStallReport(null);
-    setVideoError(null);
-    videoErrorRef.current = null;
-    syncBridgePlaybackState();
-    if (upstreamStreamUrlRef.current && upstreamStreamUrlRef.current !== currentStreamUrl) {
-      setCurrentStreamUrl(upstreamStreamUrlRef.current);
-    } else {
-      setReloadToken((t) => t + 1);
-    }
-    showMiniHud({
-      icon: 'info',
-      label: '已重置为从 00:00 重新起播',
-    });
-  }, [
-    currentStreamUrl,
-    resetDeltaSeekSession,
-    setFirstFrameState,
-    setLoadingState,
-    showMiniHud,
-    stopActiveRelay,
-    syncBridgePlaybackState,
-    updateBuffering,
-    updateTime,
-  ]);
-
-  // 诊断、中转与备选直连探测全程严格复用当前服务器唯一 UA，严禁自动切换或试探其他 UA
-  const runStreamDiagnostic = useCallback(
-    async (autoRelayIfReachable: boolean) => {
-      const liveServer = useAuthStore.getState().getCurrentServer();
-      const target =
-        upstreamStreamUrlRef.current ||
-        (currentStreamUrl && !/\/relay\//.test(currentStreamUrl) ? currentStreamUrl : null);
-      if (!liveServer || !target || !isTauriEnvironment()) return;
-
-      const reqId = ++diagReqIdRef.current;
-      setDiagnosingStream(true);
-      try {
-        const ua = resolveEmbyUserAgent(liveServer.userAgent, liveServer.url);
-        const streamHeaders = buildEmbyStreamHeaders(liveServer.userId, liveServer.accessToken, {
-          userAgent: liveServer.userAgent,
-          serverUrl: liveServer.url,
-        });
-        const resolvedProxy = await resolveMpvProxyDetailed(
-          target,
-          proxyOverrideRef.current,
-          resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
-        );
-        const report = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
-          request: {
-            url: target,
-            proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
-            headers: {
-              'User-Agent': ua,
-              ...streamHeaders,
-            },
-          },
-        });
-        if (reqId !== diagReqIdRef.current) return;
-        if (typeof report.midRangeSupported === 'boolean') {
-          setProbedMidRangeSupported(report.midRangeSupported);
-        }
-        if (typeof report.hasMkvCues === 'boolean') {
-          const detailStatus: MkvCuesStatus =
-            report.mkvCuesStatus ?? (report.hasMkvCues ? 'valid' : 'missing');
-          const detailCov =
-            typeof report.mkvCuesCoverageSec === 'number' ? report.mkvCuesCoverageSec : null;
-          setProbedMkvCues(report.hasMkvCues);
-          setProbedMkvCuesDetail({ status: detailStatus, coverageSec: detailCov });
-        }
-
-        if (autoRelayIfReachable && report.reachable && !relayFallbackAttemptedRef.current) {
-          relayFallbackAttemptedRef.current = true;
-          try {
-            const ok = await startRelayPlayback(target);
-            if (ok) {
-              return;
-            }
-            if (reqId !== diagReqIdRef.current) return;
-          } catch (relayErr) {
-            console.warn('[Auto Relay Fallback Failed]', relayErr);
-          }
-        }
-
-        if (
-          !report.reachable &&
-          autoRelayIfReachable &&
-          !altCandidateFallbackAttemptedRef.current &&
-          item &&
-          mediaSource &&
-          playSessionId
-        ) {
-          const candidates = resolveEmbyFallbackStreamCandidates(
-            liveServer.url,
-            item.Id,
-            mediaSource,
-            playSessionId,
-            liveServer.accessToken,
-            target
-          ).slice(0, 2);
-
-          for (const candidateUrl of candidates) {
-            const candidateProxy = await resolveMpvProxyDetailed(
-              candidateUrl,
-              proxyOverrideRef.current,
-              resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
-            );
-            const altReport = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
-              request: {
-                url: candidateUrl,
-                proxyUrl: (candidateProxy.rustProxy ?? candidateProxy.effectiveProxy) || null,
-                headers: {
-                  'User-Agent': ua,
-                  ...streamHeaders,
-                },
-              },
-            });
-            if (reqId !== diagReqIdRef.current) return;
-
-            if (altReport.reachable) {
-              altCandidateFallbackAttemptedRef.current = true;
-              relayFallbackAttemptedRef.current = false;
-              stopActiveRelay();
-              setDiagnosticReport(null);
-              setDiagnosticCopied(false);
-              setStallNotice(null);
-              setStallReport(null);
-              setVideoError(null);
-              videoErrorRef.current = null;
-              setFirstFrameState(false);
-              setLoadingState(true);
-              updateBuffering(false);
-              hasInitialSeekedRef.current = false;
-              resetOutroForNewStream();
-              upstreamStreamUrlRef.current = candidateUrl;
-              setCurrentStreamUrl(candidateUrl);
-              setReloadToken((t) => t + 1);
-              syncBridgePlaybackState();
-              return;
-            }
-          }
-        }
-
-        setDiagnosticReport(report);
-      } catch (diagErr) {
-        console.warn('[Stream Diagnostic Error]', diagErr);
-      } finally {
-        if (reqId === diagReqIdRef.current) {
-          setDiagnosingStream(false);
-        }
-      }
-    },
-    [
-      currentStreamUrl,
-      item,
-      mediaSource,
-      playSessionId,
-      resetOutroForNewStream,
-      setFirstFrameState,
-      setLoadingState,
-      startRelayPlayback,
-      stopActiveRelay,
-      showMiniHud,
-      syncBridgePlaybackState,
-      updateBuffering,
-    ]
-  );
-
-  useEffect(() => {
-    runStreamDiagnosticRef.current = runStreamDiagnostic;
-  }, [runStreamDiagnostic]);
-
-  // 本地透明中转 (/relay/) 或预加载流 (/stream/) 活跃且尚未稳定出画/寻址/缓冲期间，
-  // 轻量轮询 Rust 传输字节计数，补齐 libmpv 解复用/寻址期 cache-speed=0 的真实网速与 Range 轨迹。
-  useEffect(() => {
-    const tokenMatch = currentStreamUrl?.match(
-      /^https?:\/\/127\.0\.0\.1:\d+\/(?:relay|stream)\/([^/?#]+)/
-    );
-    const localToken = tokenMatch?.[1] || null;
-    if (!isTauriEnvironment() || !localToken) {
-      transferSampleRef.current = null;
-      setTransferStats(null);
-      return;
-    }
-
-    const needsSpeedFallback =
-      !hasFirstFrame || isLoadingVideo || isBuffering || Boolean(telemetry.isSeeking);
-    if (!needsSpeedFallback) {
-      return;
-    }
-
-    let cancelled = false;
-    const poll = async () => {
-      if (cancelled) return;
-      try {
-        const stats = await invoke<StreamTransferStats | null>('get_stream_transfer_stats', {
-          token: localToken,
-        });
-        if (cancelled || !stats) return;
-        setTransferStats(stats);
-        const now = Date.now();
-        const prev = transferSampleRef.current;
-        if (!prev || prev.token !== localToken) {
-          transferSampleRef.current = { token: localToken, bytes: stats.bytesSent, at: now };
-        } else if (now - prev.at >= 250) {
-          const dt = now - prev.at;
-          const delta = stats.bytesSent - prev.bytes;
-          transferSampleRef.current = { token: localToken, bytes: stats.bytesSent, at: now };
-          if (now - lastMpvNonZeroSpeedAtRef.current > 1500) {
-            const spd = delta > 0 ? Math.round((delta * 1000) / dt) : 0;
-            networkSpeedRef.current = spd;
-            setNetworkSpeed(spd);
-          }
-        }
-      } catch {
-        // 忽略瞬时统计查询异常
-      }
-    };
-
-    void poll();
-    const timer = window.setInterval(() => void poll(), 500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [currentStreamUrl, hasFirstFrame, isLoadingVideo, isBuffering, telemetry.isSeeking]);
-
-  // 8 秒 0 首帧卡滞看门狗：探测链路可用性与 Range 支持（严禁自动更换 UA），必要时切入内置中转并提供从头播放与诊断日志复制
-  useEffect(() => {
-    if (
-      engineType !== 'mpv' ||
-      !isTauriEnvironment() ||
-      hasFirstFrame ||
-      Boolean(videoError) ||
-      (!isLoadingVideo && !isBuffering) ||
-      !currentStreamUrl
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    const startedAt = Date.now();
-    const timer = window.setTimeout(async () => {
-      if (cancelled || hasFirstFrameRef.current || videoErrorRef.current) return;
-      const cacheDur = telemetryRef.current.cacheDuration ?? 0;
-      if (cacheDur > 0.1) return;
-
-      const liveServer = useAuthStore.getState().getCurrentServer();
-      const target =
-        upstreamStreamUrlRef.current ||
-        (currentStreamUrl && !/\/relay\//.test(currentStreamUrl) ? currentStreamUrl : null);
-
-      let report: StreamDiagnosticReport | null = null;
-      if (liveServer && target) {
-        const reqId = ++diagReqIdRef.current;
-        try {
-          const ua = resolveEmbyUserAgent(liveServer.userAgent, liveServer.url);
-          const streamHeaders = buildEmbyStreamHeaders(liveServer.userId, liveServer.accessToken, {
-            userAgent: liveServer.userAgent,
-            serverUrl: liveServer.url,
-          });
-          const resolvedProxy = await resolveMpvProxyDetailed(
-            target,
-            proxyOverrideRef.current,
-            resolveServerPlaybackProxyOptions(liveServer, useAuthStore.getState().globalProxyConfig)
-          );
-          const probed = await invoke<StreamDiagnosticReport>('diagnose_stream_url', {
-            request: {
-              url: target,
-              proxyUrl: (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null,
-              headers: {
-                'User-Agent': ua,
-                ...streamHeaders,
-              },
-            },
-          });
-          if (cancelled || reqId !== diagReqIdRef.current || hasFirstFrameRef.current) return;
-          report = probed;
-          if (typeof probed.midRangeSupported === 'boolean') {
-            setProbedMidRangeSupported(probed.midRangeSupported);
-          }
-          if (typeof probed.hasMkvCues === 'boolean') {
-            const detailStatus: MkvCuesStatus =
-              probed.mkvCuesStatus ?? (probed.hasMkvCues ? 'valid' : 'missing');
-            const detailCov =
-              typeof probed.mkvCuesCoverageSec === 'number' ? probed.mkvCuesCoverageSec : null;
-            setProbedMkvCues(probed.hasMkvCues);
-            setProbedMkvCuesDetail({ status: detailStatus, coverageSec: detailCov });
-            const probeKey = `${liveServer.id}::${item?.Id || ''}::${mediaSource?.Id || target}`;
-            probedMkvCuesByKeyRef.current.set(probeKey, {
-              hasMkvCues: probed.hasMkvCues,
-              status: detailStatus,
-              coverageSec: detailCov,
-              midRangeSupported: probed.midRangeSupported ?? null,
-            });
-          }
-
-          const serverHost = extractHostFromUrl(liveServer.url)?.host;
-          const foundRedirectHosts: string[] = [];
-          for (const hop of probed.hops || []) {
-            for (const candidate of [hop.url, hop.location]) {
-              if (!candidate) continue;
-              const parsed = extractHostFromUrl(candidate);
-              if (
-                parsed &&
-                parsed.host &&
-                parsed.host !== serverHost &&
-                !foundRedirectHosts.includes(parsed.host)
-              ) {
-                foundRedirectHosts.push(parsed.host);
-              }
-            }
-          }
-          if (foundRedirectHosts.length > 0) {
-            setCurrentRedirectHosts(foundRedirectHosts);
-          }
-        } catch {
-          // 忽略探测异常，继续后续降级判定
-        }
-      }
-
-      if (cancelled || hasFirstFrameRef.current || videoErrorRef.current) return;
-
-      const action = decideStallRecoveryAction({
-        elapsedMs: Date.now() - startedAt,
-        hasFirstFrame: hasFirstFrameRef.current,
-        cacheDuration: telemetryRef.current.cacheDuration ?? 0,
-        isMpv: true,
-        hasError: Boolean(videoErrorRef.current),
-        usingRelay: usingRelayStream,
-        relayAlreadyAttempted: relayFallbackAttemptedRef.current,
-        sliceAlreadyAttempted: sliceAttemptedRef.current,
-        diagnosticReachable: report?.reachable,
-        diagnosticFinalStatus: report?.finalStatus ?? null,
-        midRangeSupported: report?.midRangeSupported ?? null,
-        hasMkvCues: report?.hasMkvCues ?? null,
-        isMkvMedia: Boolean(report?.isMkv) || isMkvMediaRef.current,
-        mkvCuesStatus: report?.mkvCuesStatus ?? null,
-        mkvCuesCoverageSec: report?.mkvCuesCoverageSec ?? null,
-        demuxerOpened: Boolean(telemetryRef.current.currentDemuxer),
-        seekable: telemetryRef.current.seekable,
-        isSeeking: Boolean(telemetryRef.current.isSeeking),
-        activeDownloadSpeed: networkSpeedRef.current,
-        targetInitialTime: initialTimeRef.current,
-      });
-
-      if (action === 'try_mkv_slice' && target) {
-        sliceAttemptedRef.current = true;
-        try {
-          const ok = await startRelayPlayback(target, {
-            sliceTargetSec: initialTimeRef.current,
-            requireSlice: true,
-          });
-          if (ok) {
-            return;
-          }
-        } catch (sliceErr) {
-          console.warn('[Stall Watchdog MKV Slice Failed]', sliceErr);
-        }
-      }
-
-      if (action === 'try_relay' && target) {
-        relayFallbackAttemptedRef.current = true;
-        try {
-          const ok = await startRelayPlayback(target);
-          if (ok) return;
-        } catch (relayErr) {
-          console.warn('[Stall Watchdog Relay Failed]', relayErr);
-        }
-      }
-
-      if (cancelled || hasFirstFrameRef.current || videoErrorRef.current) return;
-
-      if (report) {
-        setDiagnosticReport(report);
-        setStallReport(report);
-      }
-
-      if (action === 'show_non_range_prompt') {
-        setStallNotice('当前线路暂不支持续播跳转，建议从头播放。');
-      } else if (action === 'show_seeking_prompt' || action === 'try_mkv_slice') {
-        setStallNotice('定位耗时较长，可稍候或从头播放。');
-      } else if (action === 'show_manual_prompt' || action === 'try_relay') {
-        setStallNotice(
-          initialTimeRef.current > 15
-            ? '加载耗时较长，可尝试从头播放或重新加载。'
-            : '加载耗时较长，可尝试重新加载。'
-        );
-      }
-    }, 8000);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [
-    engineType,
-    hasFirstFrame,
-    videoError,
-    isLoadingVideo,
-    isBuffering,
-    currentStreamUrl,
-    reloadToken,
-    usingRelayStream,
-    startRelayPlayback,
-    showMiniHud,
-  ]);
-
-  // 播放中拖动进度条卡滞看门狗（8s 停滞自动切片/中转，15s 慢扫自动切片直跳），全程非阻塞轻量提示
-  useEffect(() => {
-    const pending = pendingSeekRef.current;
-    if (
-      engineType !== 'mpv' ||
-      !isTauriEnvironment() ||
-      !hasFirstFrame ||
-      isLoadingVideo ||
-      Boolean(videoError) ||
-      !pending ||
-      pendingSeekSeq <= 0 ||
-      (!isBuffering && !telemetry.isSeeking)
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    const seq = pending.seq;
-
-    const runCheck = async () => {
-      const curPending = pendingSeekRef.current;
-      if (
-        cancelled ||
-        !curPending ||
-        curPending.seq !== seq ||
-        !hasFirstFrameRef.current ||
-        isLoadingVideoRef.current ||
-        Boolean(videoErrorRef.current) ||
-        (!isBufferingRef.current && !telemetryRef.current.isSeeking)
-      ) {
-        return;
-      }
-
-      const elapsedMs = Date.now() - curPending.startedAt;
-      const action = decideMidSeekRecoveryAction({
-        elapsedMs,
-        isMpv: true,
-        hasFirstFrame: hasFirstFrameRef.current,
-        hasError: Boolean(videoErrorRef.current),
-        isSeeking: Boolean(telemetryRef.current.isSeeking),
-        isBuffering: isBufferingRef.current,
-        cacheDuration: telemetryRef.current.cacheDuration ?? 0,
-        activeDownloadSpeed: networkSpeedRef.current,
-        targetSeconds: curPending.targetSec,
-        isMkvMedia: isMkvMediaRef.current,
-        midRangeSupported: effectiveMidRangeSupportedRef.current,
-        hasMkvCues: effectiveMkvCuesRef.current,
-        mkvCuesStatus: effectiveMkvCuesStatusRef.current,
-        mkvCuesCoverageSec: effectiveMkvCuesCoverageSecRef.current,
-        usingRelay: usingRelayStream,
-        sliceAlreadyAttempted: curPending.sliceAttempted,
-        relayAlreadyAttempted: curPending.relayAttempted,
-      });
-
-      if (action === 'none') return;
-
-      if (action === 'show_non_range_hint') {
-        showMiniHud({
-          icon: 'info',
-          label: '当前视频暂不支持跳转进度',
-          subLabel: '建议从头播放或切换线路',
-          progressWarn: true,
-        });
-        return;
-      }
-
-      if (action === 'try_mkv_slice') {
-        curPending.sliceAttempted = true;
-        initialTimeRef.current = curPending.targetSec;
-        showMiniHud({
-          icon: 'info',
-          label: `正在定位至 ${formatTime(curPending.targetSec)}`,
-        });
-        try {
-          const ok = await startRelayPlayback(undefined, {
-            sliceTargetSec: curPending.targetSec,
-            allowAfterFirstFrame: true,
-            requireSlice: true,
-          });
-          if (ok || cancelled) return;
-        } catch (err) {
-          console.warn('[Mid-Seek MKV Slice Failed]', err);
-        }
-
-        if (!cancelled && !usingRelayStream && !curPending.relayAttempted) {
-          curPending.relayAttempted = true;
-          initialTimeRef.current = curPending.targetSec;
-          try {
-            const okRelay = await startRelayPlayback(undefined, {
-              allowAfterFirstFrame: true,
-            });
-            if (okRelay || cancelled) return;
-          } catch (relayErr) {
-            console.warn('[Mid-Seek Relay Fallback Failed]', relayErr);
-          }
-        }
-        return;
-      }
-
-      if (action === 'try_relay') {
-        curPending.relayAttempted = true;
-        initialTimeRef.current = curPending.targetSec;
-        showMiniHud({
-          icon: 'info',
-          label: `正在定位至 ${formatTime(curPending.targetSec)}`,
-        });
-        try {
-          await startRelayPlayback(undefined, {
-            allowAfterFirstFrame: true,
-          });
-        } catch (relayErr) {
-          console.warn('[Mid-Seek Relay Failed]', relayErr);
-        }
-        return;
-      }
-
-      if (action === 'show_manual_hint') {
-        showMiniHud({
-          icon: 'info',
-          label: `正在努力定位至 ${formatTime(curPending.targetSec)}`,
-          subLabel: '若长时间无响应可尝试切换代理或重播',
-          progressWarn: true,
-        });
-      }
-    };
-
-    const elapsedNow = Date.now() - pending.startedAt;
-    const t8 = window.setTimeout(() => void runCheck(), Math.max(200, 8000 - elapsedNow));
-    const t15 = window.setTimeout(() => void runCheck(), Math.max(400, 15000 - elapsedNow));
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(t8);
-      window.clearTimeout(t15);
-    };
-  }, [
-    engineType,
-    hasFirstFrame,
-    isLoadingVideo,
-    videoError,
-    pendingSeekSeq,
-    isBuffering,
-    telemetry.isSeeking,
-    usingRelayStream,
-    startRelayPlayback,
-    showMiniHud,
-  ]);
-
-  const handleRetryDirect = (overrideMode?: StreamProxyOverride) => {
-    if (!currentServer || !item || !mediaSource || !playSessionId) return;
-    if (overrideMode) {
-      setProxyOverride(overrideMode);
-      proxyOverrideRef.current = overrideMode;
-    }
-    diagReqIdRef.current += 1;
-    relayFallbackAttemptedRef.current = false;
-    altCandidateFallbackAttemptedRef.current = false;
-    sliceAttemptedRef.current = false;
-    preserveInitialTimeOnceRef.current = false;
-    pendingSeekRef.current = null;
-    setPendingSeekSeq(0);
-    stopActiveRelay();
-    setDiagnosticReport(null);
-    setDiagnosticCopied(false);
-    setStallNotice(null);
-    setStallReport(null);
-    setFirstFrameState(false);
-    setLoadingState(true);
-    updateBuffering(false);
-    setVideoError(null);
-    videoErrorRef.current = null;
-    hasInitialSeekedRef.current = false;
-    resetOutroForNewStream();
-    syncBridgePlaybackState();
-    const resolved = skipInitialIntroOnceRef.current
-      ? { seconds: 0, skippedIntro: false }
-      : resolveInitialPlaybackTime(initialTimeRef.current);
-    initialTimeRef.current = resolved.seconds;
-    const directUrl = buildStreamUrlForEngine(
-      currentServer.url,
-      item.Id,
-      mediaSource,
-      playSessionId,
-      currentServer.accessToken,
-      engineType
-    );
-    upstreamStreamUrlRef.current = directUrl;
-    setCurrentStreamUrl(directUrl);
-    setReloadToken((t) => t + 1);
-  };
-
-  const handleRetryWithUrl = (targetUrl: string) => {
-    diagReqIdRef.current += 1;
-    relayFallbackAttemptedRef.current = false;
-    altCandidateFallbackAttemptedRef.current = false;
-    sliceAttemptedRef.current = false;
-    preserveInitialTimeOnceRef.current = false;
-    pendingSeekRef.current = null;
-    setPendingSeekSeq(0);
-    stopActiveRelay();
-    setDiagnosticReport(null);
-    setDiagnosticCopied(false);
-    setStallNotice(null);
-    setStallReport(null);
-    setFirstFrameState(false);
-    setLoadingState(true);
-    updateBuffering(false);
-    setVideoError(null);
-    videoErrorRef.current = null;
-    hasInitialSeekedRef.current = false;
-    resetOutroForNewStream();
-    syncBridgePlaybackState();
-    upstreamStreamUrlRef.current = targetUrl;
-    setCurrentStreamUrl(targetUrl);
-    setReloadToken((t) => t + 1);
-  };
-
-  const renegotiateAndRetryPlayback = async () => {
-    const liveServer = useAuthStore.getState().getCurrentServer();
-    if (!liveServer || !item) {
-      handleRetryDirect();
-      return;
-    }
-    diagReqIdRef.current += 1;
-    relayFallbackAttemptedRef.current = false;
-    altCandidateFallbackAttemptedRef.current = false;
-    sliceAttemptedRef.current = false;
-    preserveInitialTimeOnceRef.current = false;
-    pendingSeekRef.current = null;
-    setPendingSeekSeq(0);
-    stopActiveRelay();
-    setDiagnosticReport(null);
-    setDiagnosticCopied(false);
-    setStallNotice(null);
-    setStallReport(null);
-    setVideoError(null);
-    videoErrorRef.current = null;
-    setFirstFrameState(false);
-    setLoadingState(true);
-    updateBuffering(false);
-    hasInitialSeekedRef.current = false;
-    resetOutroForNewStream();
-    syncBridgePlaybackState();
-
-    try {
-      const session = await fetchAndPreparePlaybackSession(
-        liveServer,
-        item.Id,
-        engineType,
-        item
-      );
-      const preserveSec = Math.max(
-        0,
-        lastValidTimeRef.current || initialTimeRef.current || session.initialTime || 0
-      );
-      upstreamStreamUrlRef.current = session.streamUrl;
-      initialTimeRef.current = preserveSec;
-      hasInitialSeekedRef.current = preserveSec <= 0;
-      setChapters(session.item.Chapters || []);
-      setPlaybackContext({
-        ...session,
-        initialTime: preserveSec,
-      });
-      setCurrentStreamUrl(session.streamUrl);
-      setReloadToken((t) => t + 1);
-    } catch (err) {
-      console.warn('[Renegotiate PlaybackInfo Failed, falling back to retry]', err);
-      handleRetryDirect();
-    }
-  };
-
-  const applyUaSwitchAndRetry = async (nextUa: string) => {
-    if (!currentServer) return;
-    const normalized = nextUa.trim() || undefined;
-    useAuthStore.getState().updateServer(currentServer.id, { userAgent: normalized });
-    await renegotiateAndRetryPlayback();
-  };
-
-  const handleQuickSwitchUa = async (nextUa: string) => {
-    if (!currentServer) return;
-    const normalized = nextUa.trim();
-    const currentNormalized = (currentServer.userAgent || '').trim();
-    if (normalized === currentNormalized) return;
-
-    if (isCustomClientUserAgent(normalized)) {
-      setPendingUaSwitch(normalized);
-      return;
-    }
-
-    await applyUaSwitchAndRetry(normalized);
-  };
-
-  const handleCopyDiagnostic = async () => {
-    const activeReport = diagnosticReport || stallReport;
-    const lines = [
-      `【Nocta 媒体流错误诊断】`,
-      `错误描述: ${videoError || stallNotice || '-'}`,
-      `播放内核: ${engineType} (${usingRelayStream ? '内置透明中转' : '直连'} · demuxer=${telemetry.currentDemuxer || 'auto'})`,
-      `服务器: ${currentServer?.name || '-'} (${currentServer?.url || '-'})`,
-      `代理路线: ${proxyInfo?.configuredProxy || proxyInfo?.effectiveProxy || proxySummaryLabel}`,
-      `User-Agent: ${activeReport?.userAgent || currentUserAgent}`,
-      `媒体源 Container: ${mediaSource?.Container || '-'} · IsRemote: ${String(Boolean(mediaSource?.IsRemote))}`,
-      `DirectStreamUrl: ${redactUrlForReport(mediaSource?.DirectStreamUrl)}`,
-      `探测结论: ${activeReport?.summary || (diagnosingStream ? '探测中' : '未探测')}`,
-      `中段 Range / MKV Cues: midRangeSupported=${String(activeReport?.midRangeSupported ?? 'unknown')} · isMkv=${String(Boolean(activeReport?.isMkv))} · hasMkvCues=${String(activeReport?.hasMkvCues ?? 'unknown')} · cuesStatus=${activeReport?.mkvCuesStatus ?? effectiveMkvCuesStatusRef.current ?? 'unknown'}${activeReport?.mkvCuesCoverageSec != null ? ` (${formatTime(activeReport.mkvCuesCoverageSec)})` : ''}`,
-      `MPV 遥测快照: state=${engineRef.current?.state || '-'} · vo=${String(telemetry.voConfigured ?? '-')} · seekable=${String(telemetry.seekable ?? '-')} · partial=${String(telemetry.partiallySeekable ?? '-')} · seeking=${String(telemetry.isSeeking ?? '-')} · cacheDur=${(telemetry.cacheDuration ?? 0).toFixed(2)}s · streamPos=${telemetry.streamPos ?? 0} · initialTime=${Math.floor(initialTimeRef.current)}s`,
-      ...(transferStats
-        ? [
-            `中转传输: sent=${formatFileSize(transferStats.bytesSent)} (${transferStats.bytesSent}B) · reqs=${transferStats.requestCount}`,
-            ...transferStats.recentRequests.map((entry, idx) => `  [Relay ${idx + 1}] ${entry}`),
-          ]
-        : []),
-      ...(activeReport?.hops || []).map((hop) =>
-        [
-          `[Hop ${hop.hop}] status=${hop.status ?? 'ERR'} ${hop.statusText || ''}`.trim(),
-          `  url=${hop.url}`,
-          hop.location ? `  location=${hop.location}` : null,
-          hop.server ? `  server=${hop.server}` : null,
-          hop.cfRay || hop.cfMitigated
-            ? `  cf-ray=${hop.cfRay || '-'} cf-mitigated=${hop.cfMitigated || '-'}`
-            : null,
-          hop.contentType ? `  content-type=${hop.contentType}` : null,
-          hop.contentRange ? `  content-range=${hop.contentRange}` : null,
-          hop.acceptRanges ? `  accept-ranges=${hop.acceptRanges}` : null,
-          hop.error ? `  error=${hop.error}` : null,
-          hop.bodySnippet ? `  body=${hop.bodySnippet}` : null,
-        ]
-          .filter(Boolean)
-          .join('\n')
-      ),
-    ];
-
-    try {
-      await navigator.clipboard.writeText(lines.join('\n'));
-      setDiagnosticCopied(true);
-      window.setTimeout(() => setDiagnosticCopied(false), 2000);
-    } catch (e) {
-      console.warn('复制诊断日志失败', e);
-    }
-  };
-
-  const handleSwitchToMpv = () => {
-    setVideoError(null);
-    videoErrorRef.current = null;
-    setFirstFrameState(false);
-    setLoadingState(true);
-    updateBuffering(false);
-    setStallNotice(null);
-    setStallReport(null);
-    hasInitialSeekedRef.current = false;
-    syncBridgePlaybackState();
-    setEngineType('mpv');
-  };
-
-  // macOS 原生全屏时，mpv 窗口会盖住 WebView；改用独立透明浮层承载 OSD 与弹幕。
-  // 其他平台与窗口模式完全沿用原有单窗口渲染路径。
-  const canUseMacOsdOverlay = isTauriEnvironment() && IS_MACOS && engineType === 'mpv';
-
-  const containerLowerForCues = (mediaSource?.Container || '').toLowerCase();
-  const isMkvMedia =
-    telemetry.currentDemuxer === 'mkv' ||
-    containerLowerForCues.includes('mkv') ||
-    containerLowerForCues.includes('matroska') ||
-    Boolean(mediaSource?.Path && /\.mkv(\?|$)/i.test(mediaSource.Path)) ||
-    Boolean(diagnosticReport?.isMkv) ||
-    Boolean(stallReport?.isMkv);
-
-  const effectiveMkvCues =
-    probedMkvCues ?? diagnosticReport?.hasMkvCues ?? stallReport?.hasMkvCues ?? null;
-  const effectiveMkvCuesStatus: MkvCuesStatus | null =
-    probedMkvCuesDetail?.status ??
-    diagnosticReport?.mkvCuesStatus ??
-    stallReport?.mkvCuesStatus ??
-    (effectiveMkvCues === true ? 'valid' : effectiveMkvCues === false ? 'missing' : null);
-  const effectiveMkvCuesCoverageSec: number | null =
-    probedMkvCuesDetail?.coverageSec ??
-    diagnosticReport?.mkvCuesCoverageSec ??
-    stallReport?.mkvCuesCoverageSec ??
-    null;
-  const effectiveMidRangeSupported: boolean | null =
-    probedMidRangeSupported ??
-    diagnosticReport?.midRangeSupported ??
-    stallReport?.midRangeSupported ??
-    null;
-
-  isMkvMediaRef.current = isMkvMedia;
-  effectiveMkvCuesRef.current = effectiveMkvCues;
-  effectiveMkvCuesStatusRef.current = effectiveMkvCuesStatus;
-  effectiveMkvCuesCoverageSecRef.current = effectiveMkvCuesCoverageSec;
-  effectiveMidRangeSupportedRef.current = effectiveMidRangeSupported;
 
   const livePlayerState = usePlayerStore.getState();
   const osdSyncPayload: OsdSyncPayload | null = item
@@ -4396,195 +2699,62 @@ export const PlayerPage: React.FC = () => {
     storeRevisionRef.current,
   ].join('|');
 
-  const handleOsdCommand = (cmd: OsdCommand) => {
-    switch (cmd.type) {
-      case 'toggle-play':
-        handleTogglePlay();
-        break;
-      case 'seek':
-        handleSeek(cmd.seconds);
-        break;
-      case 'seek-delta':
-        handleSeekDelta(cmd.delta);
-        break;
-      case 'volume':
-        handleVolumeChange(cmd.volume);
-        break;
-      case 'volume-delta':
-        handleVolumeChange(volume + cmd.delta, true);
-        break;
-      case 'toggle-mute':
-        handleVolumeChange(volume > 0 ? 0 : 100, true);
-        break;
-      case 'rate':
-        handleRateChange(cmd.rate);
-        break;
-      case 'rate-step':
-        handleStepRate(cmd.direction);
-        break;
-      case 'rate-temp':
-        if (cmd.rate !== null) {
-          if (preOverlayTempRateRef.current === null) {
-            preOverlayTempRateRef.current = playbackRate;
-          }
-          setFastForwardRate(cmd.rate);
-          handleRateChange(cmd.rate, false);
-        } else {
-          setFastForwardRate(null);
-          if (preOverlayTempRateRef.current !== null) {
-            const restore = preOverlayTempRateRef.current;
-            preOverlayTempRateRef.current = null;
-            handleRateChange(restore, false);
-          }
-        }
-        break;
-      case 'frame-step':
-        handleFrameStep(cmd.direction);
-        break;
-      case 'toggle-danmaku':
-        handleToggleDanmakuWithHud();
-        break;
-      case 'danmaku-offset-delta':
-        handleAdjustDanmakuOffset(cmd.delta);
-        break;
-      case 'sub-delay-delta':
-        handleAdjustSubDelay(cmd.delta);
-        break;
-      case 'osd-visibility':
-        setOverlayOsdVisible(cmd.visible);
-        if (typeof cmd.safeMaxSubPos === 'number') {
-          setOsdSafeMaxSubPos(cmd.safeMaxSubPos);
-        }
-        break;
-      case 'sub-pos-preview':
-        setIsSubPosPreviewing(Boolean(cmd.active));
-        break;
-      case 'toggle-fullscreen':
-        handleToggleFullscreen();
-        break;
-      case 'toggle-window-mode':
-        handleToggleWindowMode();
-        break;
-      case 'back':
-        handleBack();
-        break;
-      case 'home':
-        handleHome();
-        break;
-      case 'select-audio':
-        handleSelectAudioTrack(cmd.id);
-        break;
-      case 'cycle-audio':
-        handleCycleAudio();
-        break;
-      case 'select-subtitle':
-        handleSelectSubtitleTrack(cmd.id);
-        break;
-      case 'cycle-subtitle':
-        handleCycleSubtitle();
-        break;
-      case 'select-secondary-subtitle':
-        handleSelectSecondarySubtitleTrack(cmd.id);
-        break;
-      case 'mark-intro-end':
-        handleMarkIntroEnd(cmd.seconds);
-        break;
-      case 'mark-outro-start':
-        handleMarkOutroStart(cmd.seconds);
-        break;
-      case 'clear-skip':
-        handleClearSkipSegment(cmd.field);
-        break;
-      case 'update-skip-settings':
-        updateSkipSettings(cmd.patch);
-        break;
-      case 'set-seek-step':
-        updatePlayerPreferences({ seekStepSeconds: cmd.seconds });
-        break;
-      case 'skip-intro':
-        handleSkipIntro();
-        break;
-      case 'skip-outro':
-        handleSkipOutro();
-        break;
-      case 'cancel-outro':
-        handleCancelOutro();
-        break;
-      case 'screenshot':
-        handleTakeScreenshot();
-        break;
-      case 'toggle-remaining-time':
-        updatePlayerPreferences({ showRemainingTime: !playerPreferences.showRemainingTime });
-        break;
-      case 'set-ab-loop':
-        handleSetAbLoop(cmd.point);
-        break;
-      case 'sync-player-store':
-        applyingOverlayPatchRef.current = true;
-        try {
-          usePlayerStore.getState().applyRemoteStoreSnapshot(cmd.patch, true);
-        } finally {
-          applyingOverlayPatchRef.current = false;
-        }
-        break;
-      case 'sync-danmu-store':
-        useDanmuStore.getState().syncServersFromRemote(cmd.servers, cmd.activeServerId, true);
-        break;
-      case 'sync-proxy-config':
-        useAuthStore.getState().updateGlobalProxyConfig(cmd.config);
-        handleHotReloadStreamWithProxy(proxyOverride);
-        break;
-      case 'comments-loaded':
-        handleCommentsLoaded(cmd.comments, cmd.sourceDuration, cmd.meta);
-        break;
-      case 're-auto-match':
-        triggerDanmakuLoad(true);
-        break;
-      case 'dismiss-duration-alert':
-        setDurationAlert(null);
-        break;
-      case 'select-season':
-        handleSelectSeasonInDrawer(cmd.seasonId);
-        break;
-      case 'select-episode': {
-        const ep = episodes.find((e) => e.Id === cmd.episodeId);
-        if (ep) switchToEpisode(ep);
-        break;
-      }
-      case 'next-episode':
-        if (nextEpisode) switchToEpisode(nextEpisode);
-        break;
-      case 'prev-episode':
-        if (prevEpisode) switchToEpisode(prevEpisode);
-        break;
-      case 'cancel-auto-next':
-        setCancelAutoNext(true);
-        setAutoNextCountdown(null);
-        break;
-      case 'select-media-source': {
-        const ms = availableMediaSources.find((m) => m.Id === cmd.mediaSourceId);
-        if (ms) switchMediaSource(ms);
-        break;
-      }
-      case 'change-proxy-override':
-        handleHotReloadStreamWithProxy(cmd.mode);
-        break;
-      case 'reload-stream':
-        handleHotReloadStreamWithProxy(proxyOverride);
-        break;
-      case 'toggle-bottom-align':
-        if (layoutKey) {
-          setVideoLayout(layoutKey, { bottomAlign: !currentLayout.bottomAlign });
-        }
-        break;
-      case 'cycle-aspect': {
-        const order: VideoAspectPreset[] = ['auto', '16:9', '21:9', '4:3', 'fill'];
-        const next = order[(order.indexOf(playerPreferences.videoAspect) + 1) % order.length];
-        updatePlayerPreferences({ videoAspect: next });
-        break;
-      }
-    }
-  };
+  const { handleOsdCommand } = useOsdCommandRouter({
+    volume,
+    playbackRate,
+    playerPreferences,
+    proxyOverride,
+    layoutKey,
+    currentLayoutBottomAlign: currentLayout.bottomAlign,
+    episodes,
+    nextEpisode,
+    prevEpisode,
+    availableMediaSources,
+    applyingOverlayPatchRef,
+    setFastForwardRate,
+    setOverlayOsdVisible,
+    setOsdSafeMaxSubPos,
+    setIsSubPosPreviewing,
+    setDurationAlert,
+    setCancelAutoNext,
+    setAutoNextCountdown,
+    handleTogglePlay,
+    handleSeek,
+    handleSeekDelta,
+    handleVolumeChange,
+    handleRateChange,
+    handleStepRate,
+    handleFrameStep,
+    handleToggleDanmakuWithHud,
+    handleAdjustDanmakuOffset,
+    handleAdjustSubDelay,
+    handleToggleFullscreen,
+    handleToggleWindowMode,
+    handleBack,
+    handleHome,
+    handleSelectAudioTrack,
+    handleCycleAudio,
+    handleSelectSubtitleTrack,
+    handleCycleSubtitle,
+    handleSelectSecondarySubtitleTrack,
+    handleMarkIntroEnd,
+    handleMarkOutroStart,
+    handleClearSkipSegment,
+    updateSkipSettings,
+    updatePlayerPreferences,
+    handleSkipIntro,
+    handleSkipOutro,
+    handleCancelOutro,
+    handleTakeScreenshot,
+    handleSetAbLoop,
+    handleHotReloadStreamWithProxy,
+    handleCommentsLoaded,
+    triggerDanmakuLoad,
+    handleSelectSeasonInDrawer,
+    switchToEpisode,
+    switchMediaSource,
+    setVideoLayout,
+  });
 
   // 领域 Hook 4：macOS 全屏独立透明浮层双窗口双向同步
   const { osdOverlayActive } = useMacOsdOverlaySync({
@@ -4727,398 +2897,57 @@ export const PlayerPage: React.FC = () => {
         onDoubleClick={handleVideoDoubleClick}
       />
 
-      {/* Loading Overlay */}
-      {isLoadingVideo && !videoError && (
-        <div className="absolute inset-0 z-[15] flex flex-col items-center justify-center bg-[#F5F5F7]/[0.94] dark:bg-[#0A0A0C]/[0.94] pointer-events-auto px-4">
-          {backdropUrl && (
-            <img
-              key={backdropUrl}
-              src={backdropUrl}
-              alt={item.SeriesName || item.Name}
-              onError={(e) => {
-                const target = e.currentTarget;
-                if (!target.dataset.fallbackStep) {
-                  const noWebp = stripImageFormatWebp(target.src);
-                  if (noWebp) {
-                    target.dataset.fallbackStep = '1';
-                    target.src = noWebp;
-                    return;
-                  }
-                }
-                target.dataset.fallbackStep = 'done';
-                target.style.display = 'none';
-              }}
-              className="absolute inset-0 w-full h-full object-cover filter blur-2xl opacity-15 dark:opacity-25"
-            />
-          )}
-          <div className="relative z-10 flex flex-col items-center space-y-4 max-w-md w-full pt-16 pb-32 max-h-full overflow-y-auto">
-            <div className="w-12 h-12 border-[3px] border-[#1D1D1F] dark:border-white border-t-transparent rounded-full animate-spin shrink-0" />
-            <div className="text-center space-y-1.5">
-              <h2 className="text-base font-bold text-[#1D1D1F] dark:text-white tracking-wide">{item.Name}</h2>
-              <p className="text-xs text-[#6E6E73] dark:text-white/65">
-                {telemetry.isSeeking && initialTimeRef.current > 15
-                  ? `正在定位至 ${formatTime(initialTimeRef.current)}...`
-                  : '正在加载...'}
-              </p>
-              {networkSpeed > 0 && (
-                <p className="text-[11px] text-[#047857] dark:text-emerald-300/90 font-mono tabular-nums">
-                  {formatNetworkSpeed(networkSpeed)}
-                </p>
-              )}
-            </div>
-
-            {stallNotice && (
-              <div className="w-full rounded-2xl bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-black/[0.12] dark:border-white/[0.14] p-3.5 space-y-2.5 text-left">
-                <div className="text-xs font-medium text-[#B45309] dark:text-amber-300 leading-relaxed">
-                  {stallNotice}
-                </div>
-                <div className="flex flex-wrap gap-2 pt-0.5">
-                  {stallReport?.hasMkvCues === false &&
-                    stallReport?.midRangeSupported !== false &&
-                    initialTimeRef.current > 60 &&
-                    activeSliceStartSecRef.current === null && (
-                      <button
-                        onClick={() => {
-                          sliceAttemptedRef.current = true;
-                          void startRelayPlayback(undefined, {
-                            sliceTargetSec: initialTimeRef.current,
-                            allowAfterFirstFrame: true,
-                            requireSlice: true,
-                          }).then((ok) => {
-                            if (!ok) {
-                              showMiniHud({
-                                icon: 'info',
-                                label: '定位失败，继续常规加载',
-                              });
-                            }
-                          });
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-500/[0.14] hover:bg-emerald-500/25 border border-emerald-600/25 dark:border-emerald-400/30 text-[#047857] dark:text-emerald-200 text-xs font-semibold transition cursor-pointer"
-                      >
-                        快速跳转至 {formatTime(initialTimeRef.current)}
-                      </button>
-                    )}
-                  {initialTimeRef.current > 15 ? (
-                    <button
-                      onClick={handlePlayFromStart}
-                      className="px-3 py-1.5 rounded-lg bg-[#1D1D1F] hover:bg-black text-white dark:bg-white dark:hover:bg-white/90 dark:text-[#1D1D1F] text-xs font-semibold transition cursor-pointer"
-                    >
-                      从 00:00 重新播放
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => handleRetryDirect()}
-                      className="px-3 py-1.5 rounded-lg bg-[#1D1D1F] hover:bg-black text-white dark:bg-white dark:hover:bg-white/90 dark:text-[#1D1D1F] text-xs font-semibold transition cursor-pointer"
-                    >
-                      重新加载
-                    </button>
-                  )}
-                  <button
-                    onClick={handleCopyDiagnostic}
-                    className="px-3 py-1.5 rounded-lg bg-black/[0.05] hover:bg-black/[0.10] border border-black/[0.08] text-[#48484A] dark:bg-white/5 dark:hover:bg-white/15 dark:border-white/10 dark:text-white/80 text-xs transition cursor-pointer"
-                  >
-                    {diagnosticCopied ? '已复制诊断日志' : '复制诊断日志'}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <button
-              onClick={handleBack}
-              className="mt-2 px-4 py-2 bg-black/[0.06] hover:bg-black/[0.12] text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/20 dark:text-white rounded-xl text-xs flex items-center space-x-1.5 transition cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>返回详情页</span>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Error Overlay (增强：显示当前代理路线 + 自动逐跳诊断 + 内置中转救援 + 切换 UA) */}
-      {videoError && (
-        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#F5F5F7]/[0.95] dark:bg-[#0A0A0C]/[0.95] p-4 sm:p-6 pointer-events-auto">
-          <div className="max-w-lg w-full max-h-[88vh] overflow-y-auto custom-scrollbar bg-white dark:bg-[#161618] border border-rose-500/25 dark:border-red-500/30 rounded-2xl p-5 sm:p-6 space-y-3.5 text-center">
-            <div className="w-11 h-11 mx-auto rounded-full bg-red-500/20 text-red-400 flex items-center justify-center">
-              <AlertTriangle className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="text-base font-bold text-[#1D1D1F] dark:text-white">视频无法播放</h3>
-              <p className="text-xs text-[#6E6E73] dark:text-gray-400 mt-1.5 leading-relaxed">{videoError}</p>
-            </div>
-
-            {(proxyInfo || engineType === 'mpv') && (
-              <div className="text-left">
-                <button
-                  type="button"
-                  onClick={() => setShowErrorDiagnostics((prev) => !prev)}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-black/[0.04] hover:bg-black/[0.08] dark:bg-white/[0.04] dark:hover:bg-white/[0.08] border border-black/[0.08] dark:border-white/10 text-xs font-medium text-[#48484A] dark:text-slate-300 transition cursor-pointer"
-                >
-                  <span>排查与诊断</span>
-                  <ChevronDown
-                    className={`w-4 h-4 transition-transform ${
-                      showErrorDiagnostics ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-
-                {showErrorDiagnostics && (
-                  <div className="mt-2 space-y-2.5">
-                    <div className="p-2.5 rounded-xl bg-black/30 border border-white/10 text-[11px] text-slate-300 font-mono space-y-1 text-left">
-                      {proxyInfo && (
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center space-x-2 min-w-0">
-                            <Wifi className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                            <span className="truncate">
-                              当前路线: {proxyInfo.configuredProxy || proxyInfo.effectiveProxy || proxySummaryLabel}
-                            </span>
-                          </div>
-                          {usingRelayStream && (
-                            <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 text-[10px] shrink-0 font-sans">
-                              中转通道
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {engineType === 'mpv' && (
-                        <div className="truncate text-slate-400" title={currentUserAgent}>
-                          User-Agent: <span className="text-slate-200">{currentUserAgent}</span>
-                        </div>
-                      )}
-                    </div>
-
-                    {engineType === 'mpv' && isTauriEnvironment() && (diagnosingStream || diagnosticReport) && (
-                      <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 space-y-2 text-left text-[11px]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-slate-200">
-                            {diagnosingStream ? '正在诊断连接...' : '连接诊断结果'}
-                          </span>
-                          <div className="flex items-center space-x-2 shrink-0">
-                            {!diagnosingStream && (
-                              <button
-                                type="button"
-                                onClick={() => runStreamDiagnostic(false)}
-                                className="text-sky-400 hover:text-sky-300 transition cursor-pointer"
-                              >
-                                重新诊断
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={handleCopyDiagnostic}
-                              className="flex items-center space-x-1 text-slate-300 hover:text-white transition cursor-pointer"
-                            >
-                              {diagnosticCopied ? (
-                                <>
-                                  <Check className="w-3 h-3 text-emerald-400" />
-                                  <span className="text-emerald-400">已复制</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="w-3 h-3" />
-                                  <span>复制日志</span>
-                                </>
-                              )}
-                            </button>
-                          </div>
-                        </div>
-
-                        {diagnosingStream && !diagnosticReport && (
-                          <div className="flex items-center space-x-2 text-slate-400">
-                            <div className="w-3.5 h-3.5 border-2 border-sky-400 border-t-transparent rounded-full animate-spin shrink-0" />
-                            <span>正在检查服务器连通性...</span>
-                          </div>
-                        )}
-
-                        {diagnosticReport && (
-                          <>
-                            <p
-                              className={`leading-relaxed ${
-                                diagnosticReport.reachable ? 'text-emerald-300' : 'text-amber-300'
-                              }`}
-                            >
-                              {diagnosticReport.summary}
-                            </p>
-                            <div className="space-y-1.5 max-h-36 overflow-y-auto custom-scrollbar font-mono text-[10px]">
-                              {diagnosticReport.hops.map((hop) => (
-                                <div
-                                  key={hop.hop}
-                                  className="p-1.5 rounded-lg bg-white/[0.03] border border-white/[0.06] space-y-0.5"
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span
-                                      className={`font-semibold ${
-                                        hop.status && hop.status >= 200 && hop.status < 300
-                                          ? 'text-emerald-400'
-                                          : hop.status && hop.status >= 300 && hop.status < 400
-                                          ? 'text-sky-400'
-                                          : 'text-red-400'
-                                      }`}
-                                    >
-                                      Hop {hop.hop}: {hop.status ? `HTTP ${hop.status} ${hop.statusText || ''}` : '请求失败'}
-                                    </span>
-                                    {(hop.cfMitigated || hop.cfRay || hop.server) && (
-                                      <span className="text-slate-500 truncate">
-                                        {[
-                                          hop.server,
-                                          hop.cfMitigated ? `cf-mitigated=${hop.cfMitigated}` : null,
-                                          hop.cfRay ? `ray=${hop.cfRay}` : null,
-                                        ]
-                                          .filter(Boolean)
-                                          .join(' · ')}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="text-slate-400 truncate" title={hop.url}>
-                                    {hop.url}
-                                  </div>
-                                  {hop.location && (
-                                    <div className="text-sky-300/90 truncate" title={hop.location}>
-                                      → {hop.location}
-                                    </div>
-                                  )}
-                                  {hop.contentType && (
-                                    <div className="text-slate-400 truncate">
-                                      Content-Type: {hop.contentType}
-                                      {hop.contentRange ? ` · ${hop.contentRange}` : ''}
-                                    </div>
-                                  )}
-                                  {hop.error && <div className="text-red-300 break-all">{hop.error}</div>}
-                                  {hop.bodySnippet && (
-                                    <div className="text-amber-200/80 break-all line-clamp-2">
-                                      {hop.bodySnippet}
-                                    </div>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    )}
-
-                    {engineType === 'mpv' && currentServer && (
-                      <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-2 text-left">
-                        <div className="flex items-center justify-between text-[11px] text-gray-400">
-                          <span>切换请求标识 (User-Agent) 重试</span>
-                          <button
-                            type="button"
-                            onClick={() => setIsServerUaModalOpen(true)}
-                            className="text-sky-400 hover:text-sky-300 transition cursor-pointer"
-                          >
-                            自定义
-                          </button>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {EMBY_USER_AGENT_PRESETS.map((preset) => {
-                            const isSelected = (currentServer.userAgent || '').trim() === preset.value;
-                            return (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                onClick={() => handleQuickSwitchUa(preset.value)}
-                                title={preset.value || DEFAULT_EMBY_USER_AGENT}
-                                className={`px-2 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
-                                  isSelected
-                                    ? 'bg-primary/20 border-primary/50 text-primary font-medium'
-                                    : 'bg-white/5 border-white/10 text-gray-300 hover:text-white hover:bg-white/10'
-                                }`}
-                              >
-                                {preset.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="pt-1 flex flex-col gap-2">
-              {engineType === 'html5' ? (
-                <div className="flex gap-2">
-                  <button
-                    onClick={handleSwitchToMpv}
-                    className="flex-1 py-2.5 bg-[#1D1D1F] hover:bg-black text-white dark:bg-white dark:hover:bg-white/90 dark:text-[#1D1D1F] rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
-                  >
-                    <Zap className="w-3.5 h-3.5" />
-                    <span>切换为原生播放器</span>
-                  </button>
-                  <button
-                    onClick={() => handleRetryDirect()}
-                    className="py-2.5 px-4 bg-black/[0.06] hover:bg-black/[0.12] text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/20 dark:text-white rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>重试</span>
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      onClick={() => handleRetryDirect()}
-                      className="py-2.5 bg-[#1D1D1F] hover:bg-black text-white dark:bg-white dark:hover:bg-white/90 dark:text-[#1D1D1F] rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>重试</span>
-                    </button>
-                    <button
-                      onClick={() => handleRetryDirect('direct')}
-                      className="py-2.5 bg-black/[0.06] hover:bg-black/[0.12] text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/20 dark:text-white rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
-                    >
-                      <Wifi className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
-                      <span>直连重试</span>
-                    </button>
-                  </div>
-
-                  {((diagnosticReport?.reachable && !usingRelayStream) || canRetryDirectStreamCandidate) && (
-                    <div className="flex flex-wrap gap-2">
-                      {diagnosticReport?.reachable && !usingRelayStream && (
-                        <button
-                          type="button"
-                          onClick={() => startRelayPlayback()}
-                          className="flex-1 py-2 px-3 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
-                        >
-                          <Zap className="w-3.5 h-3.5" />
-                          <span>尝试中转播放</span>
-                        </button>
-                      )}
-                      {canRetryDirectStreamCandidate && directStreamCandidate && (
-                        <button
-                          type="button"
-                          onClick={() => handleRetryWithUrl(directStreamCandidate)}
-                          className="flex-1 py-2 px-3 bg-sky-500/15 hover:bg-sky-500/25 text-sky-700 dark:text-sky-300 border border-sky-500/30 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>切换备用线路</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </>
-              )}
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  onClick={() => setIsProxyModalOpen(true)}
-                  className="py-2 bg-black/[0.04] hover:bg-black/[0.08] text-[#1D1D1F] dark:bg-white/5 dark:hover:bg-white/15 dark:text-sky-300 rounded-xl text-xs font-medium flex items-center justify-center space-x-1.5 transition cursor-pointer border border-black/[0.08] dark:border-white/10"
-                >
-                  <Globe className="w-3.5 h-3.5" />
-                  <span>网络与代理</span>
-                </button>
-                <button
-                  onClick={handleBack}
-                  className="py-2 bg-black/[0.04] hover:bg-black/[0.08] text-[#48484A] hover:text-[#1D1D1F] dark:bg-white/5 dark:hover:bg-white/15 dark:text-gray-300 dark:hover:text-white rounded-xl text-xs font-medium flex items-center justify-center space-x-1.5 transition cursor-pointer border border-black/[0.08] dark:border-white/10"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>返回</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <PlayerLoadingOverlay
+        item={item}
+        backdropUrl={backdropUrl}
+        isLoadingVideo={isLoadingVideo}
+        videoError={videoError}
+        isSeeking={Boolean(telemetry.isSeeking)}
+        initialTimeSeconds={initialTimeRef.current}
+        networkSpeed={networkSpeed}
+        stallNotice={stallNotice}
+        stallReport={stallReport}
+        canQuickMkvSlice={activeSliceStartSecRef.current === null}
+        onQuickMkvSlice={() => {
+          sliceAttemptedRef.current = true;
+          void startRelayPlayback(undefined, {
+            sliceTargetSec: initialTimeRef.current,
+            allowAfterFirstFrame: true,
+            requireSlice: true,
+          }).then((ok) => {
+            if (!ok) {
+              showMiniHud({
+                icon: 'info',
+                label: '定位失败，继续常规加载',
+              });
+            }
+          });
+        }}
+        onPlayFromStart={handlePlayFromStart}
+        onRetryDirect={handleRetryDirect}
+        onRetryWithUrl={handleRetryWithUrl}
+        onStartRelay={() => void startRelayPlayback()}
+        onCopyDiagnostic={() => void handleCopyDiagnostic()}
+        diagnosticCopied={diagnosticCopied}
+        onBack={handleBack}
+        engineType={engineType}
+        currentServer={currentServer}
+        currentUserAgent={currentUserAgent}
+        proxyInfo={proxyInfo}
+        proxySummaryLabel={proxySummaryLabel}
+        usingRelayStream={usingRelayStream}
+        showErrorDiagnostics={showErrorDiagnostics}
+        onToggleErrorDiagnostics={() => setShowErrorDiagnostics((prev) => !prev)}
+        diagnosingStream={diagnosingStream}
+        diagnosticReport={diagnosticReport}
+        onRunDiagnostic={(autoRelay) => void runStreamDiagnostic(autoRelay)}
+        onOpenServerUaModal={() => setIsServerUaModalOpen(true)}
+        onQuickSwitchUa={(nextUa) => void handleQuickSwitchUa(nextUa)}
+        onSwitchToMpv={handleSwitchToMpv}
+        onOpenProxyModal={() => setIsProxyModalOpen(true)}
+        canRetryDirectStreamCandidate={canRetryDirectStreamCandidate}
+        directStreamCandidate={directStreamCandidate}
+      />
 
       {/* 中层：Danmaku Canvas 120Hz 零闪烁渲染层 */}
       <DanmakuLayer
@@ -5239,286 +3068,104 @@ export const PlayerPage: React.FC = () => {
         onVideoDoubleClick={handleVideoDoubleClick}
       />
 
-      {/* 右键快捷菜单（按需挂载，减少空闲渲染） */}
-      {contextMenu.visible && (
-        <PlayerContextMenu
-          visible={contextMenu.visible}
-          x={contextMenu.x}
-          y={contextMenu.y}
-          onClose={() => setContextMenu((prev) => ({ ...prev, visible: false }))}
-          paused={paused}
-          hasNextEpisode={!!nextEpisode}
-          hasPrevEpisode={!!prevEpisode}
-          playbackRate={playbackRate}
-          danmakuVisible={danmakuSettings.visible}
-          isPinned={isPinned}
-          isBottomAlign={currentLayout.bottomAlign}
-          videoAspect={playerPreferences.videoAspect}
-          proxySummary={proxySummaryLabel}
-          showEpisodesEntry={episodes.length > 0 || availableMediaSources.length > 1}
-          onTogglePlay={() => handleTogglePlay(false)}
-          onNextEpisode={() => nextEpisode && switchToEpisode(nextEpisode)}
-          onPrevEpisode={() => prevEpisode && switchToEpisode(prevEpisode)}
-          onSkipIntro={handleSkipIntro}
-          onRateChange={(r) => handleRateChange(r, true)}
-          onToggleDanmaku={handleToggleDanmakuWithHud}
-          onToggleBottomAlign={() =>
-            layoutKey && setVideoLayout(layoutKey, { bottomAlign: !currentLayout.bottomAlign })
-          }
-          onCycleAspect={() => {
-            const order: VideoAspectPreset[] = ['auto', '16:9', '21:9', '4:3', 'fill'];
-            const next = order[(order.indexOf(playerPreferences.videoAspect) + 1) % order.length];
-            updatePlayerPreferences({ videoAspect: next });
-          }}
-          onOpenDanmakuDrawer={() => setActivePanel('danmaku')}
-          onOpenVideoPro={() => setActivePanel('videoPro')}
-          onOpenNetworkPopover={() => setActivePanel('network')}
-          onOpenEpisodeDrawer={() => setActivePanel('episodes')}
-          onTogglePin={!isFullscreen ? handleTogglePin : undefined}
-          onTakeScreenshot={handleTakeScreenshot}
-          onOpenPlaybackInfo={() => setActivePanel('info')}
-          onOpenShortcuts={() => setActivePanel('shortcuts')}
-        />
-      )}
-
-      <OutroSkipToast
-        visible={Boolean(outroToast) && !osdOverlayActive}
-        remainingMs={outroRemainingMs}
-        totalMs={outroToast?.totalMs ?? OUTRO_TOAST_MS}
-        defaultAction={skipSettings.skipOutroAction}
-        hasNextEpisode={Boolean(nextEpisode)}
-        onSkip={handleSkipOutro}
-        onCancel={handleCancelOutro}
-      />
-
-      {/* 弹幕加载或绑定提示 Toast */}
-      {danmuToast && (
-        <div className="fixed top-20 right-6 z-40 max-w-md bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-black/[0.12] dark:border-white/[0.14] text-[#1D1D1F] dark:text-white text-xs px-4 py-2.5 rounded-xl flex items-center space-x-2.5 animate-in fade-in slide-in-from-top-2">
-          <span className="w-2 h-2 rounded-full bg-[#1D1D1F] dark:bg-white animate-ping flex-shrink-0" />
-          <span className="font-medium truncate">{danmuToast}</span>
-        </div>
-      )}
-
-      <SkipNoticeToast message={osdOverlayActive ? null : skipNotice} />
-
-      {/* 本地观影账本续播轻量提示条（遵循 Windows 透明 WebView2 高不透明底无大阴影规范） */}
-      {!osdOverlayActive &&
-        ledgerResumePrompt &&
-        ledgerResumePrompt.itemId === item?.Id && (
-          <div className="fixed bottom-24 left-6 z-40 max-w-md bg-[#0B0E17]/95 border border-white/15 text-white text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2">
-            <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <div className="min-w-0 leading-snug">
-              {ledgerResumePrompt.autoApplied ? (
-                <span className="text-white/90">
-                  已按「{ledgerResumePrompt.suggestion.record.sourceServerName}」进度续播至{' '}
-                  <strong className="font-mono text-white">
-                    {formatTime(ledgerResumePrompt.suggestion.resumeSeconds)}
-                  </strong>
-                </span>
-              ) : (
-                <span className="text-white/90">
-                  上次在「{ledgerResumePrompt.suggestion.record.sourceServerName}」看到{' '}
-                  <strong className="font-mono text-white mx-0.5">
-                    {formatTime(ledgerResumePrompt.suggestion.resumeSeconds)}
-                  </strong>
-                </span>
-              )}
-            </div>
-            {!ledgerResumePrompt.autoApplied && (
-              <button
-                type="button"
-                onClick={handleApplyLedgerResume}
-                className="px-2.5 py-1 rounded-lg bg-white text-[#1D1D1F] hover:bg-white/90 font-semibold transition cursor-pointer shrink-0"
-              >
-                跳至进度
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setLedgerResumePrompt(null)}
-              title="忽略"
-              className="p-1 rounded-md text-white/60 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-      {/* 时长偏差提示 Banner */}
-      {durationAlert && (
-        <div className="fixed top-32 right-6 z-40 max-w-sm bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-amber-600/30 dark:border-amber-400/30 text-[#B45309] dark:text-amber-300 text-xs p-3 rounded-xl flex items-start space-x-2 animate-in fade-in slide-in-from-top-2">
-          <AlertCircle className="w-4 h-4 flex-shrink-0 text-[#B45309] dark:text-amber-400 mt-0.5" />
-          <div className="flex-1 leading-relaxed">{durationAlert}</div>
-          <button
-            onClick={() => setDurationAlert(null)}
-            className="text-[#6E6E73] hover:text-[#1D1D1F] dark:text-white/55 dark:hover:text-white ml-1 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* 右侧专注面板 1: 弹幕控制中心（保留搜索筛选本地状态，非打开态下仅传入 0 避免重绘） */}
-      <DanmakuDrawerWithLiveTime
-        isOpen={activePanel === 'danmaku'}
-        onClose={() => setActivePanel('none')}
+      <PlayerPanelsHost
+        item={item}
+        currentServer={currentServer}
+        mediaSource={mediaSource}
+        resolvedInfoStreamUrl={upstreamStreamUrlRef.current || currentStreamUrl || streamUrl}
+        engineType={engineType}
+        effectiveDuration={effectiveDuration}
+        paused={paused}
+        volume={volume}
+        playbackRate={playbackRate}
+        isFullscreen={isFullscreen}
+        isPinned={isPinned}
+        osdOverlayActive={osdOverlayActive}
+        activePanel={activePanel}
+        setActivePanel={setActivePanel}
+        contextMenu={contextMenu}
+        onCloseContextMenu={() => setContextMenu((prev) => ({ ...prev, visible: false }))}
+        isProxyModalOpen={isProxyModalOpen}
+        setIsProxyModalOpen={setIsProxyModalOpen}
+        isServerUaModalOpen={isServerUaModalOpen}
+        setIsServerUaModalOpen={setIsServerUaModalOpen}
+        pendingUaSwitch={pendingUaSwitch}
+        setPendingUaSwitch={setPendingUaSwitch}
         bridge={bridge}
-        itemId={item.Id}
-        seriesId={item.SeriesId}
-        itemTitle={item.Name}
-        seriesName={item.SeriesName}
-        episodeNumber={item.IndexNumber}
-        currentMatchedTitle={matchedTitle}
-        sourceCommentCount={rawComments.length}
-        sourceDuration={sourceDuration}
-        videoDuration={effectiveDuration}
+        layoutKey={layoutKey}
+        currentLayoutBottomAlign={currentLayout.bottomAlign}
+        videoAspectRatio={videoAspectRatio}
+        isWidescreen={isWidescreen}
+        playerPreferences={playerPreferences}
+        danmakuVisible={danmakuSettings.visible}
+        skipSettings={skipSettings}
+        telemetry={telemetry}
+        proxyInfo={proxyInfo}
+        proxyOverride={proxyOverride}
+        proxySummaryLabel={proxySummaryLabel}
+        currentRedirectHosts={currentRedirectHosts}
+        currentUserAgent={currentUserAgent}
+        networkSpeed={networkSpeed}
+        speedHistory={speedHistory}
+        audioTracks={audioTracks}
+        subtitleTracks={subtitleTracks}
+        selectedAudioId={selectedAudioId}
+        selectedSubtitleId={selectedSubtitleId}
+        selectedSecondarySubtitleId={selectedSecondarySubtitleId}
+        abLoopA={abLoopA}
+        abLoopB={abLoopB}
+        nextPreloadStatus={nextPreloadStatus}
+        effectiveMkvCues={effectiveMkvCues}
+        effectiveMkvCuesStatus={effectiveMkvCuesStatus}
+        effectiveMkvCuesCoverageSec={effectiveMkvCuesCoverageSec}
+        matchedTitle={matchedTitle}
         rawComments={rawComments}
-        onSeekToTime={(sec) => {
-          handleSeek(sec);
-          showMiniHud({ icon: 'seek-forward', label: `跳转至 ${formatTime(sec)}` });
-        }}
+        sourceDuration={sourceDuration}
+        savedOffset={savedOffset}
+        danmuToast={danmuToast}
+        durationAlert={durationAlert}
+        setDurationAlert={setDurationAlert}
+        outroToast={outroToast}
+        outroRemainingMs={outroRemainingMs}
+        skipNotice={skipNotice}
+        ledgerResumePrompt={ledgerResumePrompt}
+        onDismissLedgerResume={() => setLedgerResumePrompt(null)}
+        onApplyLedgerResume={handleApplyLedgerResume}
+        seasons={seasons}
+        selectedSeasonId={selectedSeasonId}
+        episodes={episodes}
+        episodesLoading={episodesLoading}
+        nextEpisode={nextEpisode}
+        prevEpisode={prevEpisode}
+        availableMediaSources={availableMediaSources}
+        onTogglePlay={handleTogglePlay}
+        onSeek={handleSeek}
+        onVolumeChange={handleVolumeChange}
+        onRateChange={handleRateChange}
+        onSkipIntro={handleSkipIntro}
+        onSkipOutro={handleSkipOutro}
+        onCancelOutro={handleCancelOutro}
+        onToggleDanmakuWithHud={handleToggleDanmakuWithHud}
+        onToggleBottomAlign={() =>
+          layoutKey && setVideoLayout(layoutKey, { bottomAlign: !currentLayout.bottomAlign })
+        }
+        onCycleAspect={(next) => updatePlayerPreferences({ videoAspect: next })}
+        onTogglePin={handleTogglePin}
+        onTakeScreenshot={handleTakeScreenshot}
+        onSelectSubtitleTrack={handleSelectSubtitleTrack}
+        onSelectSecondarySubtitleTrack={handleSelectSecondarySubtitleTrack}
+        onSetAbLoop={handleSetAbLoop}
+        onSubPosPreviewChange={setIsSubPosPreviewing}
+        onSelectSeason={handleSelectSeasonInDrawer}
+        onSelectEpisode={switchToEpisode}
+        onSelectMediaSource={switchMediaSource}
+        onUpdatePlayerPreferences={updatePlayerPreferences}
+        onHotReloadStreamWithProxy={handleHotReloadStreamWithProxy}
         onCommentsLoaded={handleCommentsLoaded}
         onReAutoMatch={() => triggerDanmakuLoad(true)}
-      />
-
-      {/* 右侧专注面板 2: 画质、硬解与音字幕 Pro 调校 */}
-      {activePanel === 'videoPro' && (
-        <VideoProPanel
-          isOpen
-          onClose={() => setActivePanel('none')}
-          layoutKey={layoutKey}
-          seriesName={item.SeriesName}
-          videoAspectRatio={videoAspectRatio}
-          isWidescreen={isWidescreen}
-          telemetry={telemetry}
-          subtitleTracks={subtitleTracks}
-          selectedSubtitleId={selectedSubtitleId}
-          selectedSecondarySubtitleId={selectedSecondarySubtitleId}
-          onSelectSubtitleTrack={handleSelectSubtitleTrack}
-          onSelectSecondarySubtitleTrack={handleSelectSecondarySubtitleTrack}
-          abLoopA={abLoopA}
-          abLoopB={abLoopB}
-          onSetAbLoop={handleSetAbLoop}
-          onTakeScreenshot={handleTakeScreenshot}
-          volume={volume}
-          onVolumeChange={(v) => handleVolumeChange(v, false)}
-          hasNextEpisode={!!nextEpisode}
-          nextPreloadStatus={nextPreloadStatus}
-          onSubPosPreviewChange={setIsSubPosPreviewing}
-        />
-      )}
-
-      {/* 右侧专注面板 3: 分集列表与多版本原画源 */}
-      {activePanel === 'episodes' && (
-        <EpisodeDrawer
-          isOpen
-          onClose={() => setActivePanel('none')}
-          currentItemId={item.Id}
-          seasons={seasons}
-          selectedSeasonId={selectedSeasonId}
-          onSelectSeason={handleSelectSeasonInDrawer}
-          episodes={episodes}
-          episodesLoading={episodesLoading}
-          serverUrl={currentServer?.url}
-          onSelectEpisode={switchToEpisode}
-          availableMediaSources={availableMediaSources}
-          activeMediaSourceId={mediaSource?.Id}
-          onSelectMediaSource={switchMediaSource}
-          autoPlayNext={playerPreferences.autoPlayNext}
-          onToggleAutoPlayNext={(val) => updatePlayerPreferences({ autoPlayNext: val })}
-        />
-      )}
-
-      {/* 浮动面板 4: 网络缓冲监控与代理快切 */}
-      {activePanel === 'network' && (
-        <NetworkProxyPopover
-          isOpen
-          onClose={() => setActivePanel('none')}
-          networkSpeed={networkSpeed}
-          speedHistory={speedHistory}
-          telemetry={telemetry}
-          proxyInfo={proxyInfo}
-          proxyOverride={proxyOverride}
-          redirectHosts={currentRedirectHosts}
-          onChangeProxyOverride={handleHotReloadStreamWithProxy}
-          onReloadStream={() => handleHotReloadStreamWithProxy(proxyOverride)}
-          onOpenProxySettings={() => setIsProxyModalOpen(true)}
-        />
-      )}
-
-      {/* 居中浮层 5: 实时硬解与媒体技术信息 HUD */}
-      {activePanel === 'info' && (
-        <PlaybackInfoModalWithLiveTime
-          isOpen
-          onClose={() => setActivePanel('none')}
-          item={item}
-          mediaSource={mediaSource}
-          streamUrl={upstreamStreamUrlRef.current || currentStreamUrl || streamUrl}
-          engineType={engineType}
-          duration={effectiveDuration}
-          playbackRate={playbackRate}
-          audioTracks={audioTracks}
-          subtitleTracks={subtitleTracks}
-          selectedAudioId={selectedAudioId}
-          selectedSubtitleId={selectedSubtitleId}
-          currentServerName={currentServer?.name}
-          danmakuMatchedTitle={matchedTitle}
-          danmakuCount={rawComments.length}
-          danmakuOffset={savedOffset}
-          networkSpeed={networkSpeed}
-          telemetry={telemetry}
-          proxyInfo={proxyInfo}
-          userAgent={currentUserAgent}
-          nextPreloadStatus={nextPreloadStatus}
-          mkvCuesStatus={effectiveMkvCues}
-          mkvCuesStatusDetail={effectiveMkvCuesStatus}
-          mkvCuesCoverageSec={effectiveMkvCuesCoverageSec}
-        />
-      )}
-
-      {/* 居中浮层 6: 快捷键与手势指南 */}
-      {activePanel === 'shortcuts' && (
-        <ShortcutsModal
-          isOpen
-          onClose={() => setActivePanel('none')}
-        />
-      )}
-
-      {/* 详细网络与代理配置弹窗（保存后原地热重载视频流） */}
-      {isProxyModalOpen && (
-        <NetworkProxyModal
-          isOpen
-          onClose={() => setIsProxyModalOpen(false)}
-          onSaved={() => handleHotReloadStreamWithProxy(proxyOverride)}
-        />
-      )}
-
-      {/* 当前服务器 User-Agent 与连接配置弹窗（保存后立即重试播放） */}
-      {isServerUaModalOpen && currentServer && (
-        <EmbyServerModal
-          isOpen
-          onClose={() => setIsServerUaModalOpen(false)}
-          initialEditId={currentServer.id}
-          onSaved={() => {
-            setIsServerUaModalOpen(false);
-            void renegotiateAndRetryPlayback();
-          }}
-        />
-      )}
-
-      {/* 播放页快捷切换非默认 UA 前的 5 秒强制风险确认弹窗 */}
-      <CustomUaRiskModal
-        isOpen={pendingUaSwitch !== null}
-        targetUserAgent={pendingUaSwitch || ''}
-        targetClientName={resolveEmbyClientName(pendingUaSwitch || undefined)}
-        onCancel={() => setPendingUaSwitch(null)}
-        onConfirm={() => {
-          const next = pendingUaSwitch;
-          setPendingUaSwitch(null);
-          if (next !== null) {
-            void applyUaSwitchAndRetry(next);
-          }
-        }}
+        onRenegotiateAndRetry={renegotiateAndRetryPlayback}
+        onApplyUaSwitchAndRetry={applyUaSwitchAndRetry}
+        showMiniHud={showMiniHud}
       />
     </div>
   );

@@ -469,16 +469,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         onClose();
         return;
       }
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setSelectedIndex((i) => (entries.length > 0 ? (i + 1) % entries.length : 0));
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setSelectedIndex((i) =>
           entries.length > 0 ? (i - 1 + entries.length) % entries.length : 0
         );
@@ -486,11 +491,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
       }
       if (e.key === 'Enter' && entries[selectedIndex]) {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         void executeEntry(entries[selectedIndex], e.shiftKey);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [isOpen, entries, selectedIndex, executeEntry, onClose]);
 
   useEffect(() => {

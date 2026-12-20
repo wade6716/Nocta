@@ -91,6 +91,7 @@ static IMAGE_MEM_CACHE: OnceLock<Mutex<MemoryImageCache>> = OnceLock::new();
 static IMAGE_INFLIGHT: OnceLock<Mutex<InFlightMap>> = OnceLock::new();
 static IMAGE_DISK_CACHE_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 static DISK_WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DISK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISK_PRUNE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn semaphore() -> &'static Arc<Semaphore> {
@@ -286,7 +287,7 @@ fn write_disk_cache_sync(dir: &Path, key_hex: &str, content_type: &str, body: &[
         return;
     };
     let final_path = disk_cache_file_path(dir, key_hex);
-    let seq = DISK_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seq = DISK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = dir.join(format!("{key_hex}.{}.{seq}.tmp", std::process::id()));
     if std::fs::write(&tmp_path, &blob).is_ok() {
         if std::fs::rename(&tmp_path, &final_path).is_err() {
@@ -670,7 +671,7 @@ pub fn handle_image_protocol_request(
             Ok(guard) => {
                 let res = fetch_image_upstream(&target_url, explicit_ua, is_tagged).await;
                 if let Ok(ref img) = res {
-                    if !img.body.is_empty() {
+                    if !img.body.is_empty() && is_cacheable_image_content_type(&img.content_type) {
                         if let Ok(mut mem) = mem_cache().lock() {
                             mem.insert(cache_key.clone(), img.clone());
                         }

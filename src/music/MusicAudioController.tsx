@@ -73,10 +73,26 @@ export const MusicAudioController: React.FC = () => {
     playSessionId: string;
   } | null>(null);
 
-  const getActiveAudio = () =>
-    activeSlotRef.current === 'A' ? slotARef.current : slotBRef.current;
-  const getInactiveAudio = () =>
-    activeSlotRef.current === 'A' ? slotBRef.current : slotARef.current;
+  const isTrackSwitchingRef = useRef(false);
+  const suppressPauseCountRef = useRef<Record<'A' | 'B', number>>({ A: 0, B: 0 });
+
+  const getSlotAudio = (slot: 'A' | 'B') =>
+    slot === 'A' ? slotARef.current : slotBRef.current;
+  const getActiveAudio = () => getSlotAudio(activeSlotRef.current);
+  const getInactiveSlot = (): 'A' | 'B' => (activeSlotRef.current === 'A' ? 'B' : 'A');
+  const getInactiveAudio = () => getSlotAudio(getInactiveSlot());
+
+  const pauseSlotSilently = (slot: 'A' | 'B', clearSrc: boolean) => {
+    const el = getSlotAudio(slot);
+    if (!el) return;
+    if (!el.paused) {
+      suppressPauseCountRef.current[slot] += 1;
+      el.pause();
+    }
+    if (clearSrc) {
+      el.removeAttribute('src');
+    }
+  };
 
   const stopActiveFade = () => {
     if (fadeRafRef.current !== null) {
@@ -163,11 +179,11 @@ export const MusicAudioController: React.FC = () => {
     }
   }, [isVideoPlayerRoute]);
 
-  // 2. 同步音量与静音状态（若正在 Crossfade，保留渐入渐出动画并同步双槽静音态，避免中断淡出导致双声道重影）
+  // 2. 同步音量与静音状态（若正在 Crossfade 或切歌过渡，保留双槽状态并同步静音态，避免中断淡出）
   useEffect(() => {
     const active = getActiveAudio();
     const inactive = getInactiveAudio();
-    if (fadeRafRef.current !== null) {
+    if (fadeRafRef.current !== null || isTrackSwitchingRef.current) {
       if (active) active.muted = muted;
       if (inactive) inactive.muted = muted;
       return;
@@ -177,8 +193,7 @@ export const MusicAudioController: React.FC = () => {
       active.muted = muted;
     }
     if (inactive && !inactive.paused) {
-      inactive.pause();
-      inactive.removeAttribute('src');
+      pauseSlotSilently(getInactiveSlot(), true);
     }
   }, [volume, muted]);
 
@@ -215,8 +230,10 @@ export const MusicAudioController: React.FC = () => {
     const seq = ++loadSeqRef.current;
     stopActiveFade();
 
-    const prevAudio = getActiveAudio();
-    const prevInactive = getInactiveAudio();
+    const prevSlot = activeSlotRef.current;
+    const prevInactiveSlot = getInactiveSlot();
+    const prevAudio = getSlotAudio(prevSlot);
+    const prevInactive = getSlotAudio(prevInactiveSlot);
     const prevReport = activeReportRef.current;
     if (prevReport && prevAudio) {
       const lastSec = Number.isFinite(prevAudio.currentTime) ? prevAudio.currentTime : 0;
@@ -235,44 +252,47 @@ export const MusicAudioController: React.FC = () => {
     }
 
     if (!currentTrack || !sourceServer) {
-      for (const el of [slotARef.current, slotBRef.current]) {
+      isTrackSwitchingRef.current = false;
+      for (const slot of ['A', 'B'] as const) {
+        const el = getSlotAudio(slot);
         if (!el) continue;
-        el.pause();
-        el.removeAttribute('src');
+        pauseSlotSilently(slot, true);
         el.load();
       }
       return;
     }
 
+    isTrackSwitchingRef.current = true;
     const store = useMusicPlayerStore.getState();
     const shouldCrossfade =
       store.crossfadeEnabled &&
       store.isPlaying &&
       Boolean(prevAudio && !prevAudio.paused && prevAudio.src);
 
+    let nextSlot: 'A' | 'B';
+    let fadingOutSlot: 'A' | 'B' | null = null;
     let nextAudio: HTMLAudioElement | null;
     let fadingOutAudio: HTMLAudioElement | null = null;
 
     if (shouldCrossfade && prevInactive) {
-      // 立即清空即将复用的槽位，避免在异步解析代理 URL 期间旧曲触发 onTimeUpdate / onEnded 劫持新曲
-      prevInactive.pause();
-      prevInactive.removeAttribute('src');
+      // 立即静音清空即将复用的槽位，避免在异步解析代理 URL 期间旧曲触发 onTimeUpdate / onEnded / onPause 劫持新曲
+      pauseSlotSilently(prevInactiveSlot, true);
+      fadingOutSlot = prevSlot;
       fadingOutAudio = prevAudio;
-      activeSlotRef.current = activeSlotRef.current === 'A' ? 'B' : 'A';
+      nextSlot = prevInactiveSlot;
+      activeSlotRef.current = nextSlot;
       nextAudio = prevInactive;
     } else {
-      if (prevInactive) {
-        prevInactive.pause();
-        prevInactive.removeAttribute('src');
-      }
-      if (prevAudio) {
-        prevAudio.pause();
-        prevAudio.removeAttribute('src');
-      }
+      pauseSlotSilently(prevInactiveSlot, true);
+      pauseSlotSilently(prevSlot, true);
+      nextSlot = prevSlot;
       nextAudio = prevAudio;
     }
 
-    if (!nextAudio) return;
+    if (!nextAudio) {
+      isTrackSwitchingRef.current = false;
+      return;
+    }
 
     const candidates = buildAudioStreamCandidates(
       sourceServer.url,
@@ -306,7 +326,12 @@ export const MusicAudioController: React.FC = () => {
     }
     store.setError(null);
 
-    const startCrossfadeRamp = (incoming: HTMLAudioElement, outgoing: HTMLAudioElement) => {
+    const startCrossfadeRamp = (
+      incoming: HTMLAudioElement,
+      outgoing: HTMLAudioElement,
+      incomingSlot: 'A' | 'B',
+      outgoingSlot: 'A' | 'B'
+    ) => {
       const startVolOut = outgoing.volume;
       const startedAt = performance.now();
       const step = (now: number) => {
@@ -315,9 +340,8 @@ export const MusicAudioController: React.FC = () => {
         const latest = useMusicPlayerStore.getState();
         if (!latest.isPlaying) {
           fadeRafRef.current = null;
-          incoming.pause();
-          outgoing.pause();
-          outgoing.removeAttribute('src');
+          pauseSlotSilently(incomingSlot, false);
+          pauseSlotSilently(outgoingSlot, true);
           return;
         }
         const dstVol = latest.muted ? 0 : latest.volume;
@@ -329,8 +353,7 @@ export const MusicAudioController: React.FC = () => {
           fadeRafRef.current = window.requestAnimationFrame(step);
         } else {
           fadeRafRef.current = null;
-          outgoing.pause();
-          outgoing.removeAttribute('src');
+          pauseSlotSilently(outgoingSlot, true);
         }
       };
       fadeRafRef.current = window.requestAnimationFrame(step);
@@ -349,31 +372,33 @@ export const MusicAudioController: React.FC = () => {
         nextAudio
           .play()
           .then(() => {
+            // 严禁在 seq 已过期时触碰双槽位，防止误杀已被新曲复用的音频槽
+            if (seq !== loadSeqRef.current) return;
+            isTrackSwitchingRef.current = false;
             const afterPlayState = useMusicPlayerStore.getState();
-            if (seq !== loadSeqRef.current || !afterPlayState.isPlaying) {
-              nextAudio.pause();
-              if (fadingOutAudio) {
-                fadingOutAudio.pause();
-                fadingOutAudio.removeAttribute('src');
+            if (!afterPlayState.isPlaying) {
+              pauseSlotSilently(nextSlot, false);
+              if (fadingOutSlot) {
+                pauseSlotSilently(fadingOutSlot, true);
               }
               return;
             }
-            if (shouldCrossfade && fadingOutAudio && !fadingOutAudio.paused) {
-              startCrossfadeRamp(nextAudio, fadingOutAudio);
+            if (shouldCrossfade && fadingOutAudio && fadingOutSlot && !fadingOutAudio.paused) {
+              startCrossfadeRamp(nextAudio, fadingOutAudio, nextSlot, fadingOutSlot);
             } else {
               nextAudio.muted = afterPlayState.muted;
               nextAudio.volume = afterPlayState.muted ? 0 : afterPlayState.volume;
-              if (fadingOutAudio) {
-                fadingOutAudio.pause();
-                fadingOutAudio.removeAttribute('src');
+              if (fadingOutSlot) {
+                pauseSlotSilently(fadingOutSlot, true);
               }
             }
           })
           .catch((err) => {
+            if (seq !== loadSeqRef.current) return;
+            isTrackSwitchingRef.current = false;
             console.warn('[MusicAudioController] play rejected:', err);
-            if (fadingOutAudio) {
-              fadingOutAudio.pause();
-              fadingOutAudio.removeAttribute('src');
+            if (fadingOutSlot) {
+              pauseSlotSilently(fadingOutSlot, true);
             }
           });
 
@@ -388,9 +413,11 @@ export const MusicAudioController: React.FC = () => {
           },
           sourceServer.accessToken
         ).catch(() => {});
-      } else if (fadingOutAudio) {
-        fadingOutAudio.pause();
-        fadingOutAudio.removeAttribute('src');
+      } else {
+        isTrackSwitchingRef.current = false;
+        if (fadingOutSlot) {
+          pauseSlotSilently(fadingOutSlot, true);
+        }
       }
     })();
   }, [currentTrack?.Id, sourceServer?.id]);
@@ -408,11 +435,8 @@ export const MusicAudioController: React.FC = () => {
       }
     } else {
       stopActiveFade();
-      for (const el of [slotARef.current, slotBRef.current]) {
-        if (el && !el.paused) {
-          el.pause();
-        }
-      }
+      pauseSlotSilently('A', false);
+      pauseSlotSilently('B', false);
       useMusicPlayerStore.getState().persistQueueSnapshot();
     }
 
@@ -658,16 +682,23 @@ export const MusicAudioController: React.FC = () => {
       },
       onPlaying: () => {
         if (!isActiveSlot()) return;
+        suppressPauseCountRef.current[slot] = 0;
+        isTrackSwitchingRef.current = false;
         const store = useMusicPlayerStore.getState();
         store.setLoading(false);
         store.setPlaying(true);
       },
       onPause: () => {
+        if (suppressPauseCountRef.current[slot] > 0) {
+          suppressPauseCountRef.current[slot] -= 1;
+          return;
+        }
         if (!isActiveSlot()) return;
         const audio = getSlotEl();
-        if (audio && !audio.ended) {
-          useMusicPlayerStore.getState().setPlaying(false);
+        if (!audio || audio.ended || !audio.getAttribute('src') || isTrackSwitchingRef.current) {
+          return;
         }
+        useMusicPlayerStore.getState().setPlaying(false);
       },
       onEnded: () => {
         if (!isActiveSlot()) return;
@@ -685,11 +716,7 @@ export const MusicAudioController: React.FC = () => {
           void resolvePlayableAudioUrl(rawNext, sourceServer).then((url) => {
             if (seqSnapshot !== loadSeqRef.current || !isActiveSlot()) return;
             stopActiveFade();
-            const other = getInactiveAudio();
-            if (other) {
-              other.pause();
-              other.removeAttribute('src');
-            }
+            pauseSlotSilently(getInactiveSlot(), true);
             const st = useMusicPlayerStore.getState();
             audio.muted = st.muted;
             audio.volume = st.muted ? 0 : st.volume;
@@ -703,11 +730,8 @@ export const MusicAudioController: React.FC = () => {
         }
 
         stopActiveFade();
-        const other = getInactiveAudio();
-        if (other) {
-          other.pause();
-          other.removeAttribute('src');
-        }
+        isTrackSwitchingRef.current = false;
+        pauseSlotSilently(getInactiveSlot(), true);
         const store = useMusicPlayerStore.getState();
         store.setLoading(false);
         store.setPlaying(false);

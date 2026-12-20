@@ -24,7 +24,6 @@ import { useDanmuStore } from '../stores/useDanmuStore';
 import { PlayerOverlayStorePatch, usePlayerStore } from '../stores/usePlayerStore';
 import { applyThemeToDom, useThemeStore } from '../stores/useThemeStore';
 import {
-  OSD_OVERLAY_COMMENTS_EVENT,
   OSD_OVERLAY_COMMAND_EVENT,
   OSD_OVERLAY_RAW_COMMENTS_EVENT,
   OSD_OVERLAY_READY_EVENT,

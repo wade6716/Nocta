@@ -457,12 +457,16 @@ export const PlayerPage: React.FC = () => {
   const effectiveBitrateBpsRef = useRef<number | undefined>(effectiveBitrateBps);
   effectiveBitrateBpsRef.current = effectiveBitrateBps;
 
-  // 领域 Hook 1：弹幕会话（竞态锁、同剧延续、零闪烁格式化与热力曲线）
+  // 领域 Hook 1：弹幕会话（竞态锁、同剧延续、v2.1 零搜索连播与多源过滤、零闪烁格式化与热力曲线）
   const {
     danmakuSettings,
     rawComments,
     matchedTitle,
     sourceDuration,
+    danmuSources,
+    suggestedOffset,
+    disabledDanmuSources,
+    toggleDanmuSource,
     danmuToast,
     durationAlert,
     setDurationAlert,
@@ -476,6 +480,7 @@ export const PlayerPage: React.FC = () => {
   } = useDanmakuSession({
     item,
     itemId,
+    currentServer,
     effectiveDuration,
     bridge,
     activeDanmuServer,
@@ -2905,6 +2910,9 @@ export const PlayerPage: React.FC = () => {
           videoAspectRatio,
           isWidescreen,
           sourceDuration,
+          danmuSources,
+          suggestedOffset,
+          disabledDanmuSources,
           danmuToast,
           durationAlert,
           alignmentSuggestion,
@@ -2954,6 +2962,9 @@ export const PlayerPage: React.FC = () => {
         danmuToast ?? '',
         durationAlert ?? '',
         alignmentSuggestion?.recommendedOffsetSec ?? '',
+        suggestedOffset ?? '',
+        danmuSources.map((s) => `${s.platform}:${s.count}:${s.included ? 1 : 0}`).join(','),
+        disabledDanmuSources.join(','),
         stallSwitchHint?.visible ? (stallSwitchHint.switching ? 'sw' : 'vis') : '',
         autoNextCountdown ?? '',
         showSkipIntro,
@@ -3014,6 +3025,7 @@ export const PlayerPage: React.FC = () => {
     handleStepRate,
     handleFrameStep,
     handleToggleDanmakuWithHud,
+    handleToggleDanmuSource: toggleDanmuSource,
     handleAdjustDanmakuOffset,
     handleApplyRecommendedDanmakuOffset,
     handleSwitchBestBackupLine,
@@ -3493,6 +3505,10 @@ export const PlayerPage: React.FC = () => {
         matchedTitle={matchedTitle}
         rawComments={rawComments}
         sourceDuration={sourceDuration}
+        danmuSources={danmuSources}
+        suggestedOffset={suggestedOffset}
+        disabledDanmuSources={disabledDanmuSources}
+        onToggleDanmuSource={toggleDanmuSource}
         savedOffset={savedOffset}
         danmuToast={danmuToast}
         durationAlert={durationAlert}

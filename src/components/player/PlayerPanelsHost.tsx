@@ -6,7 +6,7 @@ import {
   type EmbyMediaSource,
   type MappedTrack,
 } from '../../api/embyClient';
-import type { RawDanmuComment } from '../../api/danmuClient';
+import type { DanmuCommentSourceBreakdown, RawDanmuComment } from '../../api/danmuClient';
 import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
 import type { SavedServer } from '../../stores/useAuthStore';
 import type { PlayerPreferences, SkipSettings } from '../../stores/usePlayerStore';
@@ -115,6 +115,10 @@ export interface PlayerPanelsHostProps {
   matchedTitle: string;
   rawComments: RawDanmuComment[];
   sourceDuration?: number;
+  danmuSources?: DanmuCommentSourceBreakdown[];
+  suggestedOffset?: number;
+  disabledDanmuSources?: string[];
+  onToggleDanmuSource?: (platform: string) => void;
   savedOffset?: number;
   danmuToast: string | null;
   durationAlert: string | null;
@@ -167,7 +171,13 @@ export interface PlayerPanelsHostProps {
   onCommentsLoaded: (
     comments: RawDanmuComment[],
     sourceDuration?: number,
-    meta?: { animeTitle: string; episodeTitle: string; episodeId: number | string }
+    meta?: {
+      animeTitle: string;
+      episodeTitle: string;
+      episodeId: number | string;
+      sources?: DanmuCommentSourceBreakdown[];
+      suggestedOffset?: number;
+    }
   ) => void;
   onReAutoMatch: () => void;
   onRenegotiateAndRetry: () => Promise<void>;
@@ -232,6 +242,10 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
   matchedTitle,
   rawComments,
   sourceDuration,
+  danmuSources,
+  suggestedOffset,
+  disabledDanmuSources,
+  onToggleDanmuSource,
   savedOffset,
   danmuToast,
   durationAlert,
@@ -470,6 +484,10 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
         sourceCommentCount={rawComments.length}
         sourceDuration={sourceDuration}
         videoDuration={effectiveDuration}
+        danmuSources={danmuSources}
+        suggestedOffset={suggestedOffset}
+        disabledDanmuSources={disabledDanmuSources}
+        onToggleDanmuSource={onToggleDanmuSource}
         rawComments={rawComments}
         onSeekToTime={(sec) => {
           onSeek(sec);

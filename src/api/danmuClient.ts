@@ -1,9 +1,20 @@
 import { httpClient } from './http';
 import {
+  buildCommentQueryPath,
   buildDanmuSearchKeywords,
+  buildStructuredMatchPayload,
+  DanmuCapabilities,
+  DanmuCommentSourceBreakdown,
+  DanmuEpisodeType,
+  DanmuMatchMediaType,
+  DanmuProviderIds,
   DurationMatchGrade,
   evaluateDurationMatch,
+  filterAndOrderMatchCandidates,
   isHighConfidenceMatch,
+  isLikelyExtraOrPreviewTitle,
+  normalizeDanmuPlatform,
+  normalizeDanmuProviderIds,
   rankMatchingEpisodes,
   scoreMatchedCandidate,
   shouldTriggerStage2Fallback,
@@ -20,6 +31,14 @@ import {
   computeDanmakuHeatmapAndPeaks,
   transformDanmakuCommentsFast,
 } from '../player/danmakuWorkerCore';
+
+export type {
+  DanmuCapabilities,
+  DanmuCommentSourceBreakdown,
+  DanmuEpisodeType,
+  DanmuProviderIds,
+};
+export { normalizeDanmuPlatform, normalizeDanmuProviderIds };
 
 export class DanmuHttpError extends Error {
   status?: number;
@@ -92,12 +111,12 @@ async function fetchDanmuJson<T>(
 export interface DanmuConfig {
   baseUrl: string; // 例如 "http://127.0.0.1:9321/87654321" 或远程地址（Token 直接写在地址中）
   token?: string; // 兼容历史字段
-  preferredPlatform?: string; // "bilibili1" | "qiyi" | "qq" | "youku" | "bahamut"
+  preferredPlatform?: string; // "bilibili" | "qq" | "iqiyi" | "youku" | "mgtv" | "bahamut"（同时兼容旧别名）
 }
 
 export interface RawDanmuComment {
   cid: number;
-  p: string; // "出现秒数,模式(1滚动/4底部/5顶部),字号,十进制颜色,时间戳,弹幕池,用户Hash,弹幕ID"
+  p: string; // 4段 "出现秒数,模式,十进制颜色,[来源]" 或 8段 B站 XML 格式
   m: string; // 弹幕正文
 }
 
@@ -105,6 +124,8 @@ export interface DanmuCommentResponse {
   count: number;
   comments: RawDanmuComment[];
   videoDuration?: number; // 当请求带 duration=true 时返回源站视频时长（秒）
+  suggestedOffset?: number; // v2.1 波峰互相关偏移建议（秒）
+  sources?: DanmuCommentSourceBreakdown[]; // v2.1 多源参与明细与过滤原因
 }
 
 export interface FormattedDanmakuItem {
@@ -122,14 +143,30 @@ export interface FormattedDanmakuItem {
 
 export interface DanmuAnimeMatch {
   episodeId: number | string;
+  animeId?: number | string;
   animeTitle?: string;
   episodeTitle?: string;
+  platform?: string;
+  episodeNumber?: number | null;
+  episodeType?: DanmuEpisodeType;
+  videoDuration?: number | null;
+  commentCount?: number | null;
+  confidence?: number;
+  isFavorite?: boolean;
+  imageUrl?: string;
+  url?: string;
 }
 
 export interface DanmuEpisode {
   episodeId: number | string;
   episodeTitle: string;
   episodeNumber?: string | number;
+  parsedEpisodeNumber?: number | null;
+  episodeType?: DanmuEpisodeType;
+  platform?: string;
+  videoDuration?: number | null;
+  commentCount?: number | null;
+  url?: string;
 }
 
 export interface DanmuAutoMatchResult extends DanmuAnimeMatch {
@@ -143,6 +180,14 @@ export interface DanmuAnimeSearchResult {
   animeTitle: string;
   type?: string;
   episodes?: DanmuEpisode[];
+  // v2.1 增量摘要字段
+  year?: number | null;
+  seasonNumber?: number | null;
+  totalEpisodes?: number;
+  episodeCount?: number;
+  platforms?: string[];
+  aliases?: string[];
+  source?: string;
 }
 
 export interface ParsedDanmuEpisodeInfo {
@@ -153,10 +198,123 @@ export interface ParsedDanmuEpisodeInfo {
   badgeLabel: string;
   subTitle: string;
   isFallbackIndex: boolean;
+  episodeType?: DanmuEpisodeType;
+  videoDuration?: number | null;
+  commentCount?: number | null;
+}
+
+// ============================================================
+// Protocol v2.1 节点能力协商缓存（10 分钟 TTL + 并发 Singleflight）
+// ============================================================
+
+const CAPABILITIES_CACHE_TTL_MS = 10 * 60 * 1000;
+const serverCapabilitiesCache = new Map<
+  string,
+  { capabilities: DanmuCapabilities; fetchedAt: number }
+>();
+const inFlightCapabilityProbes = new Map<string, Promise<DanmuCapabilities>>();
+
+function getCapabilityCacheKey(baseUrl: string): string {
+  return normalizeDanmuServerKey(baseUrl);
+}
+
+export function getCachedServerCapabilities(baseUrl: string): DanmuCapabilities | undefined {
+  const key = getCapabilityCacheKey(baseUrl);
+  const entry = serverCapabilitiesCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() - entry.fetchedAt > CAPABILITIES_CACHE_TTL_MS) {
+    serverCapabilitiesCache.delete(key);
+    return undefined;
+  }
+  return entry.capabilities;
+}
+
+export function setCachedServerCapabilities(
+  baseUrl: string,
+  capabilities: DanmuCapabilities
+): void {
+  const key = getCapabilityCacheKey(baseUrl);
+  if (!key) return;
+  serverCapabilitiesCache.set(key, {
+    capabilities: capabilities && typeof capabilities === 'object' ? { ...capabilities } : {},
+    fetchedAt: Date.now(),
+  });
+}
+
+export function clearServerCapabilitiesCache(baseUrl?: string): void {
+  if (!baseUrl) {
+    serverCapabilitiesCache.clear();
+    return;
+  }
+  serverCapabilitiesCache.delete(getCapabilityCacheKey(baseUrl));
+}
+
+function buildConfigBaseUrl(config: DanmuConfig): string {
+  let base = (config.baseUrl || 'http://127.0.0.1:9321/87654321').trim().replace(/\/+$/, '');
+  if (config.token && !base.endsWith(`/${config.token}`)) {
+    base = `${base}/${config.token.replace(/^\/+|\/+$/g, '')}`;
+  }
+  return base.replace(/\/api(\/v2)?\/?$/i, '');
+}
+
+/**
+ * 探测弹幕节点协议能力 (GET /api/config，4s 超时，10 分钟缓存 + Singleflight)
+ * - 200 且含 capabilities：缓存并返回 v2.1 能力对象
+ * - 404 或不含 capabilities：视作旧版/标准弹弹play 节点，缓存 {}，不惩罚节点健康度
+ * - 网络异常/超时：本次返回 {} 且不长期污染缓存
+ */
+export async function probeServerCapabilities(
+  config: DanmuConfig,
+  opts?: { force?: boolean; signal?: AbortSignal }
+): Promise<DanmuCapabilities> {
+  const key = getCapabilityCacheKey(config.baseUrl);
+  if (!opts?.force) {
+    const cached = getCachedServerCapabilities(config.baseUrl);
+    if (cached !== undefined) return cached;
+  }
+
+  const existing = inFlightCapabilityProbes.get(key);
+  if (existing && !opts?.force) {
+    return existing;
+  }
+
+  const promise = (async (): Promise<DanmuCapabilities> => {
+    const url = `${buildConfigBaseUrl(config)}/api/config`;
+    try {
+      const { data, latencyMs } = await fetchDanmuJson<{ capabilities?: DanmuCapabilities }>(
+        url,
+        { method: 'GET', headers: { Accept: 'application/json' }, signal: opts?.signal },
+        4000
+      );
+      recordServerSuccess(config.baseUrl, latencyMs);
+      const caps =
+        data && typeof data.capabilities === 'object' && data.capabilities !== null
+          ? data.capabilities
+          : {};
+      setCachedServerCapabilities(config.baseUrl, caps);
+      return caps;
+    } catch (err: any) {
+      // 404/405 或 200 返回非 JSON（HTML 回退页）明确表示旧版或非 LogVar 节点，缓存为空能力对象避免重复探测
+      if (
+        err instanceof DanmuHttpError &&
+        (err.status === 404 ||
+          err.status === 405 ||
+          (!err.isTimeout && err.status === undefined && /json|unexpected token/i.test(err.message)))
+      ) {
+        setCachedServerCapabilities(config.baseUrl, {});
+      }
+      return {};
+    } finally {
+      inFlightCapabilityProbes.delete(key);
+    }
+  })();
+
+  inFlightCapabilityProbes.set(key, promise);
+  return promise;
 }
 
 const KNOWN_PLATFORM_TAG_RE =
-  /^(?:bilibili\d*|qq|iqiyi|qiyi|youku|mgtv|bahamut|acfun|renren|hanju|dandan|b站|腾讯(?:视频)?|爱奇艺|优酷|芒果(?:tv)?|巴哈姆特?|人人|韩剧|弹弹|[a-z]{2,15}\d+)$/i;
+  /^(?:bilibili\d*|qq|iqiyi|qiyi|youku|mgtv|imgo|bahamut|acfun|renren|hanju|dandan|b站|腾讯(?:视频)?|爱奇艺|优酷|芒果(?:tv)?|巴哈姆特?|人人|韩剧|弹弹|[a-z]{2,15}\d+)$/i;
 const SPECIAL_TAG_GUARD_RE = /^(?:SP|OVA|OAD|PV|OP|ED|NCOP|NCED|CM|BD)\d*$/i;
 
 function normalizeSubTitleText(raw: string): string {
@@ -171,8 +329,18 @@ function formatNumericLabel(num: number): string {
   return Number.isInteger(num) ? String(num) : String(num);
 }
 
+const EPISODE_TYPE_SHORT_LABEL: Record<DanmuEpisodeType, string> = {
+  main: '',
+  preview: '预告',
+  extra: '花絮',
+  sp: 'SP',
+  ova: 'OVA',
+};
+
 /**
- * 结构化解析弹幕源分集标题：剥离【bilibili1】等平台来源前缀，提取规范集数与副标题
+ * 结构化解析弹幕源分集标题：
+ * - 优先使用 v2.1 结构化字段（episodeType / parsedEpisodeNumber / platform / videoDuration / commentCount）
+ * - 旧版节点自动回退正则剥离【bilibili1】前缀并识别集号/番外
  */
 export function parseDanmuEpisodeInfo(
   ep: DanmuEpisode,
@@ -180,7 +348,7 @@ export function parseDanmuEpisodeInfo(
 ): ParsedDanmuEpisodeInfo {
   const rawTitle = (ep.episodeTitle || '').trim();
   let cleanTitle = rawTitle;
-  let platform: string | undefined;
+  let extractedPlatform: string | undefined;
   let strippedAnyPrefix = false;
 
   // 循环剥离标题开头的平台来源前缀，保留 SP/OVA/OP/ED 等番外标记
@@ -191,13 +359,77 @@ export function parseDanmuEpisodeInfo(
     if (!tagText || SPECIAL_TAG_GUARD_RE.test(tagText)) break;
     if (!KNOWN_PLATFORM_TAG_RE.test(tagText)) break;
 
-    if (!platform) platform = tagText;
+    if (!extractedPlatform) extractedPlatform = tagText;
     strippedAnyPrefix = true;
     cleanTitle = cleanTitle.slice(tagMatch[0].length).trim();
   }
 
   if (strippedAnyPrefix) {
     cleanTitle = cleanTitle.replace(/^[\s\-–—:：·|｜/]+/, '').trim();
+  }
+
+  const platform = normalizeDanmuPlatform(ep.platform) || normalizeDanmuPlatform(extractedPlatform);
+  const v21Meta = {
+    episodeType: ep.episodeType,
+    videoDuration: ep.videoDuration,
+    commentCount: ep.commentCount,
+  };
+
+  // v2.1 结构化快路径：服务端已明确给出 episodeType
+  if (ep.episodeType) {
+    const parsedNum =
+      typeof ep.parsedEpisodeNumber === 'number' &&
+      Number.isFinite(ep.parsedEpisodeNumber) &&
+      ep.parsedEpisodeNumber > 0 &&
+      ep.parsedEpisodeNumber < 10000
+        ? ep.parsedEpisodeNumber
+        : undefined;
+
+    if (ep.episodeType === 'main' && parsedNum !== undefined) {
+      const shortLabel = formatNumericLabel(parsedNum);
+      const subClean = cleanTitle
+        .replace(/^(?:第\s*)?0*\d+(?:\.\d+)?\s*(?:集|话|話|期|回|章|幕)\s*[-–—:：·|｜/]*/, '')
+        .replace(/^(?:EP|E)\s*[-._#]*\s*0*\d+(?:\.\d+)?(?![a-zA-Z])\s*[-–—:：·|｜/]*/i, '')
+        .replace(/^0*\d+(?:\.\d+)?(?=$|\s|[-–—:：.·|｜/(\[【])\s*[-–—:：·|｜/]*/, '');
+      const matchedLeadingNumber = subClean !== cleanTitle;
+      const subTitle = matchedLeadingNumber
+        ? normalizeSubTitleText(subClean)
+        : normalizeSubTitleText(cleanTitle);
+      return {
+        platform,
+        cleanTitle,
+        episodeNumber: parsedNum,
+        shortLabel,
+        badgeLabel: `第${shortLabel}集`,
+        subTitle,
+        isFallbackIndex: false,
+        ...v21Meta,
+      };
+    }
+
+    if (ep.episodeType !== 'main') {
+      const specialMatch = cleanTitle.match(
+        /^(?:【|\[)?(SP|OVA|OAD|PV|预告|花絮|番外|特别篇|特典|彩蛋)\s*0*(\d*)(?![a-zA-Z])(?:】|\])?(?:\s*[-–—:：·|｜/]*\s*(.*))?$/i
+      );
+      let markerLabel = EPISODE_TYPE_SHORT_LABEL[ep.episodeType] || '特典';
+      let subTitle = normalizeSubTitleText(cleanTitle);
+      if (specialMatch) {
+        const rawKind = specialMatch[1];
+        const normKind = /^[a-z]+$/i.test(rawKind) ? rawKind.toUpperCase() : rawKind;
+        markerLabel = specialMatch[2] ? `${normKind}${specialMatch[2]}` : normKind;
+        subTitle = normalizeSubTitleText(specialMatch[3] || '');
+      }
+      return {
+        platform,
+        cleanTitle,
+        episodeNumber: parsedNum,
+        shortLabel: markerLabel,
+        badgeLabel: markerLabel,
+        subTitle,
+        isFallbackIndex: false,
+        ...v21Meta,
+      };
+    }
   }
 
   // 1. 开头匹配：第188集 / 第 01 话 / 12.5集 (总集篇)
@@ -216,6 +448,7 @@ export function parseDanmuEpisodeInfo(
         badgeLabel: `第${shortLabel}集`,
         subTitle: normalizeSubTitleText(leadingChineseEp[2] || ''),
         isFallbackIndex: false,
+        ...v21Meta,
       };
     }
   }
@@ -237,6 +470,7 @@ export function parseDanmuEpisodeInfo(
         badgeLabel: `第${shortLabel}集`,
         subTitle: normalizeSubTitleText(rest),
         isFallbackIndex: false,
+        ...v21Meta,
       };
     }
   }
@@ -257,6 +491,7 @@ export function parseDanmuEpisodeInfo(
         badgeLabel: `第${shortLabel}集`,
         subTitle: normalizeSubTitleText(leadingEnglishEp[2] || ''),
         isFallbackIndex: false,
+        ...v21Meta,
       };
     }
   }
@@ -277,6 +512,7 @@ export function parseDanmuEpisodeInfo(
         badgeLabel: `第${shortLabel}集`,
         subTitle: normalizeSubTitleText(leadingNumberEp[2] || ''),
         isFallbackIndex: false,
+        ...v21Meta,
       };
     }
   }
@@ -298,12 +534,14 @@ export function parseDanmuEpisodeInfo(
       badgeLabel: markerLabel,
       subTitle: normalizeSubTitleText(specialPrefixEp[3] || ''),
       isFallbackIndex: false,
+      ...v21Meta,
     };
   }
 
-  // 6. 回退读取服务端附带的 episodeNumber 字段
-  if (ep.episodeNumber !== undefined && String(ep.episodeNumber).trim() !== '') {
-    const num = Number(ep.episodeNumber);
+  // 6. 回退读取服务端附带的 parsedEpisodeNumber / episodeNumber 字段
+  const fallbackNumRaw = ep.parsedEpisodeNumber ?? ep.episodeNumber;
+  if (fallbackNumRaw !== undefined && fallbackNumRaw !== null && String(fallbackNumRaw).trim() !== '') {
+    const num = Number(fallbackNumRaw);
     if (Number.isFinite(num) && num > 0 && num < 10000) {
       const shortLabel = formatNumericLabel(num);
       return {
@@ -314,6 +552,7 @@ export function parseDanmuEpisodeInfo(
         badgeLabel: `第${shortLabel}集`,
         subTitle: normalizeSubTitleText(cleanTitle),
         isFallbackIndex: false,
+        ...v21Meta,
       };
     }
   }
@@ -328,64 +567,126 @@ export function parseDanmuEpisodeInfo(
     badgeLabel: `#${fallbackShort}`,
     subTitle: normalizeSubTitleText(cleanTitle),
     isFallbackIndex: true,
+    ...v21Meta,
   };
 }
 
 // 规范化拼接 API 路径（Token 直接包含在 baseUrl 地址中）
 function buildEndpoint(config: DanmuConfig, path: string): string {
-  let base = (config.baseUrl || 'http://127.0.0.1:9321/87654321').replace(/\/+$/, '');
-  // 若有历史遗留单独 token 且 base 未包含，则平滑兼容追加
-  if (config.token && !base.endsWith(`/${config.token}`)) {
-    base = `${base}/${config.token.replace(/^\/+|\/+$/g, '')}`;
-  }
+  const base = buildConfigBaseUrl(config);
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
   return `${base}${cleanPath}`;
 }
 
+export interface DanmuAutoMatchInput {
+  seriesName?: string;
+  originalTitle?: string;
+  seasonNumber?: number;
+  seasonYear?: number;
+  seasonName?: string;
+  episodeNumber?: number;
+  episodeEnd?: number | null;
+  episodeCount?: number;
+  fileName?: string;
+  itemType?: string;
+  productionYear?: number;
+  videoDurationSec?: number;
+  providerIds?: DanmuProviderIds;
+  strictPlatform?: boolean;
+  maxMatches?: number;
+}
+
+function resolveMediaType(itemType?: string, isMovie?: boolean): DanmuMatchMediaType | undefined {
+  if (isMovie || itemType === 'Movie') return 'movie';
+  if (itemType === 'Episode') return 'episode';
+  if (itemType === 'Series') return 'series';
+  return undefined;
+}
+
 /**
  * 1. 自动匹配剧集弹幕候选列表 (POST /api/v2/match)
- * 提取前 3 个候选供后续时长校验与回退探测；网络/服务端异常将上抛以便故障转移
+ * - 支持 Protocol v2.1 structuredMatch 节点发送结构化元数据（含 providerIds、videoDuration、软平台偏好）
+ * - 旧版/标准弹弹play 节点自动降级为仅传 fileName
  */
 export async function autoMatchEpisodeCandidates(
   config: DanmuConfig,
-  params: {
-    seriesName?: string;
-    seasonNumber?: number;
-    episodeNumber?: number;
-    fileName?: string;
-  }
+  params: DanmuAutoMatchInput,
+  capabilities?: DanmuCapabilities
 ): Promise<DanmuAnimeMatch[]> {
-  let queryName = params.fileName || '';
-  if (params.seriesName && params.episodeNumber !== undefined) {
+  const isMovie =
+    params.itemType === 'Movie' || (!params.seriesName && params.episodeNumber === undefined);
+  const resolvedEpisode =
+    typeof params.episodeNumber === 'number' && params.episodeNumber > 0
+      ? params.episodeNumber
+      : undefined;
+
+  let compatFileName = (params.fileName || '').trim();
+  if (params.seriesName && resolvedEpisode !== undefined) {
     const s = String(params.seasonNumber ?? 1).padStart(2, '0');
-    const e = String(params.episodeNumber).padStart(2, '0');
-    queryName = `${params.seriesName} S${s}E${e}`;
+    const e = String(resolvedEpisode).padStart(2, '0');
+    compatFileName = `${params.seriesName} S${s}E${e}`;
+  } else if (params.seriesName && !compatFileName) {
+    compatFileName = params.seriesName.trim();
   }
-  if (config.preferredPlatform) {
-    queryName = `${queryName} @${config.preferredPlatform}`;
-  }
+
+  const effectiveCaps = capabilities ?? getCachedServerCapabilities(config.baseUrl) ?? {};
+  const maxMatches = Math.max(1, Math.min(10, Math.round(params.maxMatches ?? 5)));
+
+  const title = (isMovie ? params.fileName || params.seriesName : params.seriesName || params.fileName)?.trim();
+  const body = buildStructuredMatchPayload(
+    {
+      fileName: compatFileName || title,
+      title,
+      originalTitle: params.originalTitle,
+      mediaType: resolveMediaType(params.itemType, isMovie),
+      year: params.productionYear,
+      seasonYear: params.seasonYear,
+      season: isMovie ? undefined : params.seasonNumber,
+      seasonName: isMovie ? undefined : params.seasonName,
+      episode: isMovie ? undefined : resolvedEpisode,
+      episodeEnd: isMovie ? undefined : params.episodeEnd ?? null,
+      episodeCount: isMovie ? undefined : params.episodeCount,
+      videoDuration: params.videoDurationSec,
+      providerIds: params.providerIds,
+      preferredPlatform: config.preferredPlatform,
+      strictPlatform: params.strictPlatform ?? false,
+      maxMatches,
+      timeoutMs: 3500,
+    },
+    effectiveCaps
+  );
 
   const url = buildEndpoint(config, '/api/v2/match');
   const { data, latencyMs } = await fetchDanmuJson<{
     isMatched?: boolean;
-    matches?: Array<{ episodeId: number | string; animeTitle?: string; episodeTitle?: string }>;
+    matches?: Array<DanmuAnimeMatch>;
   }>(
     url,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileName: queryName.trim() }),
+      body: JSON.stringify(body),
     },
-    6000
+    8000
   );
 
   recordServerSuccess(config.baseUrl, latencyMs);
 
   if (data?.isMatched && Array.isArray(data.matches) && data.matches.length > 0) {
-    return data.matches.slice(0, 3).map((m) => ({
+    return data.matches.slice(0, maxMatches).map((m) => ({
       episodeId: m.episodeId,
+      animeId: m.animeId,
       animeTitle: m.animeTitle,
       episodeTitle: m.episodeTitle,
+      platform: normalizeDanmuPlatform(m.platform),
+      episodeNumber: m.episodeNumber,
+      episodeType: m.episodeType,
+      videoDuration: m.videoDuration,
+      commentCount: m.commentCount,
+      confidence: m.confidence,
+      isFavorite: m.isFavorite,
+      imageUrl: m.imageUrl,
+      url: m.url,
     }));
   }
   return [];
@@ -396,15 +697,11 @@ export async function autoMatchEpisodeCandidates(
  */
 export async function autoMatchEpisode(
   config: DanmuConfig,
-  params: {
-    seriesName?: string;
-    seasonNumber?: number;
-    episodeNumber?: number;
-    fileName?: string;
-  }
+  params: DanmuAutoMatchInput,
+  capabilities?: DanmuCapabilities
 ): Promise<DanmuAnimeMatch | null> {
   try {
-    const candidates = await autoMatchEpisodeCandidates(config, params);
+    const candidates = await autoMatchEpisodeCandidates(config, params, capabilities);
     return candidates[0] ?? null;
   } catch (err) {
     console.warn('[Danmu Match Failed]', err);
@@ -467,8 +764,10 @@ export function scoreAnimeCandidate(
   opts: {
     keyword: string;
     cleanedKeyword: string;
+    originalTitle?: string;
     seasonNumber?: number;
     year?: number;
+    seasonYear?: number;
     isMovie: boolean;
     preferredPlatform?: string;
   }
@@ -477,19 +776,48 @@ export function scoreAnimeCandidate(
   const normTitle = normalizeCompareText(rawTitle);
   const normKeyword = normalizeCompareText(opts.keyword);
   const normCleaned = normalizeCompareText(opts.cleanedKeyword);
+  const normOriginal = opts.originalTitle ? normalizeCompareText(opts.originalTitle) : '';
   const primaryKey = normCleaned || normKeyword;
+  const normAliases = Array.isArray(anime.aliases)
+    ? anime.aliases.map((a) => normalizeCompareText(a)).filter(Boolean)
+    : [];
 
   let score = 0;
 
-  if (normTitle && ((normKeyword && normTitle === normKeyword) || (normCleaned && normTitle === normCleaned))) {
+  if (
+    normTitle &&
+    ((normKeyword && normTitle === normKeyword) ||
+      (normCleaned && normTitle === normCleaned) ||
+      (normOriginal && normTitle === normOriginal))
+  ) {
     score += 100;
+  } else if (
+    normAliases.some(
+      (alias) =>
+        (normKeyword && alias === normKeyword) ||
+        (normCleaned && alias === normCleaned) ||
+        (normOriginal && alias === normOriginal)
+    )
+  ) {
+    score += 90;
   } else if (primaryKey && normTitle.startsWith(primaryKey)) {
     score += 60;
-  } else if (primaryKey && normTitle.includes(primaryKey)) {
+  } else if (
+    (primaryKey && normTitle.includes(primaryKey)) ||
+    (normOriginal && (normTitle.includes(normOriginal) || normAliases.some((a) => a.includes(normOriginal)))) ||
+    (primaryKey && normAliases.some((a) => a.includes(primaryKey)))
+  ) {
     score += 40;
   }
 
-  if (opts.seasonNumber && opts.seasonNumber > 1) {
+  // 优先使用 v2.1 结构化 seasonNumber，未提供时回退正则
+  if (typeof opts.seasonNumber === 'number' && typeof anime.seasonNumber === 'number') {
+    if (anime.seasonNumber === opts.seasonNumber) {
+      score += 55;
+    } else if (opts.seasonNumber >= 1 && anime.seasonNumber >= 1) {
+      score -= 40;
+    }
+  } else if (opts.seasonNumber && opts.seasonNumber > 1) {
     const s = opts.seasonNumber;
     const cnNum = SEASON_CHINESE_NUMERALS[s];
     const seasonPatterns = [
@@ -511,8 +839,19 @@ export function scoreAnimeCandidate(
     score -= 35;
   }
 
-  if (opts.year && rawTitle.includes(String(opts.year))) {
-    score += 20;
+  // 年份比对：S2+ 优先用 seasonYear（避免 Emby S01 首播年陷阱），电影/S01 用 year
+  const compareYear =
+    opts.seasonNumber && opts.seasonNumber > 1 ? opts.seasonYear : opts.year;
+  if (compareYear) {
+    if (typeof anime.year === 'number' && anime.year > 1800) {
+      if (anime.year === compareYear) {
+        score += 25;
+      } else if (Math.abs(anime.year - compareYear) >= 3) {
+        score -= 15;
+      }
+    } else if (rawTitle.includes(String(compareYear))) {
+      score += 20;
+    }
   }
 
   const animeType = anime.type || '';
@@ -524,9 +863,19 @@ export function scoreAnimeCandidate(
     score += 15;
   }
 
-  const pref = (opts.preferredPlatform || '').trim().toLowerCase();
-  if (pref && (normTitle.includes(pref) || animeType.toLowerCase().includes(pref))) {
-    score += 15;
+  const pref = normalizeDanmuPlatform(opts.preferredPlatform);
+  if (pref) {
+    const normalizedPlatforms = Array.isArray(anime.platforms)
+      ? anime.platforms.map((p) => normalizeDanmuPlatform(p)).filter(Boolean)
+      : [];
+    if (
+      normalizedPlatforms.includes(pref) ||
+      normalizeDanmuPlatform(anime.source) === pref ||
+      normTitle.includes(pref) ||
+      animeType.toLowerCase().includes(pref)
+    ) {
+      score += 18;
+    }
   }
 
   score -= Math.min(20, Math.abs(normTitle.length - primaryKey.length)) * 0.5;
@@ -537,62 +886,27 @@ export function pickMatchingEpisode(
   episodes: DanmuEpisode[],
   episodeNumber?: number,
   isMovie?: boolean,
-  preferredPlatform?: string
+  preferredPlatform?: string,
+  videoDurationSec?: number
 ): DanmuEpisode | null {
-  if (!episodes || episodes.length === 0) return null;
-
-  const pref = (preferredPlatform || '').trim().toLowerCase();
-
-  if (isMovie && episodeNumber === undefined) {
-    if (pref) {
-      const platMatch = episodes.find(
-        (ep, idx) => parseDanmuEpisodeInfo(ep, idx).platform?.toLowerCase() === pref
-      );
-      if (platMatch) return platMatch;
-    }
-    return episodes[0];
-  }
-
-  if (episodeNumber !== undefined && episodeNumber > 0) {
-    const parsedMatches = episodes
-      .map((ep, idx) => ({ ep, parsed: parseDanmuEpisodeInfo(ep, idx) }))
-      .filter((entry) => entry.parsed.episodeNumber === episodeNumber);
-
-    if (parsedMatches.length > 0) {
-      if (pref) {
-        const platMatch = parsedMatches.find(
-          (entry) => entry.parsed.platform?.toLowerCase() === pref
-        );
-        if (platMatch) return platMatch.ep;
-      }
-      return parsedMatches[0].ep;
-    }
-
-    if (episodes[episodeNumber - 1]) {
-      return episodes[episodeNumber - 1];
-    }
-
-    return null;
-  }
-
-  return episodes[0];
+  const ranked = rankMatchingEpisodes(episodes, parseDanmuEpisodeInfo, {
+    episodeNumber,
+    isMovie,
+    preferredPlatform,
+    videoDurationSec,
+    limit: 1,
+  });
+  return ranked[0] ?? null;
 }
 
 /**
  * 两阶段弹幕自动匹配：
- * 1) 优先调用 POST /api/v2/match 快速精准匹配
+ * 1) 优先调用 POST /api/v2/match 快速精准匹配（v2.1 能力感知）
  * 2) 未命中时自动回退关键词检索 (/api/v2/search/anime) + 分集列表 (/api/v2/bangumi/:id) + 智能评分选集
  */
 export async function autoSearchAndMatchEpisode(
   config: DanmuConfig,
-  params: {
-    seriesName?: string;
-    seasonNumber?: number;
-    episodeNumber?: number;
-    fileName?: string;
-    itemType?: string;
-    productionYear?: number;
-  },
+  params: DanmuAutoMatchInput,
   options?: {
     isCancelled?: () => boolean;
   }
@@ -605,17 +919,27 @@ export async function autoSearchAndMatchEpisode(
       ? params.episodeNumber
       : extractEpisodeNumberFromTitle(params.fileName);
 
-  // Stage 1: 标准自动匹配接口
-  const directMatch = await autoMatchEpisode(config, {
-    seriesName: params.seriesName,
-    seasonNumber: params.seasonNumber,
-    episodeNumber: resolvedEpisodeNumber,
-    fileName: params.fileName,
-  });
+  const capabilities = await probeServerCapabilities(config);
   if (isCancelled?.()) return null;
-  if (directMatch) {
+
+  // Stage 1: 标准/结构化自动匹配接口
+  const directCandidates = await autoMatchEpisodeCandidates(
+    config,
+    {
+      ...params,
+      episodeNumber: resolvedEpisodeNumber,
+    },
+    capabilities
+  ).catch(() => []);
+  if (isCancelled?.()) return null;
+
+  const filteredDirect = filterAndOrderMatchCandidates(directCandidates, {
+    localDurationSec: params.videoDurationSec,
+    allowSpecial: params.seasonNumber === 0 || isLikelyExtraOrPreviewTitle(params.fileName),
+  });
+  if (filteredDirect[0]) {
     return {
-      ...directMatch,
+      ...filteredDirect[0],
       matchedBy: 'match_api',
     };
   }
@@ -632,7 +956,10 @@ export async function autoSearchAndMatchEpisode(
   for (const kw of candidateKeywords) {
     if (isCancelled?.()) return null;
     try {
-      const searchRes = await searchDanmuAnime(config, kw);
+      const searchRes = await searchDanmuAnime(config, kw, {
+        season: isMovie ? undefined : params.seasonNumber,
+        episode: isMovie ? undefined : resolvedEpisodeNumber,
+      });
       if (isCancelled?.()) return null;
       if (searchRes?.animes && searchRes.animes.length > 0) {
         animes = searchRes.animes;
@@ -650,16 +977,20 @@ export async function autoSearchAndMatchEpisode(
     const scoreA = scoreAnimeCandidate(a, {
       keyword: searchKeywordUsed,
       cleanedKeyword: cleanedKeyword || searchKeywordUsed,
+      originalTitle: params.originalTitle,
       seasonNumber: params.seasonNumber,
       year: params.productionYear,
+      seasonYear: params.seasonYear,
       isMovie,
       preferredPlatform: config.preferredPlatform,
     });
     const scoreB = scoreAnimeCandidate(b, {
       keyword: searchKeywordUsed,
       cleanedKeyword: cleanedKeyword || searchKeywordUsed,
+      originalTitle: params.originalTitle,
       seasonNumber: params.seasonNumber,
       year: params.productionYear,
+      seasonYear: params.seasonYear,
       isMovie,
       preferredPlatform: config.preferredPlatform,
     });
@@ -685,13 +1016,17 @@ export async function autoSearchAndMatchEpisode(
       episodes,
       resolvedEpisodeNumber,
       isMovie,
-      config.preferredPlatform
+      config.preferredPlatform,
+      params.videoDurationSec
     );
     if (matchedEp) {
       return {
         episodeId: matchedEp.episodeId,
         animeTitle: candidate.animeTitle,
         episodeTitle: matchedEp.episodeTitle,
+        platform: normalizeDanmuPlatform(matchedEp.platform),
+        episodeType: matchedEp.episodeType,
+        videoDuration: matchedEp.videoDuration,
         matchedBy: 'keyword_search',
         animeId: candidate.animeId,
         episodes,
@@ -706,6 +1041,8 @@ export interface DanmuAutoMatchFetchResult<TServer extends DanmuConfig & { id: s
   match: DanmuAutoMatchResult;
   comments: RawDanmuComment[];
   videoDuration?: number;
+  suggestedOffset?: number;
+  sources?: DanmuCommentSourceBreakdown[];
   server: TServer;
   switchedFromPrimary: boolean;
   fallbackReason?: Stage1FallbackReason;
@@ -714,24 +1051,18 @@ export interface DanmuAutoMatchFetchResult<TServer extends DanmuConfig & { id: s
 }
 
 /**
- * 统一自动匹配与弹幕拉取编排：
- * - 两阶段时长校验纠偏：Stage 1 命中若 0 弹幕或时长偏差超阈值，保留保底并自动触发 Stage 2 关键词匹配与有界探测
- * - 多节点有序故障转移：按健康度熔断策略优先尝试主节点，异常/空结果时无缝切换至健康备用节点，高置信即刻短路
+ * 统一自动匹配与弹幕拉取编排（Protocol v2.1 能力感知 + 100% 旧版兼容）：
+ * - 节点能力协商：优先读取 10 分钟缓存的 GET /api/config capabilities
+ * - Stage 1 结构化匹配 + 摘要预筛选：无需拉全量弹幕即可跳过非正片/异构时长/已知空弹幕候选
+ * - 防重影拉取：向支持 durationFilter 的节点传递 targetDuration
+ * - 两阶段时长校验纠偏 + 多节点有序故障转移
  */
 export async function autoMatchAndFetchDanmu<
   TServer extends DanmuConfig & { id: string; name: string; latency?: number; status?: string },
 >(
   servers: TServer[],
   activeServer: TServer,
-  params: {
-    seriesName?: string;
-    seasonNumber?: number;
-    episodeNumber?: number;
-    fileName?: string;
-    itemType?: string;
-    productionYear?: number;
-    videoDurationSec?: number;
-  },
+  params: DanmuAutoMatchInput,
   options?: {
     isCancelled?: () => boolean;
     maxServers?: number;
@@ -747,6 +1078,8 @@ export async function autoMatchAndFetchDanmu<
     typeof params.episodeNumber === 'number' && params.episodeNumber > 0
       ? params.episodeNumber
       : extractEpisodeNumberFromTitle(params.fileName);
+  const allowSpecial =
+    params.seasonNumber === 0 || isLikelyExtraOrPreviewTitle(params.fileName);
 
   const orderedServers = orderDanmuServersForAutoMatch(servers, activeServer).slice(0, maxServers);
   const primaryKey = normalizeDanmuServerKey(activeServer.baseUrl);
@@ -760,15 +1093,22 @@ export async function autoMatchAndFetchDanmu<
     let serverHadTransportFailure = false;
     let stage1FallbackReason: Stage1FallbackReason | undefined;
 
-    // Stage 1: POST /api/v2/match 提取前 2 个候选并拉取真实弹幕与时长校验
+    // 能力协商（10min 缓存命中时 0ms 开销；旧节点自动返回 {} 退化为 fileName 协议）
+    const capabilities = await probeServerCapabilities(server);
+    if (isCancelled?.()) return null;
+
+    // Stage 1: POST /api/v2/match 拉取前 5 个候选并用 v2.1 摘要预过滤，消除无效全量弹幕探测
     let stage1Matches: DanmuAnimeMatch[] = [];
     try {
-      stage1Matches = await autoMatchEpisodeCandidates(server, {
-        seriesName: params.seriesName,
-        seasonNumber: params.seasonNumber,
-        episodeNumber: resolvedEpisodeNumber,
-        fileName: params.fileName,
-      });
+      stage1Matches = await autoMatchEpisodeCandidates(
+        server,
+        {
+          ...params,
+          episodeNumber: resolvedEpisodeNumber,
+          maxMatches: 5,
+        },
+        capabilities
+      );
     } catch (err: any) {
       if (isCancelled?.()) return null;
       if (isRetryableDanmuTransportError(err)) {
@@ -779,29 +1119,42 @@ export async function autoMatchAndFetchDanmu<
     }
     if (isCancelled?.()) return null;
 
-    for (const cand of stage1Matches.slice(0, 2)) {
+    const preFilteredStage1 = filterAndOrderMatchCandidates(stage1Matches, {
+      localDurationSec: params.videoDurationSec,
+      allowSpecial,
+    });
+
+    for (const cand of preFilteredStage1.slice(0, 2)) {
       const epKey = String(cand.episodeId);
       if (probedEpisodeIds.has(epKey)) continue;
       probedEpisodeIds.add(epKey);
 
       try {
-        const commentRes = await fetchCommentsById(server, cand.episodeId);
+        const commentRes = await fetchCommentsById(server, cand.episodeId, {
+          targetDuration: params.videoDurationSec,
+          capabilities,
+        });
         if (isCancelled?.()) return null;
 
         const comments = commentRes.comments || [];
+        const effectiveSourceDuration =
+          commentRes.videoDuration ||
+          (typeof cand.videoDuration === 'number' && cand.videoDuration > 0
+            ? cand.videoDuration
+            : undefined);
         const fallbackCheck = shouldTriggerStage2Fallback({
-          sourceDuration: commentRes.videoDuration,
+          sourceDuration: effectiveSourceDuration,
           videoDuration: params.videoDurationSec,
           commentCount: comments.length,
         });
 
         const candidateScore = scoreMatchedCandidate({
-          sourceDuration: commentRes.videoDuration,
+          sourceDuration: effectiveSourceDuration,
           videoDuration: params.videoDurationSec,
           commentCount: comments.length,
           episodeTitle: cand.episodeTitle,
           itemFileName: params.fileName,
-          animeScore: 100,
+          animeScore: typeof cand.confidence === 'number' ? Math.round(cand.confidence * 120) : 100,
           isStage1: true,
         });
 
@@ -811,7 +1164,9 @@ export async function autoMatchAndFetchDanmu<
             matchedBy: 'match_api',
           },
           comments,
-          videoDuration: commentRes.videoDuration,
+          videoDuration: effectiveSourceDuration,
+          suggestedOffset: commentRes.suggestedOffset,
+          sources: commentRes.sources,
           server,
           switchedFromPrimary,
           fallbackReason: stage1FallbackReason,
@@ -863,7 +1218,10 @@ export async function autoMatchAndFetchDanmu<
       for (const kw of keywords) {
         if (isCancelled?.()) return null;
         try {
-          const searchRes = await searchDanmuAnime(server, kw);
+          const searchRes = await searchDanmuAnime(server, kw, {
+            season: isMovie ? undefined : params.seasonNumber,
+            episode: isMovie ? undefined : resolvedEpisodeNumber,
+          });
           if (isCancelled?.()) return null;
 
           const list = searchRes?.animes || [];
@@ -875,8 +1233,10 @@ export async function autoMatchAndFetchDanmu<
               const animeScore = scoreAnimeCandidate(anime, {
                 keyword: kw,
                 cleanedKeyword: cleanedBaseKeyword || kw,
+                originalTitle: params.originalTitle,
                 seasonNumber: params.seasonNumber,
                 year: params.productionYear,
+                seasonYear: params.seasonYear,
                 isMovie,
                 preferredPlatform: server.preferredPlatform,
               });
@@ -941,6 +1301,8 @@ export async function autoMatchAndFetchDanmu<
           isMovie,
           preferredPlatform: server.preferredPlatform,
           itemFileName: params.fileName,
+          videoDurationSec: params.videoDurationSec,
+          allowSpecial,
           limit: 3,
         });
 
@@ -954,16 +1316,24 @@ export async function autoMatchAndFetchDanmu<
           stage2Probes += 1;
 
           try {
-            const commentRes = await fetchCommentsById(server, ep.episodeId);
+            const commentRes = await fetchCommentsById(server, ep.episodeId, {
+              targetDuration: params.videoDurationSec,
+              capabilities,
+            });
             if (isCancelled?.()) return null;
 
             const comments = commentRes.comments || [];
+            const effectiveSourceDuration =
+              commentRes.videoDuration ||
+              (typeof ep.videoDuration === 'number' && ep.videoDuration > 0
+                ? ep.videoDuration
+                : undefined);
             const evaluation = evaluateDurationMatch(
-              commentRes.videoDuration,
+              effectiveSourceDuration,
               params.videoDurationSec
             );
             const candidateScore = scoreMatchedCandidate({
-              sourceDuration: commentRes.videoDuration,
+              sourceDuration: effectiveSourceDuration,
               videoDuration: params.videoDurationSec,
               commentCount: comments.length,
               episodeTitle: ep.episodeTitle,
@@ -977,12 +1347,17 @@ export async function autoMatchAndFetchDanmu<
                 episodeId: ep.episodeId,
                 animeTitle: candidate.animeTitle,
                 episodeTitle: ep.episodeTitle,
+                platform: normalizeDanmuPlatform(ep.platform),
+                episodeType: ep.episodeType,
+                videoDuration: effectiveSourceDuration,
                 matchedBy: 'keyword_search',
                 animeId: candidate.animeId,
                 episodes,
               },
               comments,
-              videoDuration: commentRes.videoDuration,
+              videoDuration: effectiveSourceDuration,
+              suggestedOffset: commentRes.suggestedOffset,
+              sources: commentRes.sources,
               server,
               switchedFromPrimary,
               fallbackReason: stage1FallbackReason,
@@ -996,7 +1371,7 @@ export async function autoMatchAndFetchDanmu<
 
             if (
               isHighConfidenceMatch({
-                sourceDuration: commentRes.videoDuration,
+                sourceDuration: effectiveSourceDuration,
                 videoDuration: params.videoDurationSec,
                 commentCount: comments.length,
               })
@@ -1035,16 +1410,24 @@ export async function autoMatchAndFetchDanmu<
 }
 
 /**
- * 2. 手动按关键词搜索影视/番剧 (GET /api/v2/search/anime?keyword=...)
+ * 2. 按关键词搜索影视/番剧 (GET /api/v2/search/anime?keyword=...&season=...&episode=...)
  */
 export async function searchDanmuAnime(
   config: DanmuConfig,
-  keyword: string
+  keyword: string,
+  opts?: {
+    season?: number;
+    episode?: number;
+  }
 ): Promise<{ animes: DanmuAnimeSearchResult[] }> {
-  const url = buildEndpoint(
-    config,
-    `/api/v2/search/anime?keyword=${encodeURIComponent(keyword.trim())}`
-  );
+  const params = new URLSearchParams({ keyword: keyword.trim() });
+  if (typeof opts?.season === 'number' && Number.isFinite(opts.season) && opts.season >= 0) {
+    params.set('season', String(Math.round(opts.season)));
+  }
+  if (typeof opts?.episode === 'number' && Number.isFinite(opts.episode) && opts.episode > 0) {
+    params.set('episode', String(Math.round(opts.episode)));
+  }
+  const url = buildEndpoint(config, `/api/v2/search/anime?${params.toString()}`);
   const { data, latencyMs } = await fetchDanmuJson<{ animes: DanmuAnimeSearchResult[] }>(
     url,
     { method: 'GET' },
@@ -1061,7 +1444,7 @@ export async function getDanmuBangumiEpisodes(
   config: DanmuConfig,
   animeId: string | number
 ): Promise<{ bangumi: DanmuAnimeSearchResult }> {
-  const url = buildEndpoint(config, `/api/v2/bangumi/${animeId}`);
+  const url = buildEndpoint(config, `/api/v2/bangumi/${encodeURIComponent(String(animeId))}`);
   const { data, latencyMs } = await fetchDanmuJson<{ bangumi: DanmuAnimeSearchResult }>(
     url,
     { method: 'GET' },
@@ -1072,23 +1455,29 @@ export async function getDanmuBangumiEpisodes(
 }
 
 /**
- * 4. 根据 commentId 拉取弹幕列表并附带源站视频时长 (GET /api/v2/comment/:id?format=json&duration=true&withRelated=true&chConvert=1)
- * 默认开启 withRelated=true 以聚合 B站、爱奇艺、腾讯等全网关联平台弹幕，开启 chConvert=1 进行简繁规范化
+ * 4. 根据 commentId 拉取弹幕列表并附带源站视频时长、防重影 targetDuration、多源明细 sources[] 与偏移建议 suggestedOffset
  */
 export async function fetchCommentsById(
   config: DanmuConfig,
   commentId: string | number,
   options?: {
     withRelated?: boolean;
-    chConvert?: number;
+    chConvert?: 0 | 1 | 2;
+    targetDuration?: number;
+    capabilities?: DanmuCapabilities;
   }
 ): Promise<DanmuCommentResponse> {
-  const withRelated = options?.withRelated ?? true;
-  const chConvert = options?.chConvert ?? 1;
-  const url = buildEndpoint(
-    config,
-    `/api/v2/comment/${commentId}?format=json&duration=true&withRelated=${withRelated}&chConvert=${chConvert}`
+  const caps = options?.capabilities ?? getCachedServerCapabilities(config.baseUrl);
+  const path = buildCommentQueryPath(
+    commentId,
+    {
+      localDurationSec: options?.targetDuration,
+      withRelated: options?.withRelated ?? true,
+      chConvert: options?.chConvert ?? 1,
+    },
+    caps
   );
+  const url = buildEndpoint(config, path);
   const { data, latencyMs } = await fetchDanmuJson<DanmuCommentResponse>(
     url,
     { method: 'GET' },
@@ -1099,16 +1488,20 @@ export async function fetchCommentsById(
 }
 
 /**
- * 5. 通过第三方视频网页链接直接获取弹幕 (GET /api/v2/comment?url=...&format=json)
- * 支持多链接合并或尾部附带 @-10 时间偏移
+ * 5. 通过第三方视频网页链接直接获取弹幕 (GET /api/v2/comment?url=...&format=json&duration=true&chConvert=1)
+ * 支持多链接合并或尾部附带 @-10 / @%11 时间偏移
  */
 export async function fetchCommentsByVideoUrl(
   config: DanmuConfig,
-  videoPageUrl: string
+  videoPageUrl: string,
+  options?: {
+    chConvert?: 0 | 1 | 2;
+  }
 ): Promise<DanmuCommentResponse> {
+  const chConvert = options?.chConvert ?? 1;
   const url = buildEndpoint(
     config,
-    `/api/v2/comment?url=${encodeURIComponent(videoPageUrl.trim())}&format=json`
+    `/api/v2/comment?url=${encodeURIComponent(videoPageUrl.trim())}&format=json&duration=true&chConvert=${chConvert}`
   );
   const { data, latencyMs } = await fetchDanmuJson<DanmuCommentResponse>(
     url,
@@ -1135,6 +1528,7 @@ export function transformToDanmakuItems(
     blockColor?: boolean;
     colorMode?: 'vibrant' | 'monochrome' | 'blocked';
     blockedWords?: (string | RegExp)[];
+    disabledSources?: string[];
     mergeDuplicates?: boolean;
   } = {}
 ): FormattedDanmakuItem[] {

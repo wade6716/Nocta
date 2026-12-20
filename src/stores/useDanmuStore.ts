@@ -1,6 +1,11 @@
 import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import { create } from 'zustand';
 import { httpClient } from '../api/http';
+import {
+  clearServerCapabilitiesCache,
+  setCachedServerCapabilities,
+  type DanmuCapabilities,
+} from '../api/danmuClient';
 import { recordServerFailure, recordServerSuccess } from '../api/danmuServerHealth';
 import {
   clearDeletedTombstone,
@@ -163,6 +168,7 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
     updateServer: (id, updates) => {
       let configChanged = false;
       let updatedBaseUrl = '';
+      let previousBaseUrl = '';
       const now = Date.now();
       set((state) => {
         const next = state.servers.map((s) => {
@@ -176,6 +182,7 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
                 updates.preferredPlatform !== s.preferredPlatform));
           if (isConfigMutation) {
             configChanged = true;
+            previousBaseUrl = s.baseUrl;
             updatedBaseUrl = updates.baseUrl ?? s.baseUrl;
           }
           return {
@@ -190,6 +197,8 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
         return { servers: next };
       });
       if (configChanged) {
+        if (previousBaseUrl) clearServerCapabilitiesCache(previousBaseUrl);
+        if (updatedBaseUrl) clearServerCapabilitiesCache(updatedBaseUrl);
         clearDeletedTombstone('danmuServers', {
           id,
           key: normalizeDanmuKey(updatedBaseUrl),
@@ -214,6 +223,7 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
         return { servers: resolvedList, activeServerId: nextActive };
       });
       if (removedTarget) {
+        clearServerCapabilitiesCache(removedTarget.baseUrl);
         // 若删完后立刻回填 DEFAULT_SERVER：
         // - 当被删项自身就是 DEFAULT_SERVER 时，不写入自相矛盾的墓碑；
         // - 当被删项是其他自定义节点时，清理 DEFAULT_SERVER 历史墓碑以免下次同步将其再次删除。
@@ -265,15 +275,62 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
       const baseWithoutApi = base.replace(/\/api(\/v2)?\/?$/i, '');
       const testUrl = `${baseWithoutApi}/api/config`;
 
+      const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs = 4000) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          return await httpClient(url, { ...init, signal: controller.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
       try {
-        const res = await httpClient(testUrl, {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-        });
+        const res = await fetchWithTimeout(
+          testUrl,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          },
+          4000
+        );
 
         const latency = Math.round(performance.now() - startTime);
 
         if (res.ok) {
+          let detectedCaps: DanmuCapabilities = {};
+          let hasV21Capabilities = false;
+          try {
+            const payload = (await res.json()) as { capabilities?: DanmuCapabilities };
+            if (payload && typeof payload.capabilities === 'object' && payload.capabilities !== null) {
+              detectedCaps = payload.capabilities;
+              hasV21Capabilities = true;
+            }
+          } catch {
+            // 非 JSON 或空体，按兼容旧节点处理
+          }
+          setCachedServerCapabilities(server.baseUrl, detectedCaps);
+
+          // v2.1 服务端在开启自定义 TOKEN 时，GET /api/config 仍会返回 200（脱敏只读）；
+          // 补充一次轻量普通消费端接口探测（/api/v2/bangumi/0）校验用户 Token（仅 401/403 判鉴权失败，404/400/200 均说明鉴权通过）
+          if (hasV21Capabilities) {
+            try {
+              const authRes = await fetchWithTimeout(
+                `${baseWithoutApi}/api/v2/bangumi/0`,
+                { method: 'GET', headers: { Accept: 'application/json' } },
+                4000
+              );
+              if (authRes.status === 401 || authRes.status === 403) {
+                const errText = `Token 错误或未授权 (HTTP ${authRes.status})`;
+                recordServerFailure(server.baseUrl, errText);
+                get().updateServer(id, { status: 'error', latency, errorMessage: errText });
+                return { ok: false, latency, error: errText };
+              }
+            } catch {
+              // 非关键校验异常不覆盖 /api/config 在线结果
+            }
+          }
+
           recordServerSuccess(server.baseUrl, latency);
           get().updateServer(id, { status: 'ok', latency, errorMessage: undefined });
           return { ok: true, latency };
@@ -286,13 +343,18 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
           // 如果 /api/config 返回 404 等（可能是官方或自建标准弹弹play节点），尝试 POST /api/v2/match
           const fallbackMatchUrl = `${baseWithoutApi}/api/v2/match`;
           try {
-            const fbRes = await httpClient(fallbackMatchUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ fileName: 'ping' }),
-            });
+            const fbRes = await fetchWithTimeout(
+              fallbackMatchUrl,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ fileName: 'ping' }),
+              },
+              5000
+            );
             const fbLatency = Math.round(performance.now() - startTime);
             if (fbRes.ok) {
+              setCachedServerCapabilities(server.baseUrl, {});
               recordServerSuccess(server.baseUrl, fbLatency);
               get().updateServer(id, { status: 'ok', latency: fbLatency, errorMessage: undefined });
               return { ok: true, latency: fbLatency };
@@ -308,9 +370,10 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
 
           // 尝试 GET / 兜底
           try {
-            const rootRes = await httpClient(`${baseWithoutApi}/`, { method: 'GET' });
+            const rootRes = await fetchWithTimeout(`${baseWithoutApi}/`, { method: 'GET' }, 4000);
             const rootLatency = Math.round(performance.now() - startTime);
             if (rootRes.ok) {
+              setCachedServerCapabilities(server.baseUrl, {});
               recordServerSuccess(server.baseUrl, rootLatency);
               get().updateServer(id, { status: 'ok', latency: rootLatency, errorMessage: undefined });
               return { ok: true, latency: rootLatency };

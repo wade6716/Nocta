@@ -1,4 +1,8 @@
 import type { FormattedDanmakuItem, RawDanmuComment } from '../api/danmuClient';
+import {
+  normalizeDanmuPlatform,
+  parseDanmuCommentAttr,
+} from '../api/danmuMatchPolicy.ts';
 
 export interface DanmakuTransformOptions {
   fontSize?: number;
@@ -11,6 +15,7 @@ export interface DanmakuTransformOptions {
   blockColor?: boolean;
   colorMode?: 'vibrant' | 'monochrome' | 'blocked';
   blockedWords?: Array<string | RegExp>;
+  disabledSources?: string[];
   mergeDuplicates?: boolean;
 }
 
@@ -26,31 +31,6 @@ export interface DanmakuAlignmentSuggestion {
   reason: string;
   confidence: 'high' | 'medium' | 'low';
   likelyTailOnly: boolean;
-}
-
-/**
- * 解析弹幕 p 字段前缀：time,mode,fontSize,decimalColor
- * 避免对每一条弹幕调用完整 p.split(',') 产生过多中间数组分配。
- */
-function parseDanmuPPrefix(p: string): { time: number; rawType: number; decimalColor: number } {
-  const c1 = p.indexOf(',');
-  if (c1 < 0) {
-    return { time: parseFloat(p) || 0, rawType: 1, decimalColor: 16777215 };
-  }
-  const time = parseFloat(p.slice(0, c1)) || 0;
-  const c2 = p.indexOf(',', c1 + 1);
-  if (c2 < 0) {
-    return { time, rawType: parseInt(p.slice(c1 + 1), 10) || 1, decimalColor: 16777215 };
-  }
-  const rawType = parseInt(p.slice(c1 + 1, c2), 10) || 1;
-  const c3 = p.indexOf(',', c2 + 1);
-  if (c3 < 0) {
-    return { time, rawType, decimalColor: 16777215 };
-  }
-  const c4 = p.indexOf(',', c3 + 1);
-  const colorStr = c4 < 0 ? p.slice(c3 + 1) : p.slice(c3 + 1, c4);
-  const decimalColor = parseInt(colorStr, 10) || 16777215;
-  return { time, rawType, decimalColor };
 }
 
 /**
@@ -97,10 +77,22 @@ export function transformDanmakuCommentsFast(
     blockColor = false,
     colorMode,
     blockedWords = [],
+    disabledSources = [],
     mergeDuplicates = true,
   } = options;
 
   if (!rawComments || rawComments.length === 0) return [];
+
+  // 预构建禁用来源集合（规范平台名）
+  let disabledSourceSet: Set<string> | null = null;
+  if (disabledSources.length > 0) {
+    disabledSourceSet = new Set<string>();
+    for (const s of disabledSources) {
+      const norm = normalizeDanmuPlatform(s);
+      if (norm) disabledSourceSet.add(norm);
+    }
+    if (disabledSourceSet.size === 0) disabledSourceSet = null;
+  }
 
   // 预拆分字符串屏蔽词与正则屏蔽词
   const blockedStrings: string[] = [];
@@ -150,7 +142,11 @@ export function transformDanmakuCommentsFast(
       if (blocked) continue;
     }
 
-    const { time, rawType, decimalColor } = parseDanmuPPrefix(p);
+    const { time, rawType, decimalColor, sourceTag } = parseDanmuCommentAttr(p);
+    if (disabledSourceSet && sourceTag && disabledSourceSet.has(sourceTag)) {
+      continue;
+    }
+
     const mode: FormattedDanmakuItem['mode'] =
       rawType === 4 ? 'bottom' : rawType === 5 ? 'top' : 'rtl';
 
@@ -374,8 +370,28 @@ export function suggestDanmakuOffsetAlignment(params: {
   sourceDuration?: number;
   embyDuration?: number;
   introStartSec?: number | null;
+  serverSuggestedOffset?: number;
 }): DanmakuAlignmentSuggestion | null {
-  const { rawComments, sourceDuration, embyDuration, introStartSec } = params;
+  const { rawComments, sourceDuration, embyDuration, introStartSec, serverSuggestedOffset } = params;
+
+  // 若服务端 v2.1 通过波峰互相关检测到显著偏移，直接提供高置信度对齐建议
+  if (
+    typeof serverSuggestedOffset === 'number' &&
+    Number.isFinite(serverSuggestedOffset) &&
+    Math.abs(serverSuggestedOffset) >= 1 &&
+    Math.abs(serverSuggestedOffset) <= 180
+  ) {
+    const quantized = Math.round(serverSuggestedOffset * 2) / 2;
+    const sign = quantized > 0 ? '+' : '';
+    return {
+      recommendedOffsetSec: quantized,
+      diffSec: Math.round(quantized),
+      reason: `弹幕服务检测到波峰时间轴偏移建议 ${sign}${quantized}s`,
+      confidence: 'high',
+      likelyTailOnly: false,
+    };
+  }
+
   if (
     !sourceDuration ||
     !embyDuration ||

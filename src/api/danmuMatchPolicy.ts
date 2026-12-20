@@ -1,5 +1,72 @@
 export type DurationMatchGrade = 'exact' | 'acceptable' | 'mismatch' | 'unknown';
 export type Stage1FallbackReason = 'empty_comments' | 'duration_mismatch';
+export type DanmuEpisodeType = 'main' | 'preview' | 'extra' | 'sp' | 'ova';
+export type DanmuProviderIdKey = 'tmdb' | 'imdb' | 'tvdb' | 'douban' | 'bangumi';
+export type DanmuProviderIds = Partial<Record<DanmuProviderIdKey, string>>;
+export type DanmuMatchMediaType =
+  | 'episode'
+  | 'movie'
+  | 'tv'
+  | 'series'
+  | 'anime'
+  | 'variety'
+  | 'short_drama';
+
+export interface DanmuCapabilities {
+  protocolVersion?: string;
+  structuredMatch?: boolean;
+  providerIdMatch?: boolean;
+  softPlatformWeighting?: boolean;
+  episodeMeta?: boolean;
+  durationFilter?: boolean;
+  timelineAlign?: boolean;
+  sourceBreakdown?: boolean;
+  chConvert?: boolean;
+}
+
+export interface DanmuMatchRequestV21 {
+  fileName?: string;
+  title?: string;
+  originalTitle?: string;
+  mediaType?: DanmuMatchMediaType;
+  year?: number;
+  seasonYear?: number;
+  season?: number;
+  seasonName?: string;
+  episode?: number;
+  episodeEnd?: number | null;
+  episodeCount?: number;
+  videoDuration?: number;
+  providerIds?: DanmuProviderIds;
+  preferredPlatform?: string;
+  strictPlatform?: boolean;
+  maxMatches?: number;
+  timeoutMs?: number;
+}
+
+export interface DanmuMatchCandidateMeta {
+  episodeId: number | string;
+  animeId?: number | string;
+  animeTitle?: string;
+  episodeTitle?: string;
+  platform?: string;
+  episodeNumber?: number | null;
+  episodeType?: DanmuEpisodeType;
+  videoDuration?: number | null;
+  commentCount?: number | null;
+  confidence?: number;
+  isFavorite?: boolean;
+}
+
+export interface DanmuCommentSourceBreakdown {
+  platform: string;
+  videoDuration: number | null;
+  count: number;
+  offsetSec: number;
+  included: boolean;
+  filterReason?: string;
+  suggestedOffset?: number;
+}
 
 export interface DurationEvaluation {
   grade: DurationMatchGrade;
@@ -11,6 +78,11 @@ export interface DanmuPolicyEpisode {
   episodeId: number | string;
   episodeTitle: string;
   episodeNumber?: string | number;
+  parsedEpisodeNumber?: number | null;
+  episodeType?: DanmuEpisodeType;
+  platform?: string;
+  videoDuration?: number | null;
+  commentCount?: number | null;
 }
 
 export interface ParsedEpisodeMeta {
@@ -18,6 +90,16 @@ export interface ParsedEpisodeMeta {
   cleanTitle: string;
   episodeNumber?: number;
   subTitle: string;
+  episodeType?: DanmuEpisodeType;
+  videoDuration?: number | null;
+  commentCount?: number | null;
+}
+
+export interface ParsedDanmuCommentAttr {
+  time: number;
+  rawType: number;
+  decimalColor: number;
+  sourceTag?: string;
 }
 
 const SEASON_CHINESE_NUMERALS: Record<number, string> = {
@@ -32,6 +114,41 @@ const SEASON_CHINESE_NUMERALS: Record<number, string> = {
   10: '十',
 };
 
+const PLATFORM_ALIAS_MAP: Record<string, string> = {
+  bilibili: 'bilibili',
+  bilibili1: 'bilibili',
+  bili: 'bilibili',
+  'b站': 'bilibili',
+  qq: 'qq',
+  tencent: 'qq',
+  tx: 'qq',
+  '腾讯': 'qq',
+  iqiyi: 'iqiyi',
+  qiyi: 'iqiyi',
+  '爱奇艺': 'iqiyi',
+  youku: 'youku',
+  '优酷': 'youku',
+  mgtv: 'mgtv',
+  imgo: 'mgtv',
+  mango: 'mgtv',
+  '芒果': 'mgtv',
+  bahamut: 'bahamut',
+  baha: 'bahamut',
+  gamer: 'bahamut',
+  '巴哈姆特': 'bahamut',
+};
+
+const PROVIDER_KEY_ALIAS_MAP: Record<string, DanmuProviderIdKey> = {
+  tmdb: 'tmdb',
+  themoviedb: 'tmdb',
+  imdb: 'imdb',
+  tvdb: 'tvdb',
+  thetvdb: 'tvdb',
+  douban: 'douban',
+  bangumi: 'bangumi',
+  bgm: 'bangumi',
+};
+
 const EXTRA_OR_PREVIEW_RE =
   /(?:预告|花絮|彩蛋|加更|特辑|番外|抢先看|纯享|先导|幕后|采访|剧透|片花|(?<![a-zA-Z])(?:PV|SP|OVA|OAD|CM|OP|ED|NCOP|NCED)\d*(?![a-zA-Z]))/i;
 
@@ -39,6 +156,284 @@ const TECH_TAG_RE =
   /(?:^|[\s._\-[【(])(?:2160p|1080p|720p|480p|4k|8k|web-?dl|webrip|bluray|bdrip|remux|hdr10?\+?|dv|dolby\.?vision|hevc|h\.?265|h\.?264|x265|x264|av1|aac|flac|ddp[\d.]*)(?=$|[\s._\-\]】)])/gi;
 
 const PART_MARKERS = ['上', '下', '中', '加更', '纯享', '先导', '特辑', '特别篇', '番外', '彩蛋', '回顾'];
+
+/**
+ * 规范化弹幕源平台名（兼容 v2.1 规范名、旧别名及 & 拼接聚合源）
+ */
+export function normalizeDanmuPlatform(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().replace(/^[\[【(]+|[\]】)]+$/g, '').trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes('&')) {
+    const parts = trimmed
+      .split('&')
+      .map((seg) => normalizeDanmuPlatform(seg))
+      .filter((seg): seg is string => Boolean(seg));
+    return parts.length > 0 ? Array.from(new Set(parts)).join('&') : undefined;
+  }
+  const lower = trimmed.toLowerCase();
+  return PLATFORM_ALIAS_MAP[lower] || lower;
+}
+
+/**
+ * 从 Emby ProviderIds 中提取并规范化 v2.1 支持的外部媒体库 ID 集合
+ */
+export function normalizeDanmuProviderIds(
+  raw?: Record<string, string | number | null | undefined> | null
+): DanmuProviderIds | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: DanmuProviderIds = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(raw)) {
+    const mapped = PROVIDER_KEY_ALIAS_MAP[k.trim().toLowerCase()];
+    if (!mapped) continue;
+    if (v === null || v === undefined) continue;
+    const strVal = String(v).trim();
+    if (!strVal) continue;
+    if (!out[mapped]) {
+      out[mapped] = strVal;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+/**
+ * 能力感知地构造 POST /api/v2/match 请求体：
+ * - 支持 Protocol v2.1 structuredMatch：发送完整结构化元数据（保留 fileName 兼容日志与代理）
+ * - 旧版/标准弹弹play 节点：自动降级为仅传 fileName（附带 @preferredPlatform）
+ */
+export function buildStructuredMatchPayload(
+  meta: DanmuMatchRequestV21,
+  capabilities?: DanmuCapabilities | null
+): Record<string, unknown> {
+  const rawPreferred = (meta.preferredPlatform || '').trim();
+  const normalizedPreferred = normalizeDanmuPlatform(rawPreferred);
+
+  if (!capabilities?.structuredMatch) {
+    const fallbackName =
+      (meta.fileName || '').trim() ||
+      [
+        (meta.title || '').trim(),
+        meta.season !== undefined && meta.episode !== undefined
+          ? `S${String(meta.season).padStart(2, '0')}E${String(meta.episode).padStart(2, '0')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+    const withPlat =
+      rawPreferred && fallbackName && !fallbackName.includes('@')
+        ? `${fallbackName} @${rawPreferred}`
+        : fallbackName;
+    return { fileName: withPlat };
+  }
+
+  const payload: Record<string, unknown> = {};
+  if (meta.fileName?.trim()) payload.fileName = meta.fileName.trim();
+  if (meta.title?.trim()) payload.title = meta.title.trim();
+  if (meta.originalTitle?.trim()) payload.originalTitle = meta.originalTitle.trim();
+  if (meta.mediaType) payload.mediaType = meta.mediaType;
+  if (typeof meta.year === 'number' && Number.isFinite(meta.year) && meta.year > 1800) {
+    payload.year = Math.round(meta.year);
+  }
+  if (typeof meta.seasonYear === 'number' && Number.isFinite(meta.seasonYear) && meta.seasonYear > 1800) {
+    payload.seasonYear = Math.round(meta.seasonYear);
+  }
+  if (typeof meta.season === 'number' && Number.isFinite(meta.season) && meta.season >= 0) {
+    payload.season = Math.round(meta.season);
+  }
+  if (meta.seasonName?.trim()) payload.seasonName = meta.seasonName.trim();
+  if (typeof meta.episode === 'number' && Number.isFinite(meta.episode) && meta.episode > 0) {
+    payload.episode = Math.round(meta.episode);
+  }
+  if (typeof meta.episodeEnd === 'number' && Number.isFinite(meta.episodeEnd) && meta.episodeEnd > 0) {
+    payload.episodeEnd = Math.round(meta.episodeEnd);
+  }
+  if (typeof meta.episodeCount === 'number' && Number.isFinite(meta.episodeCount) && meta.episodeCount > 0) {
+    payload.episodeCount = Math.round(meta.episodeCount);
+  }
+  if (
+    typeof meta.videoDuration === 'number' &&
+    Number.isFinite(meta.videoDuration) &&
+    meta.videoDuration > 0
+  ) {
+    payload.videoDuration = Math.round(meta.videoDuration);
+  }
+  if (capabilities.providerIdMatch && meta.providerIds && Object.keys(meta.providerIds).length > 0) {
+    payload.providerIds = meta.providerIds;
+  }
+  if (normalizedPreferred) {
+    payload.preferredPlatform = normalizedPreferred;
+  }
+  payload.strictPlatform = Boolean(meta.strictPlatform ?? false);
+  payload.maxMatches = Math.max(1, Math.min(10, Math.round(meta.maxMatches ?? 5)));
+  if (typeof meta.timeoutMs === 'number' && Number.isFinite(meta.timeoutMs) && meta.timeoutMs > 0) {
+    payload.timeoutMs = Math.round(meta.timeoutMs);
+  }
+  return payload;
+}
+
+/**
+ * 基于 v2.1 matches[] 摘要元数据在拉取全量弹幕前做零网络预筛选与排序：
+ * - 剔除非正片候选（除非 allowSpecial）
+ * - 剔除已知 videoDuration 与本地片长严重偏差的候选
+ * - 将已知 commentCount === 0 的候选降权至队尾（保留保底机会）
+ */
+export function filterAndOrderMatchCandidates<T extends DanmuMatchCandidateMeta>(
+  matches: T[],
+  opts: {
+    localDurationSec?: number;
+    allowSpecial?: boolean;
+  } = {}
+): T[] {
+  if (!matches || matches.length === 0) return [];
+  const { localDurationSec, allowSpecial = false } = opts;
+  const maxDiff =
+    typeof localDurationSec === 'number' && Number.isFinite(localDurationSec) && localDurationSec > 0
+      ? getMaxAcceptableDurationDiff(localDurationSec)
+      : Infinity;
+
+  const filtered = matches.filter((item) => {
+    if (!allowSpecial && item.episodeType && item.episodeType !== 'main') {
+      return false;
+    }
+    if (
+      Number.isFinite(maxDiff) &&
+      typeof item.videoDuration === 'number' &&
+      Number.isFinite(item.videoDuration) &&
+      item.videoDuration > 0 &&
+      typeof localDurationSec === 'number' &&
+      localDurationSec > 0
+    ) {
+      if (Math.abs(item.videoDuration - localDurationSec) > maxDiff) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  // 保持服务端置信度相对顺序，仅将已知 0 弹幕候选降权至队尾
+  return filtered
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const aEmpty = a.item.commentCount === 0 ? 1 : 0;
+      const bEmpty = b.item.commentCount === 0 ? 1 : 0;
+      return aEmpty - bEmpty || a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+}
+
+/**
+ * 能力感知地构造弹幕拉取路径（含 targetDuration 防重影、withRelated、chConvert）
+ */
+export function buildCommentQueryPath(
+  commentId: number | string,
+  options: {
+    localDurationSec?: number;
+    withRelated?: boolean;
+    chConvert?: 0 | 1 | 2;
+  } = {},
+  capabilities?: DanmuCapabilities | null
+): string {
+  const params = new URLSearchParams({
+    format: 'json',
+    duration: 'true',
+    withRelated: String(options.withRelated ?? true),
+  });
+
+  if (
+    capabilities?.durationFilter &&
+    typeof options.localDurationSec === 'number' &&
+    Number.isFinite(options.localDurationSec) &&
+    options.localDurationSec > 0
+  ) {
+    params.set('targetDuration', String(Math.round(options.localDurationSec)));
+  }
+
+  if (options.chConvert !== undefined) {
+    params.set('chConvert', String(options.chConvert));
+  }
+
+  return `/api/v2/comment/${encodeURIComponent(String(commentId))}?${params.toString()}`;
+}
+
+/**
+ * 解析弹幕 p 属性，同时兼容：
+ * - LogVar danmu_api / 弹弹play 4 段格式：time,mode,decimalColor,[source]
+ * - B 站 8 段 XML 格式：time,mode,fontSize,decimalColor,ts,pool,hash,id
+ * - 旧式 4 段截断格式：time,mode,fontSize(10..64),decimalColor
+ */
+export function parseDanmuCommentAttr(p: string): ParsedDanmuCommentAttr {
+  const c1 = p.indexOf(',');
+  if (c1 < 0) {
+    return { time: parseFloat(p) || 0, rawType: 1, decimalColor: 16777215 };
+  }
+  const time = parseFloat(p.slice(0, c1)) || 0;
+  const c2 = p.indexOf(',', c1 + 1);
+  if (c2 < 0) {
+    return { time, rawType: parseInt(p.slice(c1 + 1), 10) || 1, decimalColor: 16777215 };
+  }
+  const rawType = parseInt(p.slice(c1 + 1, c2), 10) || 1;
+  const c3 = p.indexOf(',', c2 + 1);
+  if (c3 < 0) {
+    const parsedColor = parseInt(p.slice(c2 + 1), 10);
+    return {
+      time,
+      rawType,
+      decimalColor:
+        Number.isFinite(parsedColor) && parsedColor >= 0 && parsedColor <= 16777215
+          ? parsedColor
+          : 16777215,
+    };
+  }
+
+  const c4 = p.indexOf(',', c3 + 1);
+  const part2 = p.slice(c2 + 1, c3).trim();
+  const part3 = (c4 < 0 ? p.slice(c3 + 1) : p.slice(c3 + 1, c4)).trim();
+
+  // 5 段及以上：标准 B 站 8 段格式（part2 = fontSize, part3 = decimalColor）
+  if (c4 >= 0) {
+    const parsedColor = parseInt(part3, 10);
+    return {
+      time,
+      rawType,
+      decimalColor:
+        Number.isFinite(parsedColor) && parsedColor >= 0 && parsedColor <= 16777215
+          ? parsedColor
+          : 16777215,
+    };
+  }
+
+  // 4 段格式：优先识别 [platform] 来源标签或非纯数字的第 4 段
+  const part2IsInt = /^\d+$/.test(part2);
+  const part3IsInt = /^\d+$/.test(part3);
+  const p2Num = part2IsInt ? parseInt(part2, 10) : NaN;
+  const p3Num = part3IsInt ? parseInt(part3, 10) : NaN;
+
+  // 旧式截断 B 站 4 段：part2 为字号 (10..64) 且 part3 为合法 RGB 颜色 (0..16777215, 且 > 255 或 0)
+  if (
+    part2IsInt &&
+    part3IsInt &&
+    p2Num >= 10 &&
+    p2Num <= 64 &&
+    p3Num >= 0 &&
+    p3Num <= 16777215 &&
+    (p3Num > 255 || p3Num === 0)
+  ) {
+    return { time, rawType, decimalColor: p3Num };
+  }
+
+  // 标准 4 段（danmu_api / 弹弹play）：part2 为 decimalColor，part3 为来源标签（如 [bilibili]）或用户标识
+  const decimalColor =
+    part2IsInt && p2Num >= 0 && p2Num <= 16777215 ? p2Num : 16777215;
+
+  let sourceTag: string | undefined;
+  if (part3.startsWith('[') && part3.endsWith(']') && part3.length > 2) {
+    sourceTag = normalizeDanmuPlatform(part3.slice(1, -1));
+  }
+
+  return { time, rawType, decimalColor, sourceTag };
+}
 
 /**
  * 基于片源总时长计算可接受的最大弹幕时长偏差（秒）：
@@ -286,7 +681,7 @@ function computeSubTitleOverlapScore(
 }
 
 /**
- * 对同一部番剧/剧集下的分集进行多维排序（偏好平台 + 正片优先 + 副标题重合度），返回 Top N 候选
+ * 对同一部番剧/剧集下的分集进行多维排序（结构化 episodeType/videoDuration/commentCount + 偏好平台 + 正片优先 + 副标题重合度），返回 Top N 候选
  */
 export function rankMatchingEpisodes<T extends DanmuPolicyEpisode>(
   episodes: T[],
@@ -296,25 +691,63 @@ export function rankMatchingEpisodes<T extends DanmuPolicyEpisode>(
     isMovie?: boolean;
     preferredPlatform?: string;
     itemFileName?: string;
+    videoDurationSec?: number;
+    allowSpecial?: boolean;
     limit?: number;
   }
 ): T[] {
   if (!episodes || episodes.length === 0) return [];
   const limit = opts.limit ?? 3;
-  const pref = (opts.preferredPlatform || '').trim().toLowerCase();
-  const itemIsExtra = isLikelyExtraOrPreviewTitle(opts.itemFileName);
+  const pref = normalizeDanmuPlatform(opts.preferredPlatform);
+  const itemIsExtra = Boolean(opts.allowSpecial) || isLikelyExtraOrPreviewTitle(opts.itemFileName);
 
   const scoreEntry = (ep: T, meta: ParsedEpisodeMeta, index: number) => {
     let score = 0;
-    if (pref && meta.platform?.toLowerCase() === pref) {
+    const epPlatform = normalizeDanmuPlatform(meta.platform ?? ep.platform);
+    if (pref && epPlatform === pref) {
       score += 30;
     }
-    const epIsExtra = isLikelyExtraOrPreviewTitle(ep.episodeTitle);
-    if (epIsExtra && !itemIsExtra) {
-      score -= 40;
-    } else if (!epIsExtra && !itemIsExtra) {
-      score += 10;
+
+    const epType = meta.episodeType ?? ep.episodeType;
+    if (epType) {
+      if (epType === 'main') {
+        score += itemIsExtra ? 0 : 15;
+      } else if (epType === 'preview' || epType === 'extra') {
+        if (!itemIsExtra) score -= 50;
+      } else if (epType === 'sp' || epType === 'ova') {
+        if (!itemIsExtra) score -= 35;
+        else score += 15;
+      }
+    } else {
+      const epIsExtra = isLikelyExtraOrPreviewTitle(ep.episodeTitle);
+      if (epIsExtra && !itemIsExtra) {
+        score -= 40;
+      } else if (!epIsExtra && !itemIsExtra) {
+        score += 10;
+      }
     }
+
+    // v2.1 预检时长打分（无需拉全量弹幕即可区分删减版/预告片）
+    const epDur = meta.videoDuration ?? ep.videoDuration;
+    if (
+      typeof opts.videoDurationSec === 'number' &&
+      opts.videoDurationSec > 0 &&
+      typeof epDur === 'number' &&
+      epDur > 0
+    ) {
+      const evalRes = evaluateDurationMatch(epDur, opts.videoDurationSec);
+      if (evalRes.grade === 'exact') score += 45;
+      else if (evalRes.grade === 'acceptable') score += 20;
+      else if (evalRes.grade === 'mismatch') score -= 45;
+    }
+
+    // v2.1 已知弹幕数加权
+    const epCommentCount = meta.commentCount ?? ep.commentCount;
+    if (typeof epCommentCount === 'number') {
+      if (epCommentCount === 0) score -= 25;
+      else if (epCommentCount > 0) score += 10;
+    }
+
     score += computeSubTitleOverlapScore(ep.episodeTitle, meta.subTitle, opts.itemFileName);
     return { ep, score, index };
   };
@@ -340,7 +773,11 @@ export function rankMatchingEpisodes<T extends DanmuPolicyEpisode>(
         .map((item) => item.ep);
     }
 
-    const byIndex = episodes[opts.episodeNumber - 1];
+    // 若服务端返回结构化 episodeType，避免按数组下标误选中预告/花絮
+    const mainOnly = !itemIsExtra
+      ? episodes.filter((ep) => !ep.episodeType || ep.episodeType === 'main')
+      : episodes;
+    const byIndex = mainOnly[opts.episodeNumber - 1] || episodes[opts.episodeNumber - 1];
     return byIndex ? [byIndex] : [];
   }
 

@@ -26,12 +26,15 @@ import {
 } from 'lucide-react';
 import {
   DanmuAnimeSearchResult,
+  DanmuCommentSourceBreakdown,
   DanmuEpisode,
   searchDanmuAnime,
   getDanmuBangumiEpisodes,
   fetchCommentsById,
   fetchCommentsByVideoUrl,
+  normalizeDanmuPlatform,
   parseDanmuEpisodeInfo,
+  probeServerCapabilities,
   RawDanmuComment,
 } from '../../api/danmuClient';
 import { MpvDanmakuBridge } from './MpvDanmakuBridge';
@@ -65,13 +68,23 @@ interface DanmakuDrawerProps {
   sourceCommentCount?: number;
   sourceDuration?: number;
   videoDuration?: number;
+  danmuSources?: DanmuCommentSourceBreakdown[];
+  suggestedOffset?: number;
+  disabledDanmuSources?: string[];
+  onToggleDanmuSource?: (platform: string) => void;
   rawComments?: RawDanmuComment[];
   currentTime?: number;
   onSeekToTime?: (seconds: number) => void;
   onCommentsLoaded: (
     comments: RawDanmuComment[],
     sourceDuration?: number,
-    meta?: { animeTitle: string; episodeTitle: string; episodeId: number | string }
+    meta?: {
+      animeTitle: string;
+      episodeTitle: string;
+      episodeId: number | string;
+      sources?: DanmuCommentSourceBreakdown[];
+      suggestedOffset?: number;
+    }
   ) => void;
   onReAutoMatch?: () => void;
 }
@@ -99,6 +112,10 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   sourceCommentCount = 0,
   sourceDuration,
   videoDuration,
+  danmuSources = [],
+  suggestedOffset,
+  disabledDanmuSources = [],
+  onToggleDanmuSource,
   rawComments = [],
   currentTime = 0,
   onSeekToTime,
@@ -244,14 +261,24 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   const episodeViewMode: 'grid' | 'list' =
     episodeViewModeOverride ?? (hasSubtitles ? 'list' : 'grid');
 
-  // 优先按当前播放集号匹配（兼容选新番或纠错换源场景），未命中再回退已绑定 episodeId
+  // 优先按当前播放集号匹配正片分集（兼容选新番或纠错换源场景），未命中再回退已绑定 episodeId
   const currentMatchedEpIndex = useMemo(() => {
     if (parsedEpisodes.length === 0) return -1;
     if (effectiveEpisodeNumber !== undefined && effectiveEpisodeNumber > 0) {
-      const numIdx = parsedEpisodes.findIndex(
+      const mainNumIdx = parsedEpisodes.findIndex(
+        (entry) =>
+          entry.parsed.episodeNumber === effectiveEpisodeNumber &&
+          (!entry.parsed.episodeType || entry.parsed.episodeType === 'main')
+      );
+      if (mainNumIdx >= 0) return mainNumIdx;
+      const anyNumIdx = parsedEpisodes.findIndex(
         (entry) => entry.parsed.episodeNumber === effectiveEpisodeNumber
       );
-      if (numIdx >= 0) return numIdx;
+      if (anyNumIdx >= 0) return anyNumIdx;
+      const mainFallbackEntry = parsedEpisodes.filter(
+        (entry) => !entry.parsed.episodeType || entry.parsed.episodeType === 'main'
+      )[effectiveEpisodeNumber - 1];
+      if (mainFallbackEntry) return mainFallbackEntry.index;
       if (parsedEpisodes[effectiveEpisodeNumber - 1]) return effectiveEpisodeNumber - 1;
     }
     if (currentBinding?.episodeId !== undefined) {
@@ -562,7 +589,11 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
     try {
       setBindingEpisodeId(ep.episodeId);
       const targetServer = selectedAnime._server;
-      const res = await fetchCommentsById(targetServer, ep.episodeId);
+      const caps = await probeServerCapabilities(targetServer);
+      const res = await fetchCommentsById(targetServer, ep.episodeId, {
+        targetDuration: videoDuration && videoDuration > 0 ? videoDuration : undefined,
+        capabilities: caps,
+      });
 
       // Persist item binding with originating danmu node metadata
       bindDanmaku(itemId, {
@@ -594,6 +625,8 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
         animeTitle: selectedAnime.animeTitle,
         episodeTitle: ep.episodeTitle,
         episodeId: ep.episodeId,
+        sources: res.sources,
+        suggestedOffset: res.suggestedOffset,
       });
 
       showToast(
@@ -626,6 +659,8 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
         animeTitle: '第三方直链',
         episodeTitle: directUrl.substring(0, 30) + '...',
         episodeId: directUrl,
+        sources: res.sources,
+        suggestedOffset: res.suggestedOffset,
       });
       setDirectUrl('');
       showToast('已成功提取网页弹幕');
@@ -856,6 +891,65 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                     )}
                   </div>
                 )}
+
+                {danmuSources.length > 0 && (
+                  <div className="pt-2.5 border-t border-white/5 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-gray-400">
+                      <span>弹幕来源明细</span>
+                      {onToggleDanmuSource && (
+                        <span className="text-[10px] text-gray-500">点击可实时开关源</span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {danmuSources.map((src, idx) => {
+                        const normPlat = normalizeDanmuPlatform(src.platform) || src.platform;
+                        const isDisabled = disabledDanmuSources.includes(normPlat);
+                        const durText =
+                          typeof src.videoDuration === 'number' && src.videoDuration > 0
+                            ? ` · ${formatSec(src.videoDuration)}`
+                            : '';
+                        if (!src.included) {
+                          const reasonLabel =
+                            src.filterReason === 'duration_mismatch'
+                              ? '时长不匹配已自动过滤'
+                              : src.filterReason || '未合入';
+                          return (
+                            <span
+                              key={`${src.platform}-${idx}`}
+                              title={`${src.platform}${durText} · ${src.count} 条（${reasonLabel}）`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 text-[10px] font-mono text-gray-500 line-through"
+                            >
+                              <span>{normPlat}</span>
+                              <span>·</span>
+                              <span>已过滤</span>
+                            </span>
+                          );
+                        }
+                        return (
+                          <button
+                            key={`${src.platform}-${idx}`}
+                            type="button"
+                            disabled={!onToggleDanmuSource}
+                            onClick={() => onToggleDanmuSource?.(normPlat)}
+                            title={`${normPlat}${durText} · ${src.count} 条${
+                              src.offsetSec ? ` · 偏移 ${src.offsetSec > 0 ? '+' : ''}${src.offsetSec}s` : ''
+                            }${onToggleDanmuSource ? (isDisabled ? '（点击恢复显示）' : '（点击隐藏该源）') : ''}`}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-mono transition ${
+                              onToggleDanmuSource ? 'cursor-pointer' : 'cursor-default'
+                            } ${
+                              isDisabled
+                                ? 'bg-white/5 border-white/10 text-gray-500 line-through'
+                                : 'bg-sky-500/15 border-sky-400/30 text-sky-300 hover:bg-sky-500/25'
+                            }`}
+                          >
+                            <span>{normPlat}</span>
+                            <span className="opacity-70">{src.count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Manual Search & Bind */}
@@ -979,9 +1073,22 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                         className="w-full text-left px-3 py-2.5 rounded-lg text-sm hover:bg-white/10 transition flex items-start justify-between gap-2 group cursor-pointer"
                         title={item.animeTitle}
                       >
-                        <span className="text-gray-200 group-hover:text-white font-medium line-clamp-2 leading-snug">
-                          {item.animeTitle}
-                        </span>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <span className="text-gray-200 group-hover:text-white font-medium line-clamp-2 leading-snug block">
+                            {item.animeTitle}
+                          </span>
+                          {(item.year || item.totalEpisodes || (item.platforms && item.platforms.length > 0)) && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-gray-400 font-mono">
+                              {item.year && <span>{item.year}</span>}
+                              {item.totalEpisodes ? <span>{item.totalEpisodes}集</span> : null}
+                              {item.platforms && item.platforms.length > 0 && (
+                                <span className="text-sky-300/80">
+                                  {item.platforms.slice(0, 3).join('/')}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
                         <div className="flex items-center gap-1 shrink-0 mt-0.5">
                           {danmuServers.length > 1 && (
                             <span className="text-[10px] font-mono text-sky-300/90 bg-sky-500/15 border border-sky-400/25 px-1.5 py-0.5 rounded">
@@ -1167,18 +1274,27 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                               const isBound =
                                 currentBinding?.episodeId !== undefined &&
                                 String(currentBinding.episodeId) === String(ep.episodeId);
+                              const isNonMain = Boolean(
+                                parsed.episodeType && parsed.episodeType !== 'main'
+                              );
                               const isCurrentEp =
+                                !isNonMain &&
                                 effectiveEpisodeNumber !== undefined &&
                                 effectiveEpisodeNumber > 0 &&
                                 (parsed.episodeNumber === effectiveEpisodeNumber ||
                                   (parsed.episodeNumber === undefined &&
-                                    index === effectiveEpisodeNumber - 1));
+                                    index === currentMatchedEpIndex));
                               const isBindingThis =
                                 bindingEpisodeId !== null &&
                                 String(bindingEpisodeId) === String(ep.episodeId);
+                              const epDurSec =
+                                typeof parsed.videoDuration === 'number' && parsed.videoDuration > 0
+                                  ? parsed.videoDuration
+                                  : undefined;
                               const hoverTitle = [
                                 parsed.badgeLabel,
                                 parsed.subTitle,
+                                epDurSec ? `时长 ${formatSec(epDurSec)}` : null,
                                 ep.episodeTitle !== parsed.cleanTitle
                                   ? `原始: ${ep.episodeTitle}`
                                   : null,
@@ -1202,6 +1318,8 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                                       ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-100'
                                       : isCurrentEp
                                       ? 'bg-sky-500/15 border-sky-400/50 text-sky-100'
+                                      : isNonMain
+                                      ? 'bg-white/5 hover:bg-primary/80 hover:border-primary/60 text-gray-400 border-white/10 opacity-75 hover:opacity-100 disabled:opacity-60'
                                       : 'bg-white/5 hover:bg-primary/80 hover:border-primary/60 text-gray-200 border-white/10 disabled:opacity-60'
                                   }`}
                                 >
@@ -1211,6 +1329,8 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                                         ? 'bg-emerald-500/25 text-emerald-300'
                                         : isCurrentEp
                                         ? 'bg-sky-500/25 text-sky-300'
+                                        : isNonMain
+                                        ? 'bg-amber-500/15 text-amber-300'
                                         : 'bg-black/40 text-primary group-hover:bg-white/20 group-hover:text-white'
                                     }`}
                                   >
@@ -1220,6 +1340,12 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                                   <span className="flex-1 min-w-0 truncate text-xs text-gray-200 group-hover:text-white">
                                     {parsed.subTitle || parsed.cleanTitle || ep.episodeTitle}
                                   </span>
+
+                                  {epDurSec && (
+                                    <span className="shrink-0 text-[10px] font-mono text-gray-400 tabular-nums">
+                                      {formatSec(epDurSec)}
+                                    </span>
+                                  )}
 
                                   {!dominantPlatform && parsed.platform && (
                                     <span className="shrink-0 text-[10px] font-mono text-gray-400 bg-black/35 px-1.5 py-0.5 rounded">
@@ -1251,18 +1377,27 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                               const isBound =
                                 currentBinding?.episodeId !== undefined &&
                                 String(currentBinding.episodeId) === String(ep.episodeId);
+                              const isNonMain = Boolean(
+                                parsed.episodeType && parsed.episodeType !== 'main'
+                              );
                               const isCurrentEp =
+                                !isNonMain &&
                                 effectiveEpisodeNumber !== undefined &&
                                 effectiveEpisodeNumber > 0 &&
                                 (parsed.episodeNumber === effectiveEpisodeNumber ||
                                   (parsed.episodeNumber === undefined &&
-                                    index === effectiveEpisodeNumber - 1));
+                                    index === currentMatchedEpIndex));
                               const isBindingThis =
                                 bindingEpisodeId !== null &&
                                 String(bindingEpisodeId) === String(ep.episodeId);
+                              const epDurSec =
+                                typeof parsed.videoDuration === 'number' && parsed.videoDuration > 0
+                                  ? parsed.videoDuration
+                                  : undefined;
                               const hoverTitle = [
                                 parsed.badgeLabel,
                                 parsed.subTitle,
+                                epDurSec ? `时长 ${formatSec(epDurSec)}` : null,
                                 ep.episodeTitle !== parsed.cleanTitle
                                   ? `原始: ${ep.episodeTitle}`
                                   : null,
@@ -1287,6 +1422,8 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                                       ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200 hover:bg-emerald-500/35'
                                       : isCurrentEp
                                       ? 'bg-sky-500/20 border-sky-400/70 text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/35'
+                                      : isNonMain
+                                      ? 'bg-white/5 hover:bg-primary hover:text-white hover:border-primary text-gray-400 border-white/10 opacity-70 hover:opacity-100 disabled:opacity-60'
                                       : 'bg-white/5 hover:bg-primary hover:text-white hover:border-primary text-gray-100 border-white/10 disabled:opacity-60'
                                   }`}
                                 >
@@ -1354,6 +1491,37 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                   {currentOffset > 0 ? `+${currentOffset.toFixed(1)}` : currentOffset.toFixed(1)}s
                 </div>
               </div>
+
+              {typeof suggestedOffset === 'number' &&
+                Number.isFinite(suggestedOffset) &&
+                Math.abs(suggestedOffset) >= 1 &&
+                Math.abs(suggestedOffset) <= 180 && (() => {
+                  const quantized = Math.round(suggestedOffset * 2) / 2;
+                  const formatted = quantized > 0 ? `+${quantized}s` : `${quantized}s`;
+                  return (
+                    <div className="p-3.5 bg-sky-500/15 border border-sky-400/30 rounded-xl text-sky-200 text-xs space-y-2.5">
+                      <div className="flex items-start space-x-2">
+                        <Sparkles className="w-4 h-4 flex-shrink-0 text-sky-300 mt-0.5" />
+                        <div className="leading-relaxed">
+                          弹幕服务检测到波峰偏移建议{' '}
+                          <strong className="font-mono text-white">{formatted}</strong>
+                          ，点击下方按钮可一键校正时间轴。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          bridge.offset = quantized;
+                          setItemOffset(itemId, quantized);
+                          showToast(`已按波峰建议校准偏移 ${formatted}`);
+                        }}
+                        className="w-full py-1.5 rounded-lg bg-sky-500/25 hover:bg-sky-500/40 text-sky-100 font-semibold transition cursor-pointer border border-sky-400/30"
+                      >
+                        一键校准 ({formatted})
+                      </button>
+                    </div>
+                  );
+                })()}
 
               {durationDiff && durationDiff > 10 && suggestedSignedOffset !== null && (
                 <div className="p-3.5 bg-amber-500/15 border border-amber-500/30 rounded-xl text-amber-200 text-xs space-y-2.5">

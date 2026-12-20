@@ -12,6 +12,8 @@ import { NowPlayingOverlay } from './components/music/NowPlayingOverlay';
 import { MusicQueueDrawer } from './components/music/MusicQueueDrawer';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { UpdateBannerModal } from './components/common/UpdateBannerModal';
+import { CommandPalette } from './components/common/CommandPalette';
+import { MediaContextMenuHost } from './components/common/MediaContextMenu';
 
 const LoginPage = React.lazy(() =>
   import('./pages/LoginPage').then((m) => ({ default: m.LoginPage }))
@@ -183,14 +185,23 @@ export const App: React.FC = () => {
     });
   }, [isLoginPage, serversCount, isHomeTab, isContinueTab, isSearchTab, isMusicHomeTab]);
 
-  // 全局搜索快捷键 Ctrl+K / Cmd+K / 斜杠，按当前所在空间分流
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+
+  // 进入播放页或登录页时自动关闭命令面板
+  useEffect(() => {
+    if (isPlayerPage || isLoginPage || serversCount === 0) {
+      setCommandPaletteOpen(false);
+    }
+  }, [isPlayerPage, isLoginPage, serversCount]);
+
+  // 全局搜索快捷键：Ctrl+K / Cmd+K 唤起 Spotlight 命令面板，斜杠 / 跳转搜索页
   useEffect(() => {
     if (isPlayerPage || isLoginPage || serversCount === 0) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const inMusic = location.pathname.startsWith('/music') || activeSpace === 'music';
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.code === 'KeyK')) {
         e.preventDefault();
-        navigate(inMusic ? '/music/search' : '/search');
+        setCommandPaletteOpen((prev) => !prev);
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -543,13 +554,18 @@ export const App: React.FC = () => {
           </main>
         </div>
 
-        {/* 沉浸式全屏正在播放浮层与队列抽屉 */}
+        {/* 沉浸式全屏正在播放浮层、队列抽屉、Spotlight 命令面板与右键菜单 */}
         {!isPlayerPage && !isLoginPage && (
           <>
             <div className="preserve-dark">
               <NowPlayingOverlay />
             </div>
             <MusicQueueDrawer />
+            <CommandPalette
+              isOpen={commandPaletteOpen}
+              onClose={() => setCommandPaletteOpen(false)}
+            />
+            <MediaContextMenuHost />
           </>
         )}
 

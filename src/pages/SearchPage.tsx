@@ -84,6 +84,14 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
   const inputRef = useRef<HTMLInputElement>(null);
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
   const searchReqIdRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
+    };
+  }, []);
 
   // 支持通过 /search?q=xxx 外部直达搜索（例如点击演职员头像检索作品）
   useEffect(() => {
@@ -174,15 +182,20 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
   // 执行联合检索
   const executeSearch = useCallback(
     async (searchTerm: string, type: SearchFilterType, scope: string) => {
+      searchAbortRef.current?.abort();
       const reqId = ++searchReqIdRef.current;
       const cleanTerm = searchTerm.trim();
       if (!cleanTerm || servers.length === 0) {
+        searchAbortRef.current = null;
         setResults([]);
         setStats([]);
         setLoading(false);
         setHasSearched(false);
         return;
       }
+
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
 
       setLoading(true);
       setHasSearched(true);
@@ -208,6 +221,7 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
           keyword: cleanTerm,
           filterType: type,
           limitPerServer: 80,
+          signal: controller.signal,
           onServerResult: ({ stat, items }) => {
             if (reqId !== searchReqIdRef.current) return;
             setStats((prev) => [...prev.filter((s) => s.serverId !== stat.serverId), stat]);
@@ -255,6 +269,8 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
     }
 
     if (!keyword.trim()) {
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
       searchReqIdRef.current += 1;
       setResults([]);
       setStats([]);
@@ -275,6 +291,8 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
   }, [keyword, filterType, searchScope, executeSearch]);
 
   const handleClearInput = () => {
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
     searchReqIdRef.current += 1;
     setKeyword('');
     setResults([]);

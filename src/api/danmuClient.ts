@@ -16,6 +16,10 @@ import {
   recordServerFailure,
   recordServerSuccess,
 } from './danmuServerHealth';
+import {
+  computeDanmakuHeatmapAndPeaks,
+  transformDanmakuCommentsFast,
+} from '../player/danmakuWorkerCore';
 
 export class DanmuHttpError extends Error {
   status?: number;
@@ -1116,7 +1120,7 @@ export async function fetchCommentsByVideoUrl(
 }
 
 /**
- * 6. 将 danmu_api 的返回体转换为 wade6716/Danmaku 的 Canvas 渲染格式
+ * 6. 将 danmu_api 的返回体转换为 wade6716/Danmaku 的 Canvas 渲染格式（享元样式池加速）
  */
 export function transformToDanmakuItems(
   rawComments: RawDanmuComment[],
@@ -1134,133 +1138,7 @@ export function transformToDanmakuItems(
     mergeDuplicates?: boolean;
   } = {}
 ): FormattedDanmakuItem[] {
-  const {
-    fontSize = 24,
-    fontWeight = 'bold',
-    strokeWidth = 2.5,
-    fontFamily = '"PingFang SC", "Microsoft YaHei", sans-serif',
-    blockScroll = false,
-    blockTop = false,
-    blockBottom = false,
-    blockColor = false,
-    colorMode = 'vibrant',
-    blockedWords = [],
-    mergeDuplicates = true,
-  } = options;
-
-  interface ParsedCandidate {
-    text: string;
-    normText: string;
-    time: number;
-    mode: FormattedDanmakuItem['mode'];
-    hexColor: string;
-  }
-
-  const candidates: ParsedCandidate[] = [];
-  const effectiveColorMode = colorMode || (blockColor ? 'blocked' : 'vibrant');
-
-  for (const item of rawComments) {
-    if (!item.m || !item.p) continue;
-
-    // 客户端屏蔽词过滤
-    const isBlocked = blockedWords.some((rule) =>
-      typeof rule === 'string' ? item.m.includes(rule) : rule.test(item.m)
-    );
-    if (isBlocked) continue;
-
-    const parts = item.p.split(',');
-    const time = parseFloat(parts[0]) || 0;
-    const rawType = parseInt(parts[1], 10);
-    const decimalColor = parseInt(parts[3], 10) || 16777215;
-
-    const mode: FormattedDanmakuItem['mode'] =
-      rawType === 4 ? 'bottom' : rawType === 5 ? 'top' : 'rtl';
-
-    if (mode === 'rtl' && blockScroll) continue;
-    if (mode === 'top' && blockTop) continue;
-    if (mode === 'bottom' && blockBottom) continue;
-
-    // 彩色模式处理
-    if (effectiveColorMode === 'blocked' && decimalColor !== 16777215) {
-      continue;
-    }
-
-    let hexColor: string;
-    if (effectiveColorMode === 'monochrome') {
-      hexColor = '#FFFFFF';
-    } else {
-      hexColor = `#${decimalColor.toString(16).padStart(6, '0')}`;
-    }
-
-    candidates.push({
-      text: item.m,
-      normText: item.m.trim().toLowerCase(),
-      time,
-      mode,
-      hexColor,
-    });
-  }
-
-  candidates.sort((a, b) => a.time - b.time);
-
-  const fontPrefix = fontWeight === 'bold' ? 'bold ' : '';
-  const result: FormattedDanmakuItem[] = [];
-
-  if (!mergeDuplicates) {
-    for (const c of candidates) {
-      result.push({
-        text: c.text,
-        time: c.time,
-        mode: c.mode,
-        style: {
-          font: `${fontPrefix}${fontSize}px ${fontFamily}`,
-          fillStyle: c.hexColor,
-          strokeStyle: 'rgba(0, 0, 0, 0.9)',
-          lineWidth: strokeWidth,
-          textBaseline: 'bottom',
-        },
-      });
-    }
-    return result;
-  }
-
-  // 3 秒滑动窗口重复弹幕智能合并防刷屏
-  const windowMap = new Map<string, { resultIdx: number; firstTime: number; baseText: string; count: number }>();
-
-  for (const c of candidates) {
-    const existing = windowMap.get(c.normText);
-    if (existing && c.time - existing.firstTime <= 3) {
-      existing.count += 1;
-      if (existing.count >= 3) {
-        const target = result[existing.resultIdx];
-        target.text = `${existing.baseText} ×${existing.count}`;
-        target.style.lineWidth = Math.max(strokeWidth, 3);
-      }
-      continue;
-    }
-
-    const resultIdx = result.length;
-    result.push({
-      text: c.text,
-      time: c.time,
-      mode: c.mode,
-      style: {
-        font: `${fontPrefix}${fontSize}px ${fontFamily}`,
-        fillStyle: c.hexColor,
-        strokeStyle: 'rgba(0, 0, 0, 0.9)',
-        lineWidth: strokeWidth,
-        textBaseline: 'bottom',
-      },
-    });
-    windowMap.set(c.normText, {
-      resultIdx,
-      firstTime: c.time,
-      baseText: c.text,
-      count: 1,
-    });
-  }
-
-  return result;
+  return transformDanmakuCommentsFast(rawComments, options);
 }
 
 /**
@@ -1271,31 +1149,5 @@ export function computeDanmakuHeatmap(
   durationSeconds: number,
   bucketCount = 100
 ): number[] {
-  if (!durationSeconds || durationSeconds <= 0 || rawComments.length === 0 || bucketCount <= 0) {
-    return [];
-  }
-
-  const buckets = new Array<number>(bucketCount).fill(0);
-  for (const item of rawComments) {
-    if (!item.p) continue;
-    const t = parseFloat(item.p.split(',')[0]);
-    if (!Number.isFinite(t) || t < 0) continue;
-    const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor((t / durationSeconds) * bucketCount)));
-    buckets[idx] += 1;
-  }
-
-  // 3 点移动平均平滑曲线
-  const smoothed = new Array<number>(bucketCount).fill(0);
-  let maxVal = 0;
-  for (let i = 0; i < bucketCount; i++) {
-    const prev = i > 0 ? buckets[i - 1] : buckets[i];
-    const curr = buckets[i];
-    const next = i < bucketCount - 1 ? buckets[i + 1] : buckets[i];
-    const val = (prev + curr * 2 + next) / 4;
-    smoothed[i] = val;
-    if (val > maxVal) maxVal = val;
-  }
-
-  if (maxVal <= 0) return [];
-  return smoothed.map((v) => v / maxVal);
+  return computeDanmakuHeatmapAndPeaks(rawComments, durationSeconds, bucketCount).heatmap;
 }

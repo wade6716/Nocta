@@ -73,6 +73,7 @@ export interface LibraryPageCacheData {
   items: EmbyItem[];
   totalCount: number;
   genres: string[];
+  scrollTop?: number;
 }
 
 export interface MusicHomeCacheData {
@@ -100,12 +101,28 @@ export const musicHomeCache = new MemoryLruCache<MusicHomeCacheData>(8, 3 * 60 *
 export const musicBrowseCache = new MemoryLruCache<MusicBrowseCacheData>(24, 3 * 60 * 1000);
 export const musicDetailCache = new MemoryLruCache<MusicDetailCacheData>(30, 3 * 60 * 1000);
 
+const extraCacheClearHooks = new Set<() => void>();
+
+export function registerPageCacheClearHook(fn: () => void): () => void {
+  extraCacheClearHooks.add(fn);
+  return () => {
+    extraCacheClearHooks.delete(fn);
+  };
+}
+
 export function clearAllPageCaches(): void {
   detailPageCache.clear();
   libraryPageCache.clear();
   musicHomeCache.clear();
   musicBrowseCache.clear();
   musicDetailCache.clear();
+  for (const hook of extraCacheClearHooks) {
+    try {
+      hook();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function buildServerScopedKey(

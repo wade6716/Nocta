@@ -2,13 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EmbyItem, ticksToSeconds } from '../../api/embyClient';
 import {
   autoMatchAndFetchDanmu,
-  computeDanmakuHeatmap,
   DanmuEpisode,
   fetchCommentsById,
+  FormattedDanmakuItem,
   parseDanmuEpisodeInfo,
   RawDanmuComment,
-  transformToDanmakuItems,
 } from '../../api/danmuClient';
+import {
+  computeDanmakuHeatmapAndPeaks,
+  DanmakuAlignmentSuggestion,
+  DanmakuPeakPhrase,
+  suggestDanmakuOffsetAlignment,
+} from '../danmakuWorkerCore';
+import { runDanmakuTransformAsync } from '../danmakuWorkerClient';
+import { extractIntroRange } from '../../api/embyClient';
 import {
   isRetryableDanmuTransportError,
   recordServerFailure,
@@ -50,7 +57,7 @@ interface UseDanmakuSessionParams {
 }
 
 /**
- * 管理弹幕加载会话、同剧延续绑定、并发切集竞态锁、零闪烁弹幕格式化与热度密度曲线。
+ * 管理弹幕加载会话、同剧延续绑定、并发切集竞态锁、Worker 零闪烁弹幕格式化、热度曲线与高能热词。
  */
 export function useDanmakuSession({
   item,
@@ -66,12 +73,14 @@ export function useDanmakuSession({
   const seriesDanmakuBindings = usePlayerStore((s) => s.seriesDanmakuBindings);
 
   const [rawComments, setRawComments] = useState<RawDanmuComment[]>([]);
+  const [formattedComments, setFormattedComments] = useState<FormattedDanmakuItem[]>([]);
   const [matchedTitle, setMatchedTitle] = useState<string>('');
   const [sourceDuration, setSourceDuration] = useState<number | undefined>();
   const [danmuToast, setDanmuToast] = useState<string | null>(null);
   const [durationAlert, setDurationAlert] = useState<string | null>(null);
 
   const danmakuReqIdRef = useRef(0);
+  const transformReqIdRef = useRef(0);
   const activeItemIdRef = useRef<string | undefined>(item?.Id);
   const danmuToastTimerRef = useRef<number | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
@@ -107,6 +116,7 @@ export function useDanmakuSession({
   useEffect(() => {
     return () => {
       danmakuReqIdRef.current += 1;
+      transformReqIdRef.current += 1;
       if (danmuToastTimerRef.current) {
         window.clearTimeout(danmuToastTimerRef.current);
       }
@@ -118,7 +128,7 @@ export function useDanmakuSession({
     if (!durationAlert) return;
     const timer = window.setTimeout(() => {
       setDurationAlert(null);
-    }, 6000);
+    }, 10000);
     return () => window.clearTimeout(timer);
   }, [durationAlert]);
 
@@ -138,20 +148,32 @@ export function useDanmakuSession({
     };
   }, [bridge, savedOffset]);
 
-  // 精确拆分 useMemo 依赖，彻底消除调节透明度/速度/行数/区域/显示开关时的 Canvas 重建闪烁 Bug
-  const formattedComments = useMemo(() => {
-    if (rawComments.length === 0) return [];
-    return transformToDanmakuItems(rawComments, {
-      fontSize: danmakuSettings.fontSize,
-      fontWeight: danmakuSettings.fontWeight,
-      strokeWidth: danmakuSettings.strokeWidth,
-      colorMode: danmakuSettings.colorMode,
-      blockScroll: danmakuSettings.blockScroll,
-      blockTop: danmakuSettings.blockTop,
-      blockBottom: danmakuSettings.blockBottom,
-      blockColor: danmakuSettings.blockColor,
-      blockedWords: danmakuSettings.blockedWords,
-      mergeDuplicates: danmakuSettings.mergeDuplicates,
+  // 精确拆分依赖并在 Web Worker 中异步格式化弹幕：严禁依赖 visible/opacity/speed/area/maxLines/bottomMargin/showHeatmap
+  useEffect(() => {
+    if (rawComments.length === 0) {
+      transformReqIdRef.current += 1;
+      setFormattedComments([]);
+      return;
+    }
+    const seq = ++transformReqIdRef.current;
+    void runDanmakuTransformAsync({
+      rawComments,
+      options: {
+        fontSize: danmakuSettings.fontSize,
+        fontWeight: danmakuSettings.fontWeight,
+        strokeWidth: danmakuSettings.strokeWidth,
+        colorMode: danmakuSettings.colorMode,
+        blockScroll: danmakuSettings.blockScroll,
+        blockTop: danmakuSettings.blockTop,
+        blockBottom: danmakuSettings.blockBottom,
+        blockColor: danmakuSettings.blockColor,
+        blockedWords: danmakuSettings.blockedWords,
+        mergeDuplicates: danmakuSettings.mergeDuplicates,
+      },
+    }).then((res) => {
+      if (seq === transformReqIdRef.current) {
+        setFormattedComments(res.formattedComments);
+      }
     });
   }, [
     rawComments,
@@ -167,19 +189,38 @@ export function useDanmakuSession({
     danmakuSettings.mergeDuplicates,
   ]);
 
-  // 进度条高能弹幕密度曲线
-  const danmakuHeatmap = useMemo(() => {
+  // 进度条高能弹幕密度曲线 + 高能热词气泡数据
+  const { heatmap: danmakuHeatmap, peakPhrases: danmakuPeakPhrases } = useMemo<{
+    heatmap: number[];
+    peakPhrases: Array<DanmakuPeakPhrase | null>;
+  }>(() => {
     if (!danmakuSettings.showHeatmap || rawComments.length === 0 || effectiveDuration <= 0) {
-      return [];
+      return { heatmap: [], peakPhrases: [] };
     }
-    return computeDanmakuHeatmap(rawComments, effectiveDuration, 100);
+    return computeDanmakuHeatmapAndPeaks(rawComments, effectiveDuration, 100);
   }, [rawComments, effectiveDuration, danmakuSettings.showHeatmap]);
+
+  // 智能时长偏差对齐建议（综合源站时长、影片时长与 Emby 片头章节）
+  const alignmentSuggestion = useMemo<DanmakuAlignmentSuggestion | null>(() => {
+    const embyDurationSec =
+      ticksToSeconds(item?.RunTimeTicks || 0) || effectiveDuration;
+    if (!sourceDuration || !embyDurationSec || embyDurationSec <= 0) return null;
+    const introRange = extractIntroRange(item?.Chapters, embyDurationSec);
+    return suggestDanmakuOffsetAlignment({
+      rawComments,
+      sourceDuration,
+      embyDuration: embyDurationSec,
+      introStartSec: introRange?.start ?? null,
+    });
+  }, [rawComments, sourceDuration, item?.RunTimeTicks, item?.Chapters, effectiveDuration]);
 
   // 切换条目时立即清空上一条目的弹幕与偏差提示，防止旧集弹幕短暂残留或错位
   useEffect(() => {
     danmakuReqIdRef.current += 1;
+    transformReqIdRef.current += 1;
     loadedKeyRef.current = null;
     setRawComments([]);
+    setFormattedComments([]);
     setMatchedTitle('');
     setSourceDuration(undefined);
     setDurationAlert(null);
@@ -432,6 +473,8 @@ export function useDanmakuSession({
     savedOffset,
     formattedComments,
     danmakuHeatmap,
+    danmakuPeakPhrases,
+    alignmentSuggestion,
     triggerDanmakuLoad,
     handleCommentsLoaded,
   };

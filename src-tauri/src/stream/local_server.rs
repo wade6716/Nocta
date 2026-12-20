@@ -10,7 +10,9 @@ use super::extent_store::{parse_http_range, RangeParseResult};
 use super::http_client::{
     send_with_cached_redirects,
 };
-use super::manager::{find_relay_by_token, find_session_by_token, manager, RelaySession};
+use super::manager::{
+    find_audio_relay_by_token, find_relay_by_token, find_session_by_token, manager, RelaySession,
+};
 use super::mkv_ebml::MkvSliceOverlay;
 
 pub(super) async fn ensure_proxy_server_started() -> Result<u16, String> {
@@ -135,6 +137,18 @@ async fn handle_proxy_connection(stream: TcpStream) -> Result<(), ()> {
                 reader.get_mut(),
                 &method,
                 relay_token,
+                false,
+                range_header,
+                keep_alive,
+            )
+            .await
+            .unwrap_or(false)
+        } else if let Some(audio_token) = path.strip_prefix("/audio/") {
+            handle_relay_request(
+                reader.get_mut(),
+                &method,
+                audio_token,
+                true,
                 range_header,
                 keep_alive,
             )
@@ -454,10 +468,15 @@ async fn handle_relay_request(
     stream: &mut TcpStream,
     method: &str,
     token: &str,
+    is_audio: bool,
     range_header: Option<String>,
     keep_alive: bool,
 ) -> Result<bool, ()> {
-    let Some(session) = find_relay_by_token(token) else {
+    let Some(session) = (if is_audio {
+        find_audio_relay_by_token(token)
+    } else {
+        find_relay_by_token(token)
+    }) else {
         let resp = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes()).await;
         return Ok(false);

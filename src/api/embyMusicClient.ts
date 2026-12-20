@@ -682,11 +682,12 @@ export async function searchMusicItems(
     parentId?: string;
     views?: EmbyItem[];
     limit?: number;
+    signal?: AbortSignal;
   }
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   const cleanTerm = params.keyword.trim();
-  if (!cleanTerm) return [];
+  if (!cleanTerm || params.signal?.aborted) return [];
 
   let includeTypes = 'Audio,MusicAlbum,MusicArtist,Playlist';
   if (params.filterType && params.filterType !== 'All') {
@@ -705,6 +706,7 @@ export async function searchMusicItems(
       musicViews = [];
     }
   }
+  if (params.signal?.aborted) return [];
 
   const tasks: Promise<EmbyItem[]>[] = [];
 
@@ -717,7 +719,7 @@ export async function searchMusicItems(
   for (const v of targetViews) {
     const viewUrl = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(v.Id)}&SearchTerm=${encodedTerm}&IncludeItemTypes=${includeTypes}&Recursive=true&Limit=${Math.min(limit, 50)}&Fields=${MUSIC_ITEM_FIELDS}`;
     tasks.push(
-      httpClient(viewUrl, { method: 'GET', headers })
+      httpClient(viewUrl, { method: 'GET', headers, signal: params.signal })
         .then(async (res) => (res.ok ? (await res.json()).Items || [] : []))
         .catch(() => [])
     );
@@ -727,7 +729,7 @@ export async function searchMusicItems(
   if (params.filterType === 'All' || params.filterType === 'Playlist') {
     const playlistUrl = `${base}/emby/Users/${userId}/Items?SearchTerm=${encodedTerm}&IncludeItemTypes=Playlist&MediaTypes=Audio&Recursive=true&Limit=20&Fields=${MUSIC_ITEM_FIELDS}`;
     tasks.push(
-      httpClient(playlistUrl, { method: 'GET', headers })
+      httpClient(playlistUrl, { method: 'GET', headers, signal: params.signal })
         .then(async (res) => (res.ok ? (await res.json()).Items || [] : []))
         .catch(() => [])
     );
@@ -738,13 +740,14 @@ export async function searchMusicItems(
     const parentParam = targetViews.length === 1 ? `&ParentId=${encodeURIComponent(targetViews[0].Id)}` : '';
     const artistUrl = `${base}/emby/Artists?UserId=${userId}${parentParam}&SearchTerm=${encodedTerm}&Limit=20&Fields=PrimaryImageAspectRatio,ImageTags,Overview,UserData`;
     tasks.push(
-      httpClient(artistUrl, { method: 'GET', headers })
+      httpClient(artistUrl, { method: 'GET', headers, signal: params.signal })
         .then(async (res) => (res.ok ? (await res.json()).Items || [] : []))
         .catch(() => [])
     );
   }
 
   const settled = await Promise.allSettled(tasks);
+  if (params.signal?.aborted) return [];
   const itemMap = new Map<string, EmbyItem>();
 
   for (const r of settled) {
@@ -778,11 +781,12 @@ export async function searchFederatedMusicItems(
     filterType?: MusicSearchFilterType;
     limitPerServer?: number;
     timeoutMs?: number;
+    signal?: AbortSignal;
     onServerResult?: (payload: { stat: FederatedSearchStats; items: EmbyItem[] }) => void;
   }
 ): Promise<FederatedMusicSearchResponse> {
   const cleanTerm = params.keyword.trim();
-  if (!cleanTerm || targets.length === 0) {
+  if (!cleanTerm || targets.length === 0 || params.signal?.aborted) {
     return { items: [], stats: [] };
   }
 
@@ -792,7 +796,17 @@ export async function searchFederatedMusicItems(
 
   const tasks = targets.map(async (target) => {
     const startTime = performance.now();
+    const serverController = new AbortController();
+    let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const onExternalAbort = () => serverController.abort();
+    if (params.signal) {
+      if (params.signal.aborted) {
+        serverController.abort();
+      } else {
+        params.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     try {
       const items = await Promise.race([
         searchMusicItems(target.url, target.userId, target.accessToken, {
@@ -800,11 +814,19 @@ export async function searchFederatedMusicItems(
           filterType: params.filterType,
           views: target.views,
           limit: params.limitPerServer || 60,
+          signal: serverController.signal,
         }),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('请求超时')), timeoutMs);
+          timer = setTimeout(() => {
+            timedOut = true;
+            serverController.abort();
+            reject(new Error('请求超时'));
+          }, timeoutMs);
         }),
       ]);
+      if (params.signal?.aborted) {
+        return null;
+      }
       const durationMs = Math.round(performance.now() - startTime);
       const enriched = items.map((it) => ({
         ...it,
@@ -822,6 +844,9 @@ export async function searchFederatedMusicItems(
       params.onServerResult?.({ stat, items: enriched });
       return { stat, items: enriched };
     } catch (err: any) {
+      if (params.signal?.aborted && !timedOut) {
+        return null;
+      }
       const durationMs = Math.round(performance.now() - startTime);
       const stat: FederatedSearchStats = {
         serverId: target.id,
@@ -835,12 +860,13 @@ export async function searchFederatedMusicItems(
       return { stat, items: [] as EmbyItem[] };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      params.signal?.removeEventListener('abort', onExternalAbort);
     }
   });
 
   const settled = await Promise.allSettled(tasks);
   for (const s of settled) {
-    if (s.status === 'fulfilled') {
+    if (s.status === 'fulfilled' && s.value) {
       stats.push(s.value.stat);
       allResults.push(...s.value.items);
     }

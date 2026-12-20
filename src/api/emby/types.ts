@@ -528,6 +528,7 @@ export interface SearchMediaParams {
   parentId?: string; // 可选指定单个媒体库 (ParentId)
   views?: EmbyItem[]; // 可选已缓存的用户媒体库列表
   limit?: number;
+  signal?: AbortSignal;
 }
 
 export interface FederatedServerTarget {

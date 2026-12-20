@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   Film,
@@ -23,6 +23,7 @@ import {
 import { MediaCard } from '../components/media/MediaCard';
 import { PosterGridSkeleton } from '../components/common/Skeletons';
 import { buildServerScopedKey, libraryPageCache } from '../services/pageCache';
+import { findNearestScrollParent, useVirtualPosterGrid } from '../hooks/useVirtualWindow';
 
 type WatchStatusFilter = 'all' | 'unplayed' | 'played' | 'favorite';
 type SortOptionId = 'date_desc' | 'premiere_desc' | 'rating_desc' | 'name_asc';
@@ -67,10 +68,18 @@ export const LibraryPage: React.FC = () => {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [genres, setGenres] = useState<string[]>([]);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const reqIdRef = useRef(0);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const genresRef = useRef<string[]>([]);
   genresRef.current = genres;
+  const itemsRef = useRef<EmbyItem[]>([]);
+  itemsRef.current = items;
+  const totalCountRef = useRef(0);
+  totalCountRef.current = totalCount;
+  const pendingRestoreScrollTopRef = useRef<number | null>(null);
+  const liveScrollTopRef = useRef(0);
+  const activeCacheKeyRef = useRef<string | null>(null);
 
   const yearOptions = useMemo(() => {
     const currentYear = new Date().getFullYear();
@@ -89,6 +98,28 @@ export const LibraryPage: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
+  // 实时跟踪外层滚动容器位置，卸载/切换媒体库前写回缓存以支持返回 0ms 原位恢复
+  useEffect(() => {
+    const scrollParent = findNearestScrollParent(rootRef.current);
+    if (!scrollParent) return;
+    const onScroll = () => {
+      liveScrollTopRef.current = scrollParent.scrollTop;
+    };
+    scrollParent.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      scrollParent.removeEventListener('scroll', onScroll);
+      const key = activeCacheKeyRef.current;
+      if (key && itemsRef.current.length > 0) {
+        libraryPageCache.set(key, {
+          items: itemsRef.current,
+          totalCount: totalCountRef.current,
+          genres: genresRef.current,
+          scrollTop: liveScrollTopRef.current,
+        });
+      }
+    };
+  }, [libraryId, currentServer?.id]);
+
   // 切换媒体库时重置筛选并同步库信息
   useEffect(() => {
     setStatusFilter('all');
@@ -99,17 +130,19 @@ export const LibraryPage: React.FC = () => {
     setDebouncedSearch('');
     setErrorMsg(null);
 
-    const defaultCached =
+    const defaultKey =
       currentServer?.id && libraryId
-        ? libraryPageCache.get(
-            buildServerScopedKey(currentServer.id, libraryId, 'all', 'date_desc')
-          )
+        ? buildServerScopedKey(currentServer.id, libraryId, 'all', 'date_desc')
         : null;
+    const defaultCached = defaultKey ? libraryPageCache.get(defaultKey) : null;
     if (defaultCached) {
       setItems(defaultCached.data.items);
       setTotalCount(defaultCached.data.totalCount);
       if (defaultCached.data.genres.length > 0) {
         setGenres(defaultCached.data.genres);
+      }
+      if (typeof defaultCached.data.scrollTop === 'number' && defaultCached.data.scrollTop > 0) {
+        pendingRestoreScrollTopRef.current = defaultCached.data.scrollTop;
       }
       setLoading(false);
     } else {
@@ -132,6 +165,19 @@ export const LibraryPage: React.FC = () => {
         .catch(() => {});
     }
   }, [libraryId, views, currentServer?.id]);
+
+  // 当缓存命中且携带上次滚动位置时，列表渲染后立即精准恢复滚动条
+  useLayoutEffect(() => {
+    const targetTop = pendingRestoreScrollTopRef.current;
+    if (targetTop === null || loading || items.length === 0) return;
+    pendingRestoreScrollTopRef.current = null;
+    const scrollParent = findNearestScrollParent(rootRef.current);
+    if (!scrollParent) return;
+    window.requestAnimationFrame(() => {
+      scrollParent.scrollTop = targetTop;
+      liveScrollTopRef.current = targetTop;
+    });
+  }, [loading, items.length]);
 
   // 加载流派标签
   useEffect(() => {
@@ -165,6 +211,7 @@ export const LibraryPage: React.FC = () => {
         selectedYear,
         debouncedSearch
       );
+      activeCacheKeyRef.current = cacheKey;
 
       if (append) {
         setLoadingMore(true);
@@ -178,6 +225,11 @@ export const LibraryPage: React.FC = () => {
             setGenres(cached.data.genres);
           }
           setLoading(false);
+          // 若缓存未过期且已加载多页，避免第一页 SWR 覆盖掉用户之前翻出来的多页列表
+          if (!cached.isStale && cached.data.items.length > PAGE_SIZE) {
+            setRefreshing(false);
+            return;
+          }
           setRefreshing(true);
         } else if (forceReload) {
           setRefreshing(true);
@@ -213,8 +265,11 @@ export const LibraryPage: React.FC = () => {
         );
 
         if (reqId !== reqIdRef.current) return;
-        setItems((prev) => {
-          if (!append) return res.Items;
+        let nextItems: EmbyItem[];
+        if (!append) {
+          nextItems = res.Items;
+        } else {
+          const prev = itemsRef.current;
           const existingIds = new Set(prev.map((i) => i.Id));
           const merged = [...prev];
           for (const it of res.Items) {
@@ -222,19 +277,21 @@ export const LibraryPage: React.FC = () => {
               merged.push(it);
             }
           }
-          return merged;
-        });
-        setTotalCount(res.TotalRecordCount);
-        if (!append) {
-          libraryPageCache.set(cacheKey, {
-            items: res.Items,
-            totalCount: res.TotalRecordCount,
-            genres: genresRef.current,
-          });
+          nextItems = merged;
         }
+        itemsRef.current = nextItems;
+        totalCountRef.current = res.TotalRecordCount;
+        setItems(nextItems);
+        setTotalCount(res.TotalRecordCount);
+        libraryPageCache.set(cacheKey, {
+          items: nextItems,
+          totalCount: res.TotalRecordCount,
+          genres: genresRef.current,
+          scrollTop: liveScrollTopRef.current,
+        });
       } catch (err: any) {
         if (reqId !== reqIdRef.current) return;
-        if (items.length === 0) {
+        if (itemsRef.current.length === 0) {
           setErrorMsg(err?.message || '加载媒体库失败');
         }
       } finally {
@@ -265,6 +322,17 @@ export const LibraryPage: React.FC = () => {
   }, [currentServer, fetchPage, navigate]);
 
   const hasMore = items.length < totalCount;
+  const shouldVirtualize = items.length > 60;
+  const virtualGrid = useVirtualPosterGrid({
+    itemCount: items.length,
+    enabled: shouldVirtualize,
+    gapPx: 20,
+    metaHeightPx: 54,
+    overscanRows: 3,
+  });
+  const visibleItems = shouldVirtualize
+    ? items.slice(virtualGrid.startItemIndex, virtualGrid.endItemIndex + 1)
+    : items;
 
   // 无限滚动分页监听
   useEffect(() => {
@@ -277,7 +345,7 @@ export const LibraryPage: React.FC = () => {
           fetchPage(items.length, true);
         }
       },
-      { rootMargin: '400px' }
+      { rootMargin: '500px' }
     );
     observer.observe(el);
     return () => observer.disconnect();
@@ -314,7 +382,7 @@ export const LibraryPage: React.FC = () => {
   );
 
   return (
-    <div className="w-full min-h-full select-none pb-12">
+    <div ref={rootRef} className="w-full min-h-full select-none pb-12">
       {/* 顶部吸顶筛选与排序工具栏 */}
       <div className="sticky top-0 z-20 bg-[#0B0E17]/90 backdrop-blur-xl border-b border-white/[0.06] px-6 lg:px-10 py-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -485,16 +553,28 @@ export const LibraryPage: React.FC = () => {
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5">
-              {items.map((item) => (
-                <MediaCard
-                  key={item.Id}
-                  item={item}
-                  serverUrl={currentServer?.url || ''}
-                  onClick={handleCardClick}
-                  aspectRatio="poster"
-                />
-              ))}
+            <div
+              ref={virtualGrid.gridRef}
+              style={
+                shouldVirtualize
+                  ? {
+                      paddingTop: `${virtualGrid.paddingTop}px`,
+                      paddingBottom: `${virtualGrid.paddingBottom}px`,
+                    }
+                  : undefined
+              }
+            >
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-5">
+                {visibleItems.map((item) => (
+                  <MediaCard
+                    key={item.Id}
+                    item={item}
+                    serverUrl={currentServer?.url || ''}
+                    onClick={handleCardClick}
+                    aspectRatio="poster"
+                  />
+                ))}
+              </div>
             </div>
 
             {/* 无限滚动哨兵与底部状态 */}

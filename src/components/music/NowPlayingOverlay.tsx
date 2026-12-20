@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   Disc3,
@@ -16,8 +16,10 @@ import {
   Volume2,
   VolumeX,
   Music,
+  Waves,
 } from 'lucide-react';
 import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
+import { useMusicTimeStore } from '../../stores/useMusicTimeStore';
 import {
   formatAudioQualityBadge,
   formatMusicDuration,
@@ -29,17 +31,139 @@ import {
 import { findActiveLyricIndex, LyricLine } from '../../music/lyricsUtils';
 import { InfoHint } from '../common/InfoHint';
 
+const NowPlayingProgressSlider: React.FC<{
+  duration: number;
+  onSeek: (sec: number) => void;
+}> = React.memo(({ duration, onSeek }) => {
+  const currentTime = useMusicTimeStore((s) => s.currentTime);
+  return (
+    <div className="w-full max-w-sm space-y-1.5 mb-5">
+      <input
+        type="range"
+        min={0}
+        max={duration > 0 ? duration : 1}
+        step={0.5}
+        value={Math.min(currentTime, duration > 0 ? duration : 1)}
+        onChange={(e) => onSeek(parseFloat(e.target.value))}
+        className="w-full h-1.5 cursor-pointer accent-purple-400"
+      />
+      <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 tabular-nums">
+        <span>{formatMusicDuration(currentTime)}</span>
+        <span>{formatMusicDuration(duration)}</span>
+      </div>
+    </div>
+  );
+});
+
+const NowPlayingBottomBeam: React.FC<{ duration: number }> = React.memo(({ duration }) => {
+  const currentTime = useMusicTimeStore((s) => s.currentTime);
+  const progressPct =
+    duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+  return (
+    <div className="relative z-10 h-1 w-full bg-white/[0.04]">
+      <div
+        className="h-full bg-gradient-to-r from-purple-500 via-sky-400 to-cyan-300 transition-[width] duration-150"
+        style={{ width: `${progressPct}%` }}
+      />
+    </div>
+  );
+});
+
+/** 仅订阅离散歌词行索引，歌词未换行时零重渲染 */
+const NowPlayingLyricsPanel: React.FC<{
+  lyrics: LyricLine[];
+  lyricsLoading: boolean;
+  onSeek: (sec: number) => void;
+}> = React.memo(({ lyrics, lyricsLoading, onSeek }) => {
+  const activeLyricIdx = useMusicTimeStore((s) => findActiveLyricIndex(lyrics, s.currentTime));
+  const [manualScrolling, setManualScrolling] = useState(false);
+  const lyricsContainerRef = useRef<HTMLDivElement | null>(null);
+  const activeLineRef = useRef<HTMLButtonElement | null>(null);
+  const manualScrollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (manualScrollTimerRef.current) {
+        window.clearTimeout(manualScrollTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (manualScrolling || activeLyricIdx < 0) return;
+    const container = lyricsContainerRef.current;
+    const lineEl = activeLineRef.current;
+    if (!container || !lineEl) return;
+
+    const targetTop = lineEl.offsetTop - container.clientHeight / 2 + lineEl.clientHeight / 2;
+    container.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: 'smooth',
+    });
+  }, [activeLyricIdx, manualScrolling]);
+
+  const handleManualWheel = () => {
+    setManualScrolling(true);
+    if (manualScrollTimerRef.current) {
+      window.clearTimeout(manualScrollTimerRef.current);
+    }
+    manualScrollTimerRef.current = window.setTimeout(() => {
+      setManualScrolling(false);
+    }, 3500);
+  };
+
+  return (
+    <div
+      ref={lyricsContainerRef}
+      onWheel={handleManualWheel}
+      className="lg:col-span-7 h-[42vh] lg:h-[68vh] overflow-y-auto px-4 custom-scrollbar flex flex-col"
+    >
+      {lyricsLoading ? (
+        <div className="m-auto text-sm text-slate-400 animate-pulse">加载歌词中...</div>
+      ) : lyrics.length > 0 ? (
+        <div className="py-[24vh] space-y-5">
+          {lyrics.map((line, idx) => {
+            const isActive = idx === activeLyricIdx;
+            return (
+              <button
+                key={`${line.time}-${idx}`}
+                ref={isActive ? activeLineRef : undefined}
+                type="button"
+                onClick={() => onSeek(line.time)}
+                className={`block w-full text-left transition-all duration-300 ease-out cursor-pointer rounded-xl px-3 py-1.5 hover:bg-white/[0.04] ${
+                  isActive
+                    ? 'text-2xl sm:text-3xl font-bold text-white scale-[1.02] origin-left drop-shadow-md'
+                    : 'text-lg sm:text-xl font-medium text-slate-400/65 hover:text-slate-200'
+                }`}
+              >
+                {line.text}
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="m-auto text-center space-y-3 max-w-md">
+          <div className="w-14 h-14 rounded-2xl bg-white/[0.06] border border-white/[0.1] mx-auto flex items-center justify-center text-slate-400">
+            <Music className="w-7 h-7" />
+          </div>
+          <p className="text-sm font-medium text-slate-300">暂无歌词</p>
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const NowPlayingOverlay: React.FC = () => {
   const isNowPlayingOpen = useMusicPlayerStore((s) => s.isNowPlayingOpen);
   const currentTrack = useMusicPlayerStore((s) => s.currentTrack);
   const sourceServer = useMusicPlayerStore((s) => s.sourceServer);
   const isPlaying = useMusicPlayerStore((s) => s.isPlaying);
   const isLoading = useMusicPlayerStore((s) => s.isLoading);
-  const currentTime = useMusicPlayerStore((s) => s.currentTime);
   const duration = useMusicPlayerStore((s) => s.duration);
   const volume = useMusicPlayerStore((s) => s.volume);
   const muted = useMusicPlayerStore((s) => s.muted);
   const playMode = useMusicPlayerStore((s) => s.playMode);
+  const crossfadeEnabled = useMusicPlayerStore((s) => s.crossfadeEnabled);
   const visualMode = useMusicPlayerStore((s) => s.nowPlayingVisualMode);
 
   const setNowPlayingOpen = useMusicPlayerStore((s) => s.setNowPlayingOpen);
@@ -50,6 +174,7 @@ export const NowPlayingOverlay: React.FC = () => {
   const playPrev = useMusicPlayerStore((s) => s.playPrev);
   const requestSeek = useMusicPlayerStore((s) => s.requestSeek);
   const cyclePlayMode = useMusicPlayerStore((s) => s.cyclePlayMode);
+  const toggleCrossfade = useMusicPlayerStore((s) => s.toggleCrossfade);
   const setVolume = useMusicPlayerStore((s) => s.setVolume);
   const toggleMute = useMusicPlayerStore((s) => s.toggleMute);
   const updateTrackFavorite = useMusicPlayerStore((s) => s.updateTrackFavorite);
@@ -57,11 +182,6 @@ export const NowPlayingOverlay: React.FC = () => {
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [popHeart, setPopHeart] = useState(false);
-  const [manualScrolling, setManualScrolling] = useState(false);
-
-  const lyricsContainerRef = useRef<HTMLDivElement | null>(null);
-  const activeLineRef = useRef<HTMLButtonElement | null>(null);
-  const manualScrollTimerRef = useRef<number | null>(null);
 
   // Escape 关闭沉浸播放页
   useEffect(() => {
@@ -95,33 +215,17 @@ export const NowPlayingOverlay: React.FC = () => {
     };
   }, [isNowPlayingOpen, currentTrack?.Id, sourceServer?.id]);
 
-  const activeLyricIdx = useMemo(
-    () => findActiveLyricIndex(lyrics, currentTime),
-    [lyrics, currentTime]
-  );
-
-  // 自动滚动当前歌词到中央焦点区域
-  useEffect(() => {
-    if (!isNowPlayingOpen || manualScrolling || activeLyricIdx < 0) return;
-    const container = lyricsContainerRef.current;
-    const lineEl = activeLineRef.current;
-    if (!container || !lineEl) return;
-
-    const targetTop = lineEl.offsetTop - container.clientHeight / 2 + lineEl.clientHeight / 2;
-    container.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: 'smooth',
-    });
-  }, [isNowPlayingOpen, activeLyricIdx, manualScrolling]);
-
   if (!isNowPlayingOpen || !currentTrack) return null;
 
   const coverUrl = sourceServer
     ? resolveMusicCoverUrl(sourceServer.url, currentTrack, { maxWidth: 900, quality: 92 })
     : '';
+  // 低清 128px 采样图用于全屏流光模糊，降低 98% GPU 填充率开销
+  const ambientCoverUrl = sourceServer
+    ? resolveMusicCoverUrl(sourceServer.url, currentTrack, { maxWidth: 128, quality: 50 })
+    : '';
   const quality = formatAudioQualityBadge(currentTrack);
   const isFav = Boolean(currentTrack.UserData?.IsFavorite);
-  const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
   const handleToggleFav = async () => {
     if (!sourceServer) return;
@@ -144,16 +248,6 @@ export const NowPlayingOverlay: React.FC = () => {
     }
   };
 
-  const handleManualWheel = () => {
-    setManualScrolling(true);
-    if (manualScrollTimerRef.current) {
-      window.clearTimeout(manualScrollTimerRef.current);
-    }
-    manualScrollTimerRef.current = window.setTimeout(() => {
-      setManualScrolling(false);
-    }, 3500);
-  };
-
   const playModeMeta = {
     loop: { icon: Repeat, label: '列表循环' },
     shuffle: { icon: Shuffle, label: '随机播放' },
@@ -164,15 +258,16 @@ export const NowPlayingOverlay: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 bg-[#080B13] text-slate-100 flex flex-col overflow-hidden select-none animate-music-overlay-in">
-      {/* 动态流光氛围背景 */}
-      {coverUrl && (
+      {/* 动态流光氛围背景（128px 低清采样图 + 硬件模糊） */}
+      {ambientCoverUrl && (
         <div className="absolute inset-0 overflow-hidden pointer-events-none">
           <img
-            key={coverUrl}
-            src={coverUrl}
+            key={ambientCoverUrl}
+            src={ambientCoverUrl}
             alt=""
             aria-hidden="true"
-            className="w-full h-full object-cover opacity-35 blur-[95px] saturate-150 animate-ambient-drift"
+            decoding="async"
+            className="w-full h-full object-cover opacity-35 blur-3xl saturate-150 scale-110 animate-ambient-drift"
           />
           <div className="absolute inset-0 bg-gradient-to-b from-[#080B13]/60 via-[#080B13]/55 to-[#080B13]/92" />
         </div>
@@ -219,21 +314,36 @@ export const NowPlayingOverlay: React.FC = () => {
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setQueueOpen(true)}
-          className="p-2.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-slate-200 hover:text-white transition cursor-pointer"
-          title="打开播放队列"
-        >
-          <ListMusic className="w-5 h-5" />
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleCrossfade}
+            className={`px-3 py-1.5 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer ${
+              crossfadeEnabled
+                ? 'bg-purple-500/20 border-purple-400/40 text-purple-200'
+                : 'bg-white/[0.06] border-white/[0.1] text-slate-400 hover:text-slate-200'
+            }`}
+            title={crossfadeEnabled ? '切歌淡入淡出已开启 (1.5s)' : '切歌淡入淡出已关闭'}
+          >
+            <Waves className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">平滑切歌</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setQueueOpen(true)}
+            className="p-2.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-slate-200 hover:text-white transition cursor-pointer"
+            title="打开播放队列"
+          >
+            <ListMusic className="w-5 h-5" />
+          </button>
+        </div>
       </header>
 
       {/* 主体左右分栏：左侧主视觉 + 控制，右侧焦点歌词 */}
       <div className="relative z-10 flex-1 min-h-0 max-w-6xl w-full mx-auto px-8 pb-8 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
         {/* 左侧：专辑封面 / 黑胶唱片 + 曲目信息 + 播控 */}
         <div className="lg:col-span-5 flex flex-col items-center lg:items-start">
-          {/* 视觉展示区 */}
           <div className="relative w-64 h-64 sm:w-80 sm:h-80 flex items-center justify-center mb-7">
             {visualMode === 'cover' ? (
               <div
@@ -251,7 +361,6 @@ export const NowPlayingOverlay: React.FC = () => {
               </div>
             ) : (
               <div className="relative w-full h-full flex items-center justify-center">
-                {/* 唱针臂 */}
                 <div
                   className={`absolute -top-3 right-6 z-20 origin-top-right transition-transform duration-500 ease-out pointer-events-none ${
                     isPlaying ? 'rotate-[22deg]' : 'rotate-0'
@@ -262,7 +371,6 @@ export const NowPlayingOverlay: React.FC = () => {
                   <div className="w-3 h-4 bg-slate-200 rounded-sm mx-auto -mt-1 shadow" />
                 </div>
 
-                {/* 黑胶唱片圆盘 */}
                 <div
                   className="w-64 h-64 sm:w-76 sm:h-76 rounded-full p-7 bg-[radial-gradient(circle_at_center,#1b1f2a_0%,#0b0d13_55%,#171b24_57%,#090b10_100%)] border border-white/15 shadow-2xl shadow-black/80 flex items-center justify-center animate-vinyl-spin"
                   style={{ animationPlayState: isPlaying ? 'running' : 'paused' }}
@@ -279,7 +387,6 @@ export const NowPlayingOverlay: React.FC = () => {
             )}
           </div>
 
-          {/* 曲目名称、歌手、音质与红心 */}
           <div className="w-full max-w-sm flex items-start justify-between gap-3 mb-4">
             <div className="min-w-0 flex-1">
               <h2 className="text-2xl font-bold text-white truncate tracking-tight">
@@ -321,24 +428,8 @@ export const NowPlayingOverlay: React.FC = () => {
             </button>
           </div>
 
-          {/* 进度条 */}
-          <div className="w-full max-w-sm space-y-1.5 mb-5">
-            <input
-              type="range"
-              min={0}
-              max={duration > 0 ? duration : 1}
-              step={0.5}
-              value={Math.min(currentTime, duration > 0 ? duration : 1)}
-              onChange={(e) => requestSeek(parseFloat(e.target.value))}
-              className="w-full h-1.5 cursor-pointer accent-purple-400"
-            />
-            <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 tabular-nums">
-              <span>{formatMusicDuration(currentTime)}</span>
-              <span>{formatMusicDuration(duration)}</span>
-            </div>
-          </div>
+          <NowPlayingProgressSlider duration={duration} onSeek={requestSeek} />
 
-          {/* 控制按钮组 */}
           <div className="w-full max-w-sm flex items-center justify-between">
             <button
               type="button"
@@ -406,53 +497,14 @@ export const NowPlayingOverlay: React.FC = () => {
           </div>
         </div>
 
-        {/* 右侧：Apple Music 风格焦点滚动歌词 */}
-        <div
-          ref={lyricsContainerRef}
-          onWheel={handleManualWheel}
-          className="lg:col-span-7 h-[42vh] lg:h-[68vh] overflow-y-auto px-4 custom-scrollbar flex flex-col"
-        >
-          {lyricsLoading ? (
-            <div className="m-auto text-sm text-slate-400 animate-pulse">加载歌词中...</div>
-          ) : lyrics.length > 0 ? (
-            <div className="py-[24vh] space-y-5">
-              {lyrics.map((line, idx) => {
-                const isActive = idx === activeLyricIdx;
-                return (
-                  <button
-                    key={`${line.time}-${idx}`}
-                    ref={isActive ? activeLineRef : undefined}
-                    type="button"
-                    onClick={() => requestSeek(line.time)}
-                    className={`block w-full text-left transition-all duration-300 ease-out cursor-pointer rounded-xl px-3 py-1.5 hover:bg-white/[0.04] ${
-                      isActive
-                        ? 'text-2xl sm:text-3xl font-bold text-white scale-[1.02] origin-left drop-shadow-md'
-                        : 'text-lg sm:text-xl font-medium text-slate-400/65 hover:text-slate-200'
-                    }`}
-                  >
-                    {line.text}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="m-auto text-center space-y-3 max-w-md">
-              <div className="w-14 h-14 rounded-2xl bg-white/[0.06] border border-white/[0.1] mx-auto flex items-center justify-center text-slate-400">
-                <Music className="w-7 h-7" />
-              </div>
-              <p className="text-sm font-medium text-slate-300">暂无歌词</p>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* 底部进度百分比微光指示 */}
-      <div className="relative z-10 h-1 w-full bg-white/[0.04]">
-        <div
-          className="h-full bg-gradient-to-r from-purple-500 via-sky-400 to-cyan-300 transition-[width] duration-150"
-          style={{ width: `${progressPct}%` }}
+        <NowPlayingLyricsPanel
+          lyrics={lyrics}
+          lyricsLoading={lyricsLoading}
+          onSeek={requestSeek}
         />
       </div>
+
+      <NowPlayingBottomBeam duration={duration} />
     </div>
   );
 };

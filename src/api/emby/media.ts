@@ -466,3 +466,62 @@ export async function getLibraryGenres(
     return [];
   }
 }
+
+/**
+ * 标记影视条目为已看 / 未看（POST/DELETE /emby/Users/{UserId}/PlayedItems/{ItemId}）
+ */
+export async function setItemPlayedStatus(
+  serverUrl: string,
+  userId: string,
+  itemId: string,
+  played: boolean,
+  accessToken: string
+): Promise<boolean> {
+  const base = normalizeServerUrl(serverUrl);
+  const url = `${base}/emby/Users/${encodeURIComponent(userId)}/PlayedItems/${encodeURIComponent(itemId)}`;
+  const res = await httpClient(url, {
+    method: played ? 'POST' : 'DELETE',
+    headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
+  });
+  if (!res.ok) {
+    throw new Error(`更新观看状态失败: HTTP ${res.status}`);
+  }
+  return true;
+}
+
+/**
+ * 收藏 / 取消收藏条目（POST/DELETE /emby/Users/{UserId}/FavoriteItems/{ItemId}）
+ */
+export async function setItemFavoriteStatus(
+  serverUrl: string,
+  userId: string,
+  itemId: string,
+  isFavorite: boolean,
+  accessToken: string
+): Promise<boolean> {
+  const base = normalizeServerUrl(serverUrl);
+  const url = `${base}/emby/Users/${encodeURIComponent(userId)}/FavoriteItems/${encodeURIComponent(itemId)}`;
+  const res = await httpClient(url, {
+    method: isFavorite ? 'POST' : 'DELETE',
+    headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
+  });
+  if (!res.ok) {
+    throw new Error(`更新收藏状态失败: HTTP ${res.status}`);
+  }
+  return true;
+}
+
+/**
+ * 从「继续观看」中移除进度断点（先标已看再标未看以清空 Emby PlaybackPositionTicks）
+ */
+export async function clearItemResumeProgress(
+  serverUrl: string,
+  userId: string,
+  itemId: string,
+  accessToken: string
+): Promise<boolean> {
+  await setItemPlayedStatus(serverUrl, userId, itemId, true, accessToken);
+  await setItemPlayedStatus(serverUrl, userId, itemId, false, accessToken);
+  return true;
+}
+

@@ -18,6 +18,7 @@ import type {
   VideoAspectPreset,
 } from '../../player/types';
 import type { MkvCuesStatus } from '../../player/playbackStateGuard';
+import type { DanmakuAlignmentSuggestion } from '../../player/danmakuWorkerCore';
 import { OUTRO_TOAST_MS } from '../../player/hooks/useSkipSegmentsController';
 import type { PlayerResumeSuggestion } from '../../services/watchHistoryLedger';
 import type { MpvDanmakuBridge } from './MpvDanmakuBridge';
@@ -118,6 +119,11 @@ export interface PlayerPanelsHostProps {
   danmuToast: string | null;
   durationAlert: string | null;
   setDurationAlert: React.Dispatch<React.SetStateAction<string | null>>;
+  alignmentSuggestion?: DanmakuAlignmentSuggestion | null;
+  onApplyRecommendedDanmakuOffset?: (offset: number, applyToSeries?: boolean) => void;
+  stallSwitchHint?: { visible: boolean; reason: string; switching?: boolean } | null;
+  onSwitchBestBackupLine?: () => void;
+  onDismissStallHint?: () => void;
   outroToast: { totalMs: number } | null;
   outroRemainingMs: number;
   skipNotice: string | null;
@@ -230,6 +236,11 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
   danmuToast,
   durationAlert,
   setDurationAlert,
+  alignmentSuggestion,
+  onApplyRecommendedDanmakuOffset,
+  stallSwitchHint,
+  onSwitchBestBackupLine,
+  onDismissStallHint,
   outroToast,
   outroRemainingMs,
   skipNotice,
@@ -373,14 +384,72 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
         </div>
       )}
 
-      {/* 时长偏差提示 Banner */}
-      {durationAlert && (
-        <div className="fixed top-32 right-6 z-40 max-w-sm bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-amber-600/30 dark:border-amber-400/30 text-[#B45309] dark:text-amber-300 text-xs p-3 rounded-xl flex items-start space-x-2 animate-in fade-in slide-in-from-top-2">
-          <AlertCircle className="w-4 h-4 flex-shrink-0 text-[#B45309] dark:text-amber-400 mt-0.5" />
-          <div className="flex-1 leading-relaxed">{durationAlert}</div>
+      {/* 播放缓冲拥堵：备用线路无感测速择优热切胶囊（高不透明底 + 细描边，兼容 Windows 透明 WebView2） */}
+      {!osdOverlayActive && stallSwitchHint?.visible && onSwitchBestBackupLine && (
+        <div className="fixed top-20 right-6 z-40 max-w-sm bg-[#0B0E17]/95 border border-sky-400/35 text-white text-xs p-3 rounded-xl flex items-start space-x-2.5 animate-in fade-in slide-in-from-top-2">
+          <div className="flex-1 space-y-2">
+            <div className="leading-relaxed text-white/90">{stallSwitchHint.reason}</div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={stallSwitchHint.switching}
+                onClick={onSwitchBestBackupLine}
+                className="px-2.5 py-1 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-slate-950 font-semibold transition cursor-pointer disabled:opacity-60"
+              >
+                {stallSwitchHint.switching ? '测速切线中...' : '测速择优切线'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onDismissStallHint?.()}
+                className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-white/75 hover:text-white transition cursor-pointer"
+              >
+                暂不切换
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 时长偏差提示 Banner（支持智能一键校准） */}
+      {!osdOverlayActive && durationAlert && (
+        <div className="fixed top-32 right-6 z-40 max-w-sm bg-[#0B0E17]/95 border border-amber-400/35 text-amber-200 text-xs p-3 rounded-xl flex items-start space-x-2 animate-in fade-in slide-in-from-top-2">
+          <AlertCircle className="w-4 h-4 flex-shrink-0 text-amber-400 mt-0.5" />
+          <div className="flex-1 space-y-2">
+            <div className="leading-relaxed">{alignmentSuggestion?.reason || durationAlert}</div>
+            {alignmentSuggestion &&
+              !alignmentSuggestion.likelyTailOnly &&
+              alignmentSuggestion.recommendedOffsetSec !== 0 &&
+              onApplyRecommendedDanmakuOffset && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onApplyRecommendedDanmakuOffset(alignmentSuggestion.recommendedOffsetSec, false)
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/40 text-amber-100 font-semibold transition cursor-pointer"
+                  >
+                    一键对齐{' '}
+                    {alignmentSuggestion.recommendedOffsetSec > 0
+                      ? `+${alignmentSuggestion.recommendedOffsetSec}s`
+                      : `${alignmentSuggestion.recommendedOffsetSec}s`}
+                  </button>
+                  {item.SeriesId && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onApplyRecommendedDanmakuOffset(alignmentSuggestion.recommendedOffsetSec, true)
+                      }
+                      className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-white/85 transition cursor-pointer"
+                    >
+                      应用整剧
+                    </button>
+                  )}
+                </div>
+              )}
+          </div>
           <button
             onClick={() => setDurationAlert(null)}
-            className="text-[#6E6E73] hover:text-[#1D1D1F] dark:text-white/55 dark:hover:text-white ml-1 cursor-pointer"
+            className="text-white/55 hover:text-white ml-1 cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>

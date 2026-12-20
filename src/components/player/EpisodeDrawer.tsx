@@ -18,6 +18,7 @@ import {
   getItemFileSize,
 } from '../../api/embyClient';
 import { formatMediaSourceMeta } from '../../player/playbackSessionService';
+import { useVirtualList } from '../../hooks/useVirtualWindow';
 
 interface EpisodeDrawerProps {
   isOpen: boolean;
@@ -64,10 +65,25 @@ export const EpisodeDrawer: React.FC<EpisodeDrawerProps> = ({
 }) => {
   const episodeListRef = useRef<HTMLDivElement | null>(null);
   const activeEpRef = useRef<HTMLButtonElement | null>(null);
+  const shouldVirtualize = episodes.length > 40;
+  const virtualList = useVirtualList({
+    count: episodes.length,
+    itemHeight: 82,
+    overscan: 8,
+    enabled: isOpen && shouldVirtualize,
+    scrollContainerRef: episodeListRef,
+  });
 
   useEffect(() => {
-    if (!isOpen || !episodeListRef.current || !activeEpRef.current) return;
+    if (!isOpen || episodes.length === 0) return;
+    const activeIndex = episodes.findIndex((ep) => ep.Id === currentItemId);
+    if (activeIndex < 0) return;
+
     const timer = window.setTimeout(() => {
+      if (shouldVirtualize) {
+        virtualList.scrollToIndex(activeIndex, 'center', 'smooth');
+        return;
+      }
       const container = episodeListRef.current;
       const target = activeEpRef.current;
       if (!container || !target) return;
@@ -84,9 +100,13 @@ export const EpisodeDrawer: React.FC<EpisodeDrawerProps> = ({
       });
     }, 80);
     return () => window.clearTimeout(timer);
-  }, [isOpen, currentItemId, episodes.length]);
+  }, [isOpen, currentItemId, episodes.length, shouldVirtualize, virtualList.scrollToIndex]);
 
   if (!isOpen) return null;
+
+  const visibleEpisodes = shouldVirtualize
+    ? episodes.slice(virtualList.startIndex, virtualList.endIndex + 1)
+    : episodes;
 
   return (
     <>
@@ -268,8 +288,19 @@ export const EpisodeDrawer: React.FC<EpisodeDrawerProps> = ({
               {episodesLoading ? (
                 <div className="py-10 text-center text-xs text-[#6E6E73] dark:text-white/55">正在同步分集...</div>
               ) : (
-                <div className="space-y-2">
-                  {episodes.map((ep) => {
+                <div
+                  ref={virtualList.anchorRef}
+                  className="space-y-2"
+                  style={
+                    shouldVirtualize
+                      ? {
+                          paddingTop: `${virtualList.paddingTop}px`,
+                          paddingBottom: `${virtualList.paddingBottom}px`,
+                        }
+                      : undefined
+                  }
+                >
+                  {visibleEpisodes.map((ep) => {
                     const isCurrent = ep.Id === currentItemId;
                     const thumb = serverUrl
                       ? resolveEpisodeThumbnailUrl(serverUrl, ep, {

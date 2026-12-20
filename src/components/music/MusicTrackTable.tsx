@@ -11,6 +11,8 @@ import {
 } from '../../api/embyMusicClient';
 import { MusicServerContext, useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 import { MusicEqualizerBars } from './MusicEqualizerBars';
+import { useVirtualList } from '../../hooks/useVirtualWindow';
+import { openMediaContextMenu } from '../common/MediaContextMenu';
 
 interface MusicTrackTableProps {
   tracks: EmbyItem[];
@@ -38,6 +40,13 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
 
   const [popHeartId, setPopHeartId] = useState<string | null>(null);
   const [localFavorites, setLocalFavorites] = useState<Record<string, boolean>>({});
+  const shouldVirtualize = tracks.length > 60;
+  const virtualList = useVirtualList({
+    count: tracks.length,
+    itemHeight: 62,
+    overscan: 10,
+    enabled: shouldVirtualize,
+  });
 
   const handleTrackClick = (index: number, track: EmbyItem) => {
     if (currentTrackId === track.Id) {
@@ -73,9 +82,26 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
     );
   }
 
+  const startOffset = shouldVirtualize ? virtualList.startIndex : 0;
+  const visibleTracks = shouldVirtualize
+    ? tracks.slice(virtualList.startIndex, virtualList.endIndex + 1)
+    : tracks;
+
   return (
-    <div className="w-full space-y-1">
-      {tracks.map((track, idx) => {
+    <div
+      ref={virtualList.anchorRef}
+      className="w-full space-y-1"
+      style={
+        shouldVirtualize
+          ? {
+              paddingTop: `${virtualList.paddingTop}px`,
+              paddingBottom: `${virtualList.paddingBottom}px`,
+            }
+          : undefined
+      }
+    >
+      {visibleTracks.map((track, localIdx) => {
+        const idx = startOffset + localIdx;
         const isCurrent = currentTrackId === track.Id;
         const isFav = localFavorites[track.Id] ?? Boolean(track.UserData?.IsFavorite);
         const durationSec = getTrackDurationSeconds(track);
@@ -87,6 +113,16 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
           <div
             key={`${track.Id}-${idx}`}
             onClick={() => handleTrackClick(idx, track)}
+            onContextMenu={(e) =>
+              openMediaContextMenu(e, {
+                kind: 'music',
+                track,
+                allTracks: tracks,
+                trackIndex: idx,
+                server,
+                onFavoriteChanged,
+              })
+            }
             className={`group flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-150 cursor-pointer border ${
               isCurrent
                 ? 'bg-purple-500/12 border-purple-400/25 text-white'

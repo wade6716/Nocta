@@ -8,6 +8,12 @@ import {
   resolveItemPosterUrl,
   stripImageFormatWebp,
 } from '../../api/embyClient';
+import { useAuthStore } from '../../stores/useAuthStore';
+import {
+  cancelDetailHoverPrefetch,
+  scheduleDetailHoverPrefetch,
+} from '../../services/routePrefetch';
+import { openMediaContextMenu } from '../common/MediaContextMenu';
 
 interface MediaCardProps {
   item: EmbyItem;
@@ -110,9 +116,22 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
       ? String(yearValue)
       : fallbackTypeLabel);
 
+  const handleMouseEnter = () => {
+    const srv = useAuthStore.getState().getCurrentServer();
+    scheduleDetailHoverPrefetch(srv, item);
+  };
+
+  const handleMouseLeave = () => {
+    const srv = useAuthStore.getState().getCurrentServer();
+    cancelDetailHoverPrefetch(srv?.id, item.Id);
+  };
+
   return (
     <div
       onClick={() => onClick(item)}
+      onContextMenu={(e) => openMediaContextMenu(e, { kind: 'video', item, onQuickPlay })}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
       className="group relative flex flex-col cursor-pointer transition-transform duration-150 ease-out hover:-translate-y-0.5 active:scale-[0.98] select-none"
     >
       {/* Poster Image Container */}

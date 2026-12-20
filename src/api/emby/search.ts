@@ -80,11 +80,14 @@ export async function searchMediaItems(
   const encodedTerm = encodeURIComponent(cleanTerm);
   const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
 
+  const signal = params.signal;
+  if (signal?.aborted) return [];
+
   // 1. 如果显式指定了某一个具体的媒体库 (parentId)，直接精准深度查询该库
   if (params.parentId && params.parentId !== 'All') {
     const url = `${base}/emby/Users/${userId}/Items?ParentId=${params.parentId}&SearchTerm=${encodedTerm}&IncludeItemTypes=${includeTypes}&Recursive=true&Limit=${limit}&Fields=${searchFields}`;
     try {
-      const res = await httpClient(url, { method: 'GET', headers });
+      const res = await httpClient(url, { method: 'GET', headers, signal });
       if (res.ok) {
         const data = await res.json();
         const rawItems: EmbyItem[] = (data.Items || []).map((it: EmbyItem) => ({
@@ -97,6 +100,7 @@ export async function searchMediaItems(
         return mergeMediaBySeries(valid, { preferSeries: true });
       }
     } catch (e) {
+      if (signal?.aborted) return [];
       console.warn('[searchMediaItems single view failed]', e);
     }
     return [];
@@ -107,74 +111,95 @@ export async function searchMediaItems(
   if (!views || views.length === 0) {
     views = await getCachedSearchViews(serverUrl, userId, accessToken);
   }
+  if (signal?.aborted) return [];
 
-  const tasks: Promise<{ item: EmbyItem; viewName?: string; viewId?: string }[]>[] = [];
+  type TaggedEntry = { item: EmbyItem; viewName?: string; viewId?: string };
 
   // Task A: 全局用户目录深度递归查询
   const globalUrl = `${base}/emby/Users/${userId}/Items?SearchTerm=${encodedTerm}&IncludeItemTypes=${includeTypes}&Recursive=true&Limit=${limit}&Fields=${searchFields}`;
-  tasks.push(
-    httpClient(globalUrl, { method: 'GET', headers })
-      .then(async (res) => (res.ok ? (await res.json()).Items || [] : []))
-      .then((items: EmbyItem[]) => items.map((it) => ({ item: it })))
-      .catch(() => [])
-  );
+  const globalTask: Promise<TaggedEntry[]> = httpClient(globalUrl, {
+    method: 'GET',
+    headers,
+    signal,
+  })
+    .then(async (res) => (res.ok ? (await res.json()).Items || [] : []))
+    .then((items: EmbyItem[]) => items.map((it) => ({ item: it })))
+    .catch(() => []);
 
-  // Task B: 对每个具体媒体库并发按 ParentId 检索（穿透 Emby 服务器对部分库排除在全局搜索外的限制）
-  for (const view of views) {
-    const viewUrl = `${base}/emby/Users/${userId}/Items?ParentId=${view.Id}&SearchTerm=${encodedTerm}&IncludeItemTypes=${includeTypes}&Recursive=true&Limit=${perViewLimit}&Fields=${searchFields}`;
-    tasks.push(
-      httpClient(viewUrl, { method: 'GET', headers })
-        .then(async (res) => (res.ok ? (await res.json()).Items || [] : []))
-        .then((items: EmbyItem[]) =>
-          items.map((it) => ({ item: it, viewName: view.Name, viewId: view.Id }))
-        )
-        .catch(() => [])
-    );
-  }
+  // Task B: 对每个具体媒体库按并发上限 4 分批穿透检索（穿透被排除出全局搜索的库，同时避免瞬时扇出风暴）
+  const MAX_VIEW_CONCURRENCY = 4;
+  const viewTask: Promise<TaggedEntry[]> = (async () => {
+    if (views.length === 0 || signal?.aborted) return [];
+    const collected: TaggedEntry[] = [];
+    let cursor = 0;
+    const workerCount = Math.min(MAX_VIEW_CONCURRENCY, views.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < views.length && !signal?.aborted) {
+        const view = views[cursor++];
+        if (!view) break;
+        const viewUrl = `${base}/emby/Users/${userId}/Items?ParentId=${view.Id}&SearchTerm=${encodedTerm}&IncludeItemTypes=${includeTypes}&Recursive=true&Limit=${perViewLimit}&Fields=${searchFields}`;
+        try {
+          const res = await httpClient(viewUrl, { method: 'GET', headers, signal });
+          if (!res.ok) continue;
+          const items: EmbyItem[] = (await res.json()).Items || [];
+          for (const it of items) {
+            collected.push({ item: it, viewName: view.Name, viewId: view.Id });
+          }
+        } catch {
+          // ignore individual view failure or abort
+        }
+      }
+    });
+    await Promise.allSettled(workers);
+    return collected;
+  })();
 
   // Task C: 查询 Emby 专门为快速模糊匹配设计的 /Search/Hints
   const hintsUrl = `${base}/emby/Search/Hints?SearchTerm=${encodedTerm}&UserId=${userId}&IncludeItemTypes=${includeTypes}&Limit=${limit}`;
-  tasks.push(
-    httpClient(hintsUrl, { method: 'GET', headers })
-      .then(async (res) => {
-        if (!res.ok) return [];
-        const data = await res.json();
-        const hints = data.SearchHints || [];
-        return hints.map((h: any) => {
-          const hintImageTags: EmbyItem['ImageTags'] | undefined =
-            h.PrimaryImageTag || h.ThumbImageTag
-              ? {
-                  ...(h.PrimaryImageTag ? { Primary: h.PrimaryImageTag } : {}),
-                  ...(h.ThumbImageTag ? { Thumb: h.ThumbImageTag } : {}),
-                }
-              : undefined;
-          const rawHintId = h.Id ?? h.ItemId;
-          return {
-            item: {
-              Id: rawHintId !== undefined && rawHintId !== null ? String(rawHintId) : '',
-              Name: h.Name,
-              Type: h.Type,
-              MediaType: h.MediaType,
-              ProductionYear: h.ProductionYear,
-              RunTimeTicks: h.RunTimeTicks,
-              PrimaryImageAspectRatio:
-                h.PrimaryImageAspectRatio || (h.Type === 'Episode' ? 1.77 : 0.67),
-              ImageTags: hintImageTags,
-              BackdropImageTags: h.BackdropImageTag ? [h.BackdropImageTag] : undefined,
-              SeriesId:
-                h.SeriesId !== undefined && h.SeriesId !== null ? String(h.SeriesId) : undefined,
-              SeriesName: h.Series,
-              IndexNumber: h.IndexNumber,
-              ParentIndexNumber: h.ParentIndexNumber,
-            } as EmbyItem,
-          };
-        });
-      })
-      .catch(() => [])
-  );
+  const hintsTask: Promise<TaggedEntry[]> = httpClient(hintsUrl, {
+    method: 'GET',
+    headers,
+    signal,
+  })
+    .then(async (res) => {
+      if (!res.ok) return [];
+      const data = await res.json();
+      const hints = data.SearchHints || [];
+      return hints.map((h: any) => {
+        const hintImageTags: EmbyItem['ImageTags'] | undefined =
+          h.PrimaryImageTag || h.ThumbImageTag
+            ? {
+                ...(h.PrimaryImageTag ? { Primary: h.PrimaryImageTag } : {}),
+                ...(h.ThumbImageTag ? { Thumb: h.ThumbImageTag } : {}),
+              }
+            : undefined;
+        const rawHintId = h.Id ?? h.ItemId;
+        return {
+          item: {
+            Id: rawHintId !== undefined && rawHintId !== null ? String(rawHintId) : '',
+            Name: h.Name,
+            Type: h.Type,
+            MediaType: h.MediaType,
+            ProductionYear: h.ProductionYear,
+            RunTimeTicks: h.RunTimeTicks,
+            PrimaryImageAspectRatio:
+              h.PrimaryImageAspectRatio || (h.Type === 'Episode' ? 1.77 : 0.67),
+            ImageTags: hintImageTags,
+            BackdropImageTags: h.BackdropImageTag ? [h.BackdropImageTag] : undefined,
+            SeriesId:
+              h.SeriesId !== undefined && h.SeriesId !== null ? String(h.SeriesId) : undefined,
+            SeriesName: h.Series,
+            IndexNumber: h.IndexNumber,
+            ParentIndexNumber: h.ParentIndexNumber,
+          } as EmbyItem,
+        };
+      });
+    })
+    .catch(() => []);
 
   // 并发等待全部来源完成
-  const settledResults = await Promise.allSettled(tasks);
+  const settledResults = await Promise.allSettled([globalTask, viewTask, hintsTask]);
+  if (signal?.aborted) return [];
 
   // 合并与按字符串 Id 去重
   const itemMap = new Map<string, EmbyItem>();
@@ -292,11 +317,12 @@ export async function searchFederatedMediaItems(
     filterType?: SearchFilterType;
     limitPerServer?: number;
     timeoutMs?: number;
+    signal?: AbortSignal;
     onServerResult?: (payload: { stat: FederatedSearchStats; items: EmbyItem[] }) => void;
   }
 ): Promise<FederatedSearchResponse> {
   const cleanTerm = params.keyword.trim();
-  if (!cleanTerm || targets.length === 0) {
+  if (!cleanTerm || targets.length === 0 || params.signal?.aborted) {
     return { items: [], stats: [] };
   }
 
@@ -306,19 +332,35 @@ export async function searchFederatedMediaItems(
 
   const tasks = targets.map(async (target) => {
     const startTime = performance.now();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort();
+    if (params.signal) {
+      if (params.signal.aborted) {
+        controller.abort();
+      } else {
+        params.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
     try {
-      const items = await Promise.race([
-        searchMediaItems(target.url, target.userId, target.accessToken, {
-          keyword: cleanTerm,
-          filterType: params.filterType,
-          views: target.views,
-          limit: params.limitPerServer || 60,
-        }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('请求超时')), timeoutMs);
-        }),
-      ]);
+      const items = await searchMediaItems(target.url, target.userId, target.accessToken, {
+        keyword: cleanTerm,
+        filterType: params.filterType,
+        views: target.views,
+        limit: params.limitPerServer || 60,
+        signal: controller.signal,
+      });
+      if (params.signal?.aborted) {
+        return null;
+      }
+      if (timedOut) {
+        throw new Error('请求超时');
+      }
       const durationMs = Math.round(performance.now() - startTime);
 
       const enriched = items.map((it) => ({
@@ -339,6 +381,9 @@ export async function searchFederatedMediaItems(
 
       return { stat, items: enriched };
     } catch (err: any) {
+      if (params.signal?.aborted) {
+        return null;
+      }
       const durationMs = Math.round(performance.now() - startTime);
       console.warn(`[searchFederatedMediaItems] Server ${target.name} (${target.id}) error:`, err);
       const stat: FederatedSearchStats = {
@@ -347,14 +392,15 @@ export async function searchFederatedMediaItems(
         ok: false,
         count: 0,
         durationMs,
-        error: err?.message || '连接失败或超时',
+        error: timedOut ? '请求超时' : err?.message || '连接失败或超时',
       };
       params.onServerResult?.({ stat, items: [] as EmbyItem[] });
 
       return { stat, items: [] as EmbyItem[] };
     } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
+      clearTimeout(timer);
+      if (params.signal) {
+        params.signal.removeEventListener('abort', onExternalAbort);
       }
     }
   });
@@ -362,7 +408,7 @@ export async function searchFederatedMediaItems(
   const settled = await Promise.allSettled(tasks);
 
   for (const s of settled) {
-    if (s.status === 'fulfilled') {
+    if (s.status === 'fulfilled' && s.value) {
       stats.push(s.value.stat);
       allResults.push(...s.value.items);
     }

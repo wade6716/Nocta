@@ -36,6 +36,9 @@ export interface UseOsdCommandRouterOptions {
   handleFrameStep: (dir: 'forward' | 'backward') => void;
   handleToggleDanmakuWithHud: () => void;
   handleAdjustDanmakuOffset: (delta: number) => void;
+  handleApplyRecommendedDanmakuOffset: (offset: number, applyToSeries?: boolean) => void;
+  handleSwitchBestBackupLine: () => void;
+  handleDismissStallHint: () => void;
   handleAdjustSubDelay: (delta: number) => void;
   handleToggleFullscreen: () => void;
   handleToggleWindowMode: () => void;
@@ -126,6 +129,9 @@ export function useOsdCommandRouter(opts: UseOsdCommandRouterOptions) {
         break;
       case 'danmaku-offset-delta':
         opts.handleAdjustDanmakuOffset(cmd.delta);
+        break;
+      case 'apply-recommended-danmaku-offset':
+        opts.handleApplyRecommendedDanmakuOffset(cmd.offset, cmd.applyToSeries);
         break;
       case 'sub-delay-delta':
         opts.handleAdjustSubDelay(cmd.delta);
@@ -253,6 +259,12 @@ export function useOsdCommandRouter(opts: UseOsdCommandRouterOptions) {
         break;
       case 'reload-stream':
         opts.handleHotReloadStreamWithProxy(opts.proxyOverride);
+        break;
+      case 'switch-best-backup-line':
+        opts.handleSwitchBestBackupLine();
+        break;
+      case 'dismiss-stall-hint':
+        opts.handleDismissStallHint();
         break;
       case 'toggle-bottom-align':
         if (opts.layoutKey) {

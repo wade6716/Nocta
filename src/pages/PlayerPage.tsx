@@ -1,12 +1,22 @@
 import React, { useEffect, useReducer, useRef, useState, useCallback, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getServerLibraryProxyConfig, useAuthStore } from '../stores/useAuthStore';
-import { resolveServerPlaybackProxyOptions } from '../utils/serverLines';
+import {
+  getServerAllLines,
+  getServerLibraryProxyConfig,
+  hasBackupLines,
+  useAuthStore,
+} from '../stores/useAuthStore';
+import {
+  resolveLineProxyPolicy,
+  resolveServerPlaybackProxyOptions,
+} from '../utils/serverLines';
 import { usePlayerStore } from '../stores/usePlayerStore';
 import { usePlaybackTimeStore } from '../stores/usePlaybackTimeStore';
 import { useDanmuStore } from '../stores/useDanmuStore';
 import { useEmbyHostsStore } from '../stores/useEmbyHostsStore';
 import { useThemeStore } from '../stores/useThemeStore';
+import { useMediaStore } from '../stores/useMediaStore';
+import { clearAllPageCaches } from '../services/pageCache';
 import { extractHostFromUrl } from '../services/embyHostCollector';
 import {
   EmbyChapter,
@@ -20,6 +30,7 @@ import {
   resolveItemBackdropUrl,
   buildEmbyStreamHeaders,
   resolveEmbyUserAgent,
+  testServerConnection,
 } from '../api/embyClient';
 import { resolveMpvProxyDetailed } from '../player/MpvPlayerEngine';
 import {
@@ -426,6 +437,8 @@ export const PlayerPage: React.FC = () => {
     savedOffset,
     formattedComments,
     danmakuHeatmap,
+    danmakuPeakPhrases,
+    alignmentSuggestion,
     triggerDanmakuLoad,
     handleCommentsLoaded,
   } = useDanmakuSession({
@@ -2400,6 +2413,227 @@ export const PlayerPage: React.FC = () => {
     ]
   );
 
+  // 智能弹幕时长偏差一键对齐（支持仅本集或整剧同步）
+  const handleApplyRecommendedDanmakuOffset = useCallback(
+    (offset: number, applyToSeries = false) => {
+      if (!item) return;
+      const quantized = Math.round(offset * 2) / 2;
+      bridge.offset = quantized;
+      setItemOffset(item.Id, quantized);
+      if (applyToSeries && item.SeriesId) {
+        usePlayerStore.getState().setSeriesOffset(item.SeriesId, quantized);
+      }
+      setDurationAlert(null);
+      const sign = quantized > 0 ? '+' : '';
+      showMiniHud({
+        icon: 'danmaku',
+        label: applyToSeries ? '已对齐整剧弹幕' : '已对齐弹幕时间轴',
+        subLabel: `${sign}${quantized}s`,
+      });
+    },
+    [item, bridge, setItemOffset, setDurationAlert, showMiniHud]
+  );
+
+  // 播放中缓冲卡顿监测：若当前服配有多条备用线路，在连续卡顿或单次长缓冲时提供无感测速择优热切
+  const [stallSwitchHint, setStallSwitchHint] = useState<{
+    visible: boolean;
+    reason: string;
+    switching?: boolean;
+  } | null>(null);
+  const stallHintDismissedKeyRef = useRef<string | null>(null);
+  const bufferStallTimesRef = useRef<number[]>([]);
+  const stallSwitchInProgressRef = useRef(false);
+
+  useEffect(() => {
+    bufferStallTimesRef.current = [];
+    setStallSwitchHint(null);
+  }, [item?.Id, currentServer?.id, currentServer?.activeLineId]);
+
+  useEffect(() => {
+    if (!currentServer || !hasBackupLines(currentServer)) {
+      setStallSwitchHint(null);
+      return;
+    }
+    const dismissKey = `${item?.Id || ''}::${currentServer.id}::${
+      currentServer.activeLineId || 'primary'
+    }`;
+    if (stallHintDismissedKeyRef.current === dismissKey) return;
+    if (!hasFirstFrame || paused || isLoadingVideo || videoError) return;
+    if (!isBuffering) return;
+
+    const now = Date.now();
+    const recent = bufferStallTimesRef.current.filter((t) => now - t <= 35_000);
+    recent.push(now);
+    bufferStallTimesRef.current = recent;
+
+    if (recent.length >= 3) {
+      setStallSwitchHint({
+        visible: true,
+        reason: '当前线路连续缓冲拥堵，可测速择优热切备用线路（保留播放进度）',
+      });
+      return;
+    }
+
+    const longStallTimer = window.setTimeout(() => {
+      if (isBufferingRef.current && !pausedRef.current && hasFirstFrameRef.current) {
+        setStallSwitchHint({
+          visible: true,
+          reason: '当前线路缓冲缓慢，可测速择优热切备用线路（保留播放进度）',
+        });
+      }
+    }, 6500);
+
+    return () => window.clearTimeout(longStallTimer);
+  }, [
+    isBuffering,
+    hasFirstFrame,
+    paused,
+    isLoadingVideo,
+    videoError,
+    item?.Id,
+    currentServer?.id,
+    currentServer?.activeLineId,
+  ]);
+
+  const handleDismissStallHint = useCallback(() => {
+    if (currentServer) {
+      stallHintDismissedKeyRef.current = `${item?.Id || ''}::${currentServer.id}::${
+        currentServer.activeLineId || 'primary'
+      }`;
+    }
+    setStallSwitchHint(null);
+  }, [item?.Id, currentServer]);
+
+  const handleSwitchBestBackupLine = useCallback(async () => {
+    if (stallSwitchInProgressRef.current) return;
+    const authState = useAuthStore.getState();
+    const server = authState.getCurrentServer();
+    if (!server || !item || !mediaSource) return;
+
+    const allLines = getServerAllLines(server);
+    const activeId = server.activeLineId || allLines[0]?.id;
+    const candidates = allLines.filter((l) => l.id !== activeId && l.url);
+    if (candidates.length === 0) {
+      setStallSwitchHint(null);
+      return;
+    }
+
+    stallSwitchInProgressRef.current = true;
+    const expectedItemId = item.Id;
+    setStallSwitchHint((prev) => ({
+      visible: true,
+      reason: prev?.reason || '正在探测备用线路连通性与延迟...',
+      switching: true,
+    }));
+
+    try {
+      const probeResults = await Promise.all(
+        candidates.map(async (line) => {
+          const started = performance.now();
+          try {
+            const lineProxy = resolveLineProxyPolicy(
+              line.proxyMode,
+              server,
+              authState.globalProxyConfig,
+              'library'
+            );
+            await Promise.race([
+              testServerConnection(line.url, {
+                proxy: lineProxy.proxyConfig,
+                userAgent: server.userAgent,
+              }),
+              new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error('timeout')), 4000)
+              ),
+            ]);
+            return { line, ok: true, latencyMs: Math.round(performance.now() - started) };
+          } catch {
+            return { line, ok: false, latencyMs: Number.POSITIVE_INFINITY };
+          }
+        })
+      );
+
+      if (!isMountedRef.current || usePlayerStore.getState().item?.Id !== expectedItemId) {
+        return;
+      }
+
+      const healthy = probeResults
+        .filter((r) => r.ok)
+        .sort((a, b) => a.latencyMs - b.latencyMs);
+      const best = healthy[0];
+
+      if (!best) {
+        setStallSwitchHint({
+          visible: true,
+          reason: '所有备用线路均暂不可达，已保持当前线路播放',
+          switching: false,
+        });
+        showMiniHud({
+          icon: 'info',
+          label: '备用线路暂不可用',
+          subLabel: '已保留当前播放线路',
+        });
+        return;
+      }
+
+      authState.switchServerLine(server.id, best.line.id);
+      useMediaStore.getState().clearMediaCache();
+      clearAllPageCaches();
+
+      const liveSec =
+        lastValidTimeRef.current ||
+        engineRef.current?.currentTime ||
+        usePlaybackTimeStore.getState().currentTime ||
+        0;
+
+      const nextUrl = buildStreamUrlForEngine(
+        best.line.url,
+        item.Id,
+        mediaSource,
+        playSessionId || '',
+        server.accessToken,
+        engineType
+      );
+
+      diagReqIdRef.current += 1;
+      relayFallbackAttemptedRef.current = false;
+      altCandidateFallbackAttemptedRef.current = false;
+      sliceAttemptedRef.current = false;
+      stopActiveRelay();
+      releaseActivePreload();
+      setDiagnosticReport(null);
+      setStallNotice(null);
+      setStallReport(null);
+      bufferStallTimesRef.current = [];
+      setStallSwitchHint(null);
+
+      initialTimeRef.current = liveSec;
+      hasInitialSeekedRef.current = liveSec <= 0;
+      upstreamStreamUrlRef.current = nextUrl;
+      beginLoadState();
+      syncBridgePlaybackState();
+      setCurrentStreamUrl(nextUrl);
+
+      showMiniHud({
+        icon: 'info',
+        label: `已热切至「${best.line.name}」`,
+        subLabel: `延迟 ${best.latencyMs}ms · 保留 ${formatTime(liveSec)}`,
+      });
+    } finally {
+      stallSwitchInProgressRef.current = false;
+    }
+  }, [
+    item,
+    mediaSource,
+    playSessionId,
+    engineType,
+    beginLoadState,
+    stopActiveRelay,
+    releaseActivePreload,
+    syncBridgePlaybackState,
+    showMiniHud,
+  ]);
+
   const handleToggleFullscreen = async () => {
     if (isTauriEnvironment()) {
       try {
@@ -2549,6 +2783,7 @@ export const PlayerPage: React.FC = () => {
         proxyInfo,
         chapters,
         danmakuHeatmap,
+        danmakuPeakPhrases,
         showHeatmap: danmakuSettings.showHeatmap,
         showRemainingTime: playerPreferences.showRemainingTime,
         abLoopA,
@@ -2621,6 +2856,8 @@ export const PlayerPage: React.FC = () => {
         sourceDuration,
         danmuToast,
         durationAlert,
+        alignmentSuggestion,
+        stallSwitchHint,
         resolvedTheme,
         storeSnapshot: {
           revision: storeRevisionRef.current,
@@ -2664,6 +2901,8 @@ export const PlayerPage: React.FC = () => {
     playerPreferences.seekStepSeconds,
     danmuToast ?? '',
     durationAlert ?? '',
+    alignmentSuggestion?.recommendedOffsetSec ?? '',
+    stallSwitchHint?.visible ? (stallSwitchHint.switching ? 'sw' : 'vis') : '',
     autoNextCountdown ?? '',
     showSkipIntro,
     abLoopA ?? '',
@@ -2723,6 +2962,9 @@ export const PlayerPage: React.FC = () => {
     handleFrameStep,
     handleToggleDanmakuWithHud,
     handleAdjustDanmakuOffset,
+    handleApplyRecommendedDanmakuOffset,
+    handleSwitchBestBackupLine,
+    handleDismissStallHint,
     handleAdjustSubDelay,
     handleToggleFullscreen,
     handleToggleWindowMode,
@@ -2992,6 +3234,7 @@ export const PlayerPage: React.FC = () => {
         proxyInfo={proxyInfo}
         chapters={chapters}
         danmakuHeatmap={danmakuHeatmap}
+        danmakuPeakPhrases={danmakuPeakPhrases}
         showHeatmap={danmakuSettings.showHeatmap}
         abLoopA={abLoopA}
         abLoopB={abLoopB}
@@ -3121,6 +3364,11 @@ export const PlayerPage: React.FC = () => {
         danmuToast={danmuToast}
         durationAlert={durationAlert}
         setDurationAlert={setDurationAlert}
+        alignmentSuggestion={alignmentSuggestion}
+        onApplyRecommendedDanmakuOffset={handleApplyRecommendedDanmakuOffset}
+        stallSwitchHint={stallSwitchHint}
+        onSwitchBestBackupLine={handleSwitchBestBackupLine}
+        onDismissStallHint={handleDismissStallHint}
         outroToast={outroToast}
         outroRemainingMs={outroRemainingMs}
         skipNotice={skipNotice}

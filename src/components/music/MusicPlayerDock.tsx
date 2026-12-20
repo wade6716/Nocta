@@ -17,6 +17,7 @@ import {
   Mic2,
 } from 'lucide-react';
 import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
+import { useMusicTimeStore } from '../../stores/useMusicTimeStore';
 import {
   formatMusicDuration,
   formatTrackArtists,
@@ -25,13 +26,91 @@ import {
 } from '../../api/embyMusicClient';
 import { MusicEqualizerBars } from './MusicEqualizerBars';
 
+/** 局部订阅高频 currentTime，防止底栏整树每秒重渲染 4~5 次 */
+const MusicDockProgressBar: React.FC<{
+  duration: number;
+  onSeek: (seconds: number) => void;
+}> = React.memo(({ duration, onSeek }) => {
+  const currentTime = useMusicTimeStore((s) => s.currentTime);
+  const [draggingPercent, setDraggingPercent] = useState<number | null>(null);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
+
+  const progressPercent =
+    draggingPercent !== null
+      ? draggingPercent
+      : duration > 0
+      ? Math.min(100, Math.max(0, (currentTime / duration) * 100))
+      : 0;
+
+  const computePercentFromPointer = (clientX: number) => {
+    const el = progressBarRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.min(100, Math.max(0, ((clientX - rect.left) / rect.width) * 100));
+  };
+
+  const handleProgressPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (duration <= 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingPercent(computePercentFromPointer(e.clientX));
+  };
+
+  const handleProgressPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingPercent === null) return;
+    setDraggingPercent(computePercentFromPointer(e.clientX));
+  };
+
+  const handleProgressPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingPercent === null) return;
+    const pct = computePercentFromPointer(e.clientX);
+    setDraggingPercent(null);
+    if (duration > 0) {
+      onSeek((pct / 100) * duration);
+    }
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <div
+      ref={progressBarRef}
+      onPointerDown={handleProgressPointerDown}
+      onPointerMove={handleProgressPointerMove}
+      onPointerUp={handleProgressPointerUp}
+      className="group absolute -top-[3px] left-0 right-0 h-2.5 cursor-pointer flex items-center"
+      title="拖拽调整播放进度"
+    >
+      <div className="w-full h-[2.5px] group-hover:h-[4px] bg-white/[0.08] transition-all relative overflow-visible">
+        <div
+          className="h-full bg-gradient-to-r from-purple-400 via-sky-400 to-cyan-300 relative transition-[width] duration-75"
+          style={{ width: `${progressPercent}%` }}
+        >
+          <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-3 h-3 rounded-full bg-white shadow-md shadow-purple-500/50 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-all" />
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const MusicDockTimeReadout: React.FC<{ duration: number }> = React.memo(({ duration }) => {
+  const currentTime = useMusicTimeStore((s) => s.currentTime);
+  return (
+    <span className="hidden sm:inline-block text-[11px] font-mono text-slate-400 tabular-nums min-w-[82px] text-center">
+      {formatMusicDuration(currentTime)} / {formatMusicDuration(duration)}
+    </span>
+  );
+});
+
 export const MusicPlayerDock: React.FC = () => {
   const currentTrack = useMusicPlayerStore((s) => s.currentTrack);
   const sourceServer = useMusicPlayerStore((s) => s.sourceServer);
-  const queue = useMusicPlayerStore((s) => s.queue);
+  const queueLength = useMusicPlayerStore((s) => s.queue.length);
   const isPlaying = useMusicPlayerStore((s) => s.isPlaying);
   const isLoading = useMusicPlayerStore((s) => s.isLoading);
-  const currentTime = useMusicPlayerStore((s) => s.currentTime);
   const duration = useMusicPlayerStore((s) => s.duration);
   const volume = useMusicPlayerStore((s) => s.volume);
   const muted = useMusicPlayerStore((s) => s.muted);
@@ -51,8 +130,6 @@ export const MusicPlayerDock: React.FC = () => {
   const updateTrackFavorite = useMusicPlayerStore((s) => s.updateTrackFavorite);
 
   const [popHeart, setPopHeart] = useState(false);
-  const [draggingPercent, setDraggingPercent] = useState<number | null>(null);
-  const progressBarRef = useRef<HTMLDivElement | null>(null);
 
   if (!currentTrack) return null;
 
@@ -60,12 +137,6 @@ export const MusicPlayerDock: React.FC = () => {
     ? resolveMusicCoverUrl(sourceServer.url, currentTrack, { maxWidth: 160, quality: 85 })
     : '';
   const isFav = Boolean(currentTrack.UserData?.IsFavorite);
-  const progressPercent =
-    draggingPercent !== null
-      ? draggingPercent
-      : duration > 0
-      ? Math.min(100, Math.max(0, (currentTime / duration) * 100))
-      : 0;
 
   const handleToggleFav = async () => {
     if (!sourceServer) return;
@@ -88,40 +159,6 @@ export const MusicPlayerDock: React.FC = () => {
     }
   };
 
-  const computePercentFromPointer = (clientX: number) => {
-    const el = progressBarRef.current;
-    if (!el) return 0;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return 0;
-    return Math.min(100, Math.max(0, ((clientX - rect.left) / rect.width) * 100));
-  };
-
-  const handleProgressPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (duration <= 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const pct = computePercentFromPointer(e.clientX);
-    setDraggingPercent(pct);
-  };
-
-  const handleProgressPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (draggingPercent === null) return;
-    setDraggingPercent(computePercentFromPointer(e.clientX));
-  };
-
-  const handleProgressPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (draggingPercent === null) return;
-    const pct = computePercentFromPointer(e.clientX);
-    setDraggingPercent(null);
-    if (duration > 0) {
-      requestSeek((pct / 100) * duration);
-    }
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
-  };
-
   const playModeMeta = {
     loop: { icon: Repeat, label: '列表循环' },
     shuffle: { icon: Shuffle, label: '随机播放' },
@@ -132,24 +169,7 @@ export const MusicPlayerDock: React.FC = () => {
 
   return (
     <div className="relative h-[76px] flex-shrink-0 w-full glass-dock px-4 flex items-center justify-between gap-4 z-30 select-none">
-      {/* 顶部微光可拖拽进度条 */}
-      <div
-        ref={progressBarRef}
-        onPointerDown={handleProgressPointerDown}
-        onPointerMove={handleProgressPointerMove}
-        onPointerUp={handleProgressPointerUp}
-        className="group absolute -top-[3px] left-0 right-0 h-2.5 cursor-pointer flex items-center"
-        title="拖拽调整播放进度"
-      >
-        <div className="w-full h-[2.5px] group-hover:h-[4px] bg-white/[0.08] transition-all relative overflow-visible">
-          <div
-            className="h-full bg-gradient-to-r from-purple-400 via-sky-400 to-cyan-300 relative transition-[width] duration-75"
-            style={{ width: `${progressPercent}%` }}
-          >
-            <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-3 h-3 rounded-full bg-white shadow-md shadow-purple-500/50 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-all" />
-          </div>
-        </div>
-      </div>
+      <MusicDockProgressBar duration={duration} onSeek={requestSeek} />
 
       {/* 左侧：封面、歌名、歌手、音质与红心 */}
       <div className="flex items-center gap-3 min-w-0 w-[30%] max-w-[360px]">
@@ -254,9 +274,7 @@ export const MusicPlayerDock: React.FC = () => {
             <SkipForward className="w-4 h-4 fill-current" />
           </button>
 
-          <span className="hidden sm:inline-block text-[11px] font-mono text-slate-400 tabular-nums min-w-[82px] text-center">
-            {formatMusicDuration(currentTime)} / {formatMusicDuration(duration)}
-          </span>
+          <MusicDockTimeReadout duration={duration} />
         </div>
       </div>
 
@@ -283,7 +301,7 @@ export const MusicPlayerDock: React.FC = () => {
           title="播放队列"
         >
           <ListMusic className="w-3.5 h-3.5" />
-          <span className="font-mono text-[11px] tabular-nums">{queue.length}</span>
+          <span className="font-mono text-[11px] tabular-nums">{queueLength}</span>
         </button>
 
         <div className="hidden md:flex items-center gap-1.5 pl-1">

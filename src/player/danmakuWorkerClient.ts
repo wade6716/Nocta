@@ -1,5 +1,6 @@
 import type { FormattedDanmakuItem, RawDanmuComment } from '../api/danmuClient';
 import {
+  compileBlockedWords,
   computeDanmakuHeatmapAndPeaks,
   DanmakuPeakPhrase,
   DanmakuTransformOptions,
@@ -58,6 +59,11 @@ function getOrCreateWorker(): Worker | null {
     };
     worker.onerror = (err) => {
       workerUnavailable = true;
+      try {
+        worker.terminate();
+      } catch {
+        // ignore
+      }
       sharedWorker = null;
       for (const p of pendingResolvers.values()) {
         p.reject(err);
@@ -73,7 +79,10 @@ function getOrCreateWorker(): Worker | null {
 }
 
 function runSyncFallback(params: RunDanmakuWorkerParams): RunDanmakuWorkerResult {
-  const formattedComments = transformDanmakuCommentsFast(params.rawComments, params.options);
+  const formattedComments = transformDanmakuCommentsFast(params.rawComments, {
+    ...params.options,
+    blockedWords: compileBlockedWords(params.options.blockedWords),
+  });
   if (params.computeHeatmap && params.durationSeconds && params.durationSeconds > 0) {
     const { heatmap, peakPhrases } = computeDanmakuHeatmapAndPeaks(
       params.rawComments,

@@ -54,6 +54,32 @@ function parseDanmuPPrefix(p: string): { time: number; rawType: number; decimalC
 }
 
 /**
+ * 将字符串屏蔽词列表（支持 /regex/ 语法）编译为字符串或 RegExp 数组
+ */
+export function compileBlockedWords(words?: Array<string | RegExp>): Array<string | RegExp> {
+  if (!words || words.length === 0) return [];
+  const out: Array<string | RegExp> = [];
+  for (const w of words) {
+    if (w instanceof RegExp) {
+      out.push(w);
+      continue;
+    }
+    const trimmed = typeof w === 'string' ? w.trim() : '';
+    if (!trimmed) continue;
+    if (trimmed.startsWith('/') && trimmed.endsWith('/') && trimmed.length > 2) {
+      try {
+        out.push(new RegExp(trimmed.slice(1, -1), 'i'));
+        continue;
+      } catch {
+        // invalid regex falls back to plain string
+      }
+    }
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
  * 高性能弹幕转换器（带 Style 享元池共享引用，大幅降低万级弹幕内存占用与 GC 暂停）
  */
 export function transformDanmakuCommentsFast(
@@ -69,7 +95,7 @@ export function transformDanmakuCommentsFast(
     blockTop = false,
     blockBottom = false,
     blockColor = false,
-    colorMode = 'vibrant',
+    colorMode,
     blockedWords = [],
     mergeDuplicates = true,
   } = options;
@@ -97,7 +123,7 @@ export function transformDanmakuCommentsFast(
   }
 
   const candidates: ParsedCandidate[] = [];
-  const effectiveColorMode = colorMode || (blockColor ? 'blocked' : 'vibrant');
+  const effectiveColorMode = colorMode ?? (blockColor ? 'blocked' : 'vibrant');
 
   for (let i = 0; i < rawComments.length; i++) {
     const item = rawComments[i];

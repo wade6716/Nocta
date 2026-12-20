@@ -15,8 +15,11 @@ import {
   reportPlaybackProgress,
   reportPlaybackStart,
   reportPlaybackStopped,
+  resolveEmbyUserAgent,
 } from '../api/embyClient';
 import { isTauriEnvironment } from '../api/http';
+import { resolveServerPlaybackProxyOptions } from '../utils/serverLines';
+import { resolveMpvProxyDetailed } from '../player/MpvPlayerEngine';
 
 interface MediaControlEventPayload {
   action: 'play' | 'pause' | 'toggle' | 'stop' | 'next' | 'previous';
@@ -105,23 +108,46 @@ export const MusicAudioController: React.FC = () => {
 
   /**
    * 在 Tauri 环境下把音频流 URL 经 Rust 本地 `/audio/<token>` 代理包装，
-   * 使 `<audio>` 完整遵循单服线路代理策略、SOCKS5H 远端 DNS、自定义 UA 与自签 TLS 容忍。
+   * 使 `<audio>` 完整遵循单服线路播放代理策略（含 directPlayback）、SOCKS5H、自定义 UA 与自签 TLS 容忍。
    */
   const resolvePlayableAudioUrl = async (
     rawUrl: string,
-    srv: { url: string; userId: string; accessToken: string }
+    srv: { id?: string; url: string; userId: string; accessToken: string }
   ): Promise<string> => {
     if (!isTauri || !rawUrl || !/^https?:\/\//i.test(rawUrl)) {
       return rawUrl;
     }
     try {
-      const headers = buildEmbyStreamHeaders(srv.userId, srv.accessToken, {
+      const authState = useAuthStore.getState();
+      const fullServer = srv.id
+        ? authState.servers.find((s) => s.id === srv.id)
+        : authState.servers.find((s) => s.url === srv.url);
+      const effectiveUa = resolveEmbyUserAgent(fullServer?.userAgent, srv.url);
+      const streamHeaders = buildEmbyStreamHeaders(srv.userId, srv.accessToken, {
+        userAgent: fullServer?.userAgent,
         serverUrl: srv.url,
       });
+
+      const resolvedProxy = fullServer
+        ? await resolveMpvProxyDetailed(
+            rawUrl,
+            'follow',
+            resolveServerPlaybackProxyOptions(fullServer, authState.globalProxyConfig)
+          )
+        : null;
+      const proxyUrl = resolvedProxy
+        ? (resolvedProxy.rustProxy ?? resolvedProxy.effectiveProxy) || null
+        : null;
+      const direct = resolvedProxy ? proxyUrl === null : false;
+
       const registered = await streamCommands.registerAudioProxy({
         url: rawUrl,
-        proxyUrl: null,
-        headers,
+        proxyUrl,
+        direct,
+        headers: {
+          'User-Agent': effectiveUa,
+          ...streamHeaders,
+        },
       });
       return registered.localUrl;
     } catch (err) {
@@ -137,13 +163,23 @@ export const MusicAudioController: React.FC = () => {
     }
   }, [isVideoPlayerRoute]);
 
-  // 2. 同步音量与静音状态
+  // 2. 同步音量与静音状态（若正在 Crossfade，保留渐入渐出动画并同步双槽静音态，避免中断淡出导致双声道重影）
   useEffect(() => {
-    stopActiveFade();
-    const audio = getActiveAudio();
-    if (!audio) return;
-    audio.volume = muted ? 0 : volume;
-    audio.muted = muted;
+    const active = getActiveAudio();
+    const inactive = getInactiveAudio();
+    if (fadeRafRef.current !== null) {
+      if (active) active.muted = muted;
+      if (inactive) inactive.muted = muted;
+      return;
+    }
+    if (active) {
+      active.volume = muted ? 0 : volume;
+      active.muted = muted;
+    }
+    if (inactive && !inactive.paused) {
+      inactive.pause();
+      inactive.removeAttribute('src');
+    }
   }, [volume, muted]);
 
   // 3. 响应进度拖拽 Seek 请求
@@ -180,6 +216,7 @@ export const MusicAudioController: React.FC = () => {
     stopActiveFade();
 
     const prevAudio = getActiveAudio();
+    const prevInactive = getInactiveAudio();
     const prevReport = activeReportRef.current;
     if (prevReport && prevAudio) {
       const lastSec = Number.isFinite(prevAudio.currentTime) ? prevAudio.currentTime : 0;
@@ -216,15 +253,21 @@ export const MusicAudioController: React.FC = () => {
     let nextAudio: HTMLAudioElement | null;
     let fadingOutAudio: HTMLAudioElement | null = null;
 
-    if (shouldCrossfade && getInactiveAudio()) {
+    if (shouldCrossfade && prevInactive) {
+      // 立即清空即将复用的槽位，避免在异步解析代理 URL 期间旧曲触发 onTimeUpdate / onEnded 劫持新曲
+      prevInactive.pause();
+      prevInactive.removeAttribute('src');
       fadingOutAudio = prevAudio;
       activeSlotRef.current = activeSlotRef.current === 'A' ? 'B' : 'A';
-      nextAudio = getActiveAudio();
+      nextAudio = prevInactive;
     } else {
-      const other = getInactiveAudio();
-      if (other) {
-        other.pause();
-        other.removeAttribute('src');
+      if (prevInactive) {
+        prevInactive.pause();
+        prevInactive.removeAttribute('src');
+      }
+      if (prevAudio) {
+        prevAudio.pause();
+        prevAudio.removeAttribute('src');
       }
       nextAudio = prevAudio;
     }
@@ -270,7 +313,16 @@ export const MusicAudioController: React.FC = () => {
         if (seq !== loadSeqRef.current) return;
         const t = Math.min(1, (now - startedAt) / CROSSFADE_DURATION_MS);
         const latest = useMusicPlayerStore.getState();
+        if (!latest.isPlaying) {
+          fadeRafRef.current = null;
+          incoming.pause();
+          outgoing.pause();
+          outgoing.removeAttribute('src');
+          return;
+        }
         const dstVol = latest.muted ? 0 : latest.volume;
+        incoming.muted = latest.muted;
+        outgoing.muted = latest.muted;
         incoming.volume = Math.max(0, Math.min(1, dstVol * t));
         outgoing.volume = Math.max(0, Math.min(1, startVolOut * (1 - t)));
         if (t < 1) {
@@ -297,11 +349,24 @@ export const MusicAudioController: React.FC = () => {
         nextAudio
           .play()
           .then(() => {
-            if (seq !== loadSeqRef.current) return;
-            if (shouldCrossfade && fadingOutAudio) {
+            const afterPlayState = useMusicPlayerStore.getState();
+            if (seq !== loadSeqRef.current || !afterPlayState.isPlaying) {
+              nextAudio.pause();
+              if (fadingOutAudio) {
+                fadingOutAudio.pause();
+                fadingOutAudio.removeAttribute('src');
+              }
+              return;
+            }
+            if (shouldCrossfade && fadingOutAudio && !fadingOutAudio.paused) {
               startCrossfadeRamp(nextAudio, fadingOutAudio);
             } else {
-              nextAudio.volume = latestState.muted ? 0 : latestState.volume;
+              nextAudio.muted = afterPlayState.muted;
+              nextAudio.volume = afterPlayState.muted ? 0 : afterPlayState.volume;
+              if (fadingOutAudio) {
+                fadingOutAudio.pause();
+                fadingOutAudio.removeAttribute('src');
+              }
             }
           })
           .catch((err) => {
@@ -323,6 +388,9 @@ export const MusicAudioController: React.FC = () => {
           },
           sourceServer.accessToken
         ).catch(() => {});
+      } else if (fadingOutAudio) {
+        fadingOutAudio.pause();
+        fadingOutAudio.removeAttribute('src');
       }
     })();
   }, [currentTrack?.Id, sourceServer?.id]);
@@ -616,15 +684,30 @@ export const MusicAudioController: React.FC = () => {
           const seqSnapshot = loadSeqRef.current;
           void resolvePlayableAudioUrl(rawNext, sourceServer).then((url) => {
             if (seqSnapshot !== loadSeqRef.current || !isActiveSlot()) return;
+            stopActiveFade();
+            const other = getInactiveAudio();
+            if (other) {
+              other.pause();
+              other.removeAttribute('src');
+            }
+            const st = useMusicPlayerStore.getState();
+            audio.muted = st.muted;
+            audio.volume = st.muted ? 0 : st.volume;
             audio.src = url;
             audio.load();
-            if (useMusicPlayerStore.getState().isPlaying) {
+            if (st.isPlaying) {
               audio.play().catch(() => {});
             }
           });
           return;
         }
 
+        stopActiveFade();
+        const other = getInactiveAudio();
+        if (other) {
+          other.pause();
+          other.removeAttribute('src');
+        }
         const store = useMusicPlayerStore.getState();
         store.setLoading(false);
         store.setPlaying(false);

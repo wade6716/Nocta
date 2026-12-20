@@ -247,10 +247,6 @@ export const OsdOverlayPage: React.FC = () => {
       bridge.onMpvSpeedChange(tick.playbackRate);
     });
 
-    const unlistenComments = listen<OsdCommentsPayload>(OSD_OVERLAY_COMMENTS_EVENT, (event) => {
-      setComments(event.payload);
-    });
-
     const unlistenRawComments = listen<OsdRawCommentsPayload>(
       OSD_OVERLAY_RAW_COMMENTS_EVENT,
       (event) => {
@@ -263,7 +259,6 @@ export const OsdOverlayPage: React.FC = () => {
     return () => {
       unlistenSync.then((unlisten) => unlisten());
       unlistenTick.then((unlisten) => unlisten());
-      unlistenComments.then((unlisten) => unlisten());
       unlistenRawComments.then((unlisten) => unlisten());
     };
   }, []);
@@ -296,6 +291,9 @@ export const OsdOverlayPage: React.FC = () => {
         setComments(res.formattedComments);
       }
     });
+    return () => {
+      overlayTransformSeqRef.current += 1;
+    };
   }, [
     rawComments,
     danmakuSettings.fontSize,

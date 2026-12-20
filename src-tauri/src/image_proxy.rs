@@ -22,7 +22,7 @@ const UNTAGGED_MEM_TTL: Duration = Duration::from_secs(300);
 const MAX_DISK_CACHE_BYTES: u64 = 500 * 1024 * 1024;
 const DISK_CACHE_EVICT_TARGET_BYTES: u64 = 400 * 1024 * 1024;
 const DISK_CACHE_PRUNE_INTERVAL_WRITES: u64 = 32;
-const DISK_MAGIC: &[u8; 4] = b"NIMG";
+const DISK_MAGIC: &[u8; 4] = b"NMG2";
 
 #[derive(Clone)]
 struct CachedImage {
@@ -228,30 +228,44 @@ fn has_immutable_image_tag(target_url: &str) -> bool {
         .any(|(k, v)| k.eq_ignore_ascii_case("tag") && !v.trim().is_empty())
 }
 
+fn is_cacheable_image_content_type(content_type: &str) -> bool {
+    let lower = content_type.trim().to_ascii_lowercase();
+    if lower.starts_with("text/html") || lower.starts_with("application/xhtml") {
+        return false;
+    }
+    true
+}
+
 fn encode_disk_cache_blob(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
     let ct_bytes = content_type.as_bytes();
-    if ct_bytes.len() > u16::MAX as usize {
+    if ct_bytes.len() > u16::MAX as usize || body.len() > u32::MAX as usize {
         return None;
     }
-    let mut buf = Vec::with_capacity(4 + 2 + ct_bytes.len() + body.len());
+    let mut buf = Vec::with_capacity(4 + 2 + 4 + ct_bytes.len() + body.len());
     buf.extend_from_slice(DISK_MAGIC);
     buf.extend_from_slice(&(ct_bytes.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
     buf.extend_from_slice(ct_bytes);
     buf.extend_from_slice(body);
     Some(buf)
 }
 
 fn decode_disk_cache_blob(raw: &[u8]) -> Option<(String, Vec<u8>)> {
-    if raw.len() < 6 || &raw[0..4] != DISK_MAGIC {
+    if raw.len() < 10 || &raw[0..4] != DISK_MAGIC {
         return None;
     }
     let ct_len = u16::from_le_bytes([raw[4], raw[5]]) as usize;
-    let body_offset = 6 + ct_len;
-    if raw.len() <= body_offset {
+    let body_len = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]) as usize;
+    let body_offset = 10usize.checked_add(ct_len)?;
+    let expected_total = body_offset.checked_add(body_len)?;
+    if body_len == 0 || raw.len() != expected_total {
         return None;
     }
-    let ct = std::str::from_utf8(&raw[6..body_offset]).ok()?.to_string();
-    Some((ct, raw[body_offset..].to_vec()))
+    let ct = std::str::from_utf8(&raw[10..body_offset]).ok()?.to_string();
+    if !is_cacheable_image_content_type(&ct) {
+        return None;
+    }
+    Some((ct, raw[body_offset..expected_total].to_vec()))
 }
 
 fn disk_cache_file_path(dir: &Path, key_hex: &str) -> PathBuf {
@@ -265,15 +279,21 @@ fn read_disk_cache_sync(dir: &Path, key_hex: &str) -> Option<(String, Vec<u8>)> 
 }
 
 fn write_disk_cache_sync(dir: &Path, key_hex: &str, content_type: &str, body: &[u8]) {
+    if !is_cacheable_image_content_type(content_type) {
+        return;
+    }
     let Some(blob) = encode_disk_cache_blob(content_type, body) else {
         return;
     };
     let final_path = disk_cache_file_path(dir, key_hex);
-    let tmp_path = dir.join(format!("{key_hex}.{}.tmp", std::process::id()));
+    let seq = DISK_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{key_hex}.{}.{seq}.tmp", std::process::id()));
     if std::fs::write(&tmp_path, &blob).is_ok() {
         if std::fs::rename(&tmp_path, &final_path).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
         }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 
@@ -286,7 +306,22 @@ fn prune_disk_cache_sync(dir: &Path, max_bytes: u64, target_bytes: u64) {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("nimg") {
+        let ext = path.extension().and_then(|e| e.to_str());
+        if ext == Some("tmp") {
+            if let Ok(meta) = entry.metadata() {
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .map(|d| d > Duration::from_secs(300))
+                    .unwrap_or(true);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            continue;
+        }
+        if ext != Some("nimg") {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -316,7 +351,18 @@ fn prune_disk_cache_sync(dir: &Path, max_bytes: u64, target_bytes: u64) {
     }
 }
 
+struct PruneRunningGuard;
+
+impl Drop for PruneRunningGuard {
+    fn drop(&mut self) {
+        DISK_PRUNE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn schedule_disk_write_and_prune(key_hex: String, content_type: String, body: Arc<Vec<u8>>) {
+    if !is_cacheable_image_content_type(&content_type) {
+        return;
+    }
     let Some(dir) = current_disk_cache_dir() else {
         return;
     };
@@ -328,8 +374,8 @@ fn schedule_disk_write_and_prune(key_hex: String, content_type: String, body: Ar
         if should_prune
             && !DISK_PRUNE_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel)
         {
+            let _guard = PruneRunningGuard;
             prune_disk_cache_sync(&dir, MAX_DISK_CACHE_BYTES, DISK_CACHE_EVICT_TARGET_BYTES);
-            DISK_PRUNE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
         }
     });
 }

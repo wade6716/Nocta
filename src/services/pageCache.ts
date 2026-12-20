@@ -102,6 +102,11 @@ export const musicBrowseCache = new MemoryLruCache<MusicBrowseCacheData>(24, 3 *
 export const musicDetailCache = new MemoryLruCache<MusicDetailCacheData>(30, 3 * 60 * 1000);
 
 const extraCacheClearHooks = new Set<() => void>();
+let pageCacheClearEpoch = 0;
+
+export function getPageCacheClearEpoch(): number {
+  return pageCacheClearEpoch;
+}
 
 export function registerPageCacheClearHook(fn: () => void): () => void {
   extraCacheClearHooks.add(fn);
@@ -111,6 +116,7 @@ export function registerPageCacheClearHook(fn: () => void): () => void {
 }
 
 export function clearAllPageCaches(): void {
+  pageCacheClearEpoch += 1;
   detailPageCache.clear();
   libraryPageCache.clear();
   musicHomeCache.clear();

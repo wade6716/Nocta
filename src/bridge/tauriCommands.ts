@@ -122,6 +122,7 @@ export interface StreamTransferStatsDto {
 export interface RegisterAudioProxyRequestDto {
   url: string;
   proxyUrl?: string | null;
+  direct?: boolean;
   headers?: Record<string, string>;
 }
 

@@ -22,7 +22,7 @@ import {
 } from '../api/embyClient';
 import { MediaCard } from '../components/media/MediaCard';
 import { PosterGridSkeleton } from '../components/common/Skeletons';
-import { buildServerScopedKey, libraryPageCache } from '../services/pageCache';
+import { buildServerScopedKey, getPageCacheClearEpoch, libraryPageCache } from '../services/pageCache';
 import { findNearestScrollParent, useVirtualPosterGrid } from '../hooks/useVirtualWindow';
 
 type WatchStatusFilter = 'all' | 'unplayed' | 'played' | 'favorite';
@@ -102,6 +102,7 @@ export const LibraryPage: React.FC = () => {
   useEffect(() => {
     const scrollParent = findNearestScrollParent(rootRef.current);
     if (!scrollParent) return;
+    const mountEpoch = getPageCacheClearEpoch();
     const onScroll = () => {
       liveScrollTopRef.current = scrollParent.scrollTop;
     };
@@ -109,7 +110,7 @@ export const LibraryPage: React.FC = () => {
     return () => {
       scrollParent.removeEventListener('scroll', onScroll);
       const key = activeCacheKeyRef.current;
-      if (key && itemsRef.current.length > 0) {
+      if (key && itemsRef.current.length > 0 && getPageCacheClearEpoch() === mountEpoch) {
         libraryPageCache.set(key, {
           items: itemsRef.current,
           totalCount: totalCountRef.current,
@@ -246,6 +247,10 @@ export const LibraryPage: React.FC = () => {
 
       const years = selectedYear ? [Number(selectedYear)] : undefined;
 
+      const staleCachedLen = !append ? libraryPageCache.get(cacheKey)?.data.items.length ?? 0 : 0;
+      const firstLimit =
+        !append && staleCachedLen > PAGE_SIZE ? Math.min(staleCachedLen, 240) : PAGE_SIZE;
+
       try {
         const res = await getLibraryItems(
           currentServer.url,
@@ -254,7 +259,7 @@ export const LibraryPage: React.FC = () => {
           currentServer.accessToken,
           {
             startIndex,
-            limit: PAGE_SIZE,
+            limit: firstLimit,
             sortBy: sortCfg.sortBy,
             sortOrder: sortCfg.sortOrder,
             genres: selectedGenre ? [selectedGenre] : undefined,

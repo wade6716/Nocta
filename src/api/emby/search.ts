@@ -342,19 +342,24 @@ export async function searchFederatedMediaItems(
         params.signal.addEventListener('abort', onExternalAbort, { once: true });
       }
     }
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const items = await searchMediaItems(target.url, target.userId, target.accessToken, {
-        keyword: cleanTerm,
-        filterType: params.filterType,
-        views: target.views,
-        limit: params.limitPerServer || 60,
-        signal: controller.signal,
-      });
+      const items = await Promise.race([
+        searchMediaItems(target.url, target.userId, target.accessToken, {
+          keyword: cleanTerm,
+          filterType: params.filterType,
+          views: target.views,
+          limit: params.limitPerServer || 60,
+          signal: controller.signal,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(new Error('请求超时'));
+          }, timeoutMs);
+        }),
+      ]);
       if (params.signal?.aborted) {
         return null;
       }

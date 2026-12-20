@@ -338,6 +338,12 @@ export const MediaContextMenuHost: React.FC = () => {
             label="前往所属专辑"
             onClick={() => {
               setMenu(null);
+              const auth = useAuthStore.getState();
+              if (server.id && auth.currentServerId !== server.id) {
+                auth.setCurrentServer(server.id);
+                useMediaStore.getState().clearMediaCache();
+                clearAllPageCaches();
+              }
               navigate(`/music/album/${track.AlbumId}`);
             }}
           />

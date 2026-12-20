@@ -866,16 +866,40 @@ pub async fn register_audio_proxy(
         return Err(format!("禁止代理非 HTTP/HTTPS 音频协议: {scheme}"));
     }
 
-    let policy = crate::proxy::resolve_runtime_proxy_policy(&request.url);
-    let effective_proxy = request
-        .proxy_url
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or(policy.proxy_url.as_deref());
+    let has_explicit_ua = request
+        .headers
+        .as_ref()
+        .map(|h| {
+            h.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("user-agent") && !v.trim().is_empty())
+        })
+        .unwrap_or(false);
+
+    let policy = if !request.direct || !has_explicit_ua {
+        Some(crate::proxy::resolve_runtime_proxy_policy(&request.url))
+    } else {
+        None
+    };
+
+    let effective_proxy = if request.direct {
+        None
+    } else {
+        request
+            .proxy_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| policy.as_ref().and_then(|p| p.proxy_url.as_deref()))
+    };
 
     let (parsed_ua, header_map) = parse_request_headers(request.headers);
-    let final_ua = if parsed_ua == super::dto::DEFAULT_USER_AGENT && !policy.user_agent.trim().is_empty() {
-        policy.user_agent
+    let final_ua = if has_explicit_ua {
+        parsed_ua
+    } else if let Some(pol_ua) = policy
+        .as_ref()
+        .map(|p| p.user_agent.trim())
+        .filter(|u| !u.is_empty())
+    {
+        pol_ua.to_string()
     } else {
         parsed_ua
     };

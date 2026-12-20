@@ -89,6 +89,8 @@ pub struct StreamTransferStatsDto {
 pub struct RegisterAudioProxyRequest {
     pub url: String,
     pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub direct: bool,
     pub headers: Option<HashMap<String, String>>,
 }
 

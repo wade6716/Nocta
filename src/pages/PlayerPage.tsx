@@ -2556,6 +2556,13 @@ export const PlayerPage: React.FC = () => {
       if (!isMountedRef.current || usePlayerStore.getState().item?.Id !== expectedItemId) {
         return;
       }
+      {
+        const liveSrv = useAuthStore.getState().getCurrentServer();
+        const liveActive = liveSrv?.activeLineId || (liveSrv ? getServerAllLines(liveSrv)[0]?.id : undefined);
+        if (!liveSrv || liveSrv.id !== server.id || liveActive !== activeId) {
+          return;
+        }
+      }
 
       const healthy = probeResults
         .filter((r) => r.ok)
@@ -2607,12 +2614,17 @@ export const PlayerPage: React.FC = () => {
       bufferStallTimesRef.current = [];
       setStallSwitchHint(null);
 
+      preserveInitialTimeOnceRef.current = true;
       initialTimeRef.current = liveSec;
       hasInitialSeekedRef.current = liveSec <= 0;
       upstreamStreamUrlRef.current = nextUrl;
       beginLoadState();
       syncBridgePlaybackState();
-      setCurrentStreamUrl(nextUrl);
+      if (nextUrl === currentStreamUrlRef.current) {
+        setReloadToken((t) => t + 1);
+      } else {
+        setCurrentStreamUrl(nextUrl);
+      }
 
       showMiniHud({
         icon: 'info',

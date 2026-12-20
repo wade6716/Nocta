@@ -2,6 +2,13 @@
 
 本文件记录 **Nocta · 诺塔** 各正式版本与里程碑的主要功能变更，并在发版时由 [generate-release-notes.mjs](scripts/generate-release-notes.mjs) 自动同步至 GitHub Release 说明与客户端内「检查更新」弹窗。
 
+## [v0.3.31] - 2026-12-20
+
+### 🐛 问题修复
+- **修复 macOS Release 链接失败（`___isPlatformVersionAtLeast` 未定义符号）并补齐全平台发布包**：将 `mpv_embed_macos.m` 中连续圆角曲线设置由 `@available(macOS 10.15, *)` 改为运行时 Selector + KVC 检测，彻底消除 Rust `thin LTO` + `-nodefaultlibs` 下 macOS Apple Silicon (`arm64`) 与 Intel (`x86_64`) 的链接错误，完整发布含 `v0.3.28` ~ `v0.3.30` 全部新特性与 `danmu_api` Protocol v2.1 升级的全平台正式安装包。
+
+---
+
 ## [v0.3.30] - 2026-12-20
 
 ### 🚀 新功能与协议升级

@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "nocta"
-version = "0.3.30"
+version = "0.3.31"
 dependencies = [
  "cc",
  "libc",

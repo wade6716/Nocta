@@ -176,9 +176,16 @@ static void apply_layer_corner_mask(CALayer *layer, CGFloat radius, BOOL setBlac
     if (layer.masksToBounds != shouldMask) {
         layer.masksToBounds = shouldMask;
     }
-    if (@available(macOS 10.15, *)) {
-        if (![layer.cornerCurve isEqualToString:kCACornerCurveContinuous]) {
-            layer.cornerCurve = kCACornerCurveContinuous;
+    // 使用运行时 selector + KVC 设置连续圆角曲线（@"continuous" 等价于 kCACornerCurveContinuous），
+    // 避免 @available(...) 被 Apple Clang 降级为 ___isPlatformVersionAtLeast，
+    // 导致 Rust release thin-LTO (-nodefaultlibs) 在 macOS arm64/x86_64 链接失败。
+    if ([layer respondsToSelector:@selector(cornerCurve)] &&
+        [layer respondsToSelector:@selector(setCornerCurve:)]) {
+        NSString *continuousCurve = @"continuous";
+        id currentCurve = [layer valueForKey:@"cornerCurve"];
+        if (![currentCurve isKindOfClass:[NSString class]] ||
+            ![(NSString *)currentCurve isEqualToString:continuousCurve]) {
+            [layer setValue:continuousCurve forKey:@"cornerCurve"];
         }
     }
     if (setBlackBg) {

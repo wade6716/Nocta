@@ -1,6 +1,11 @@
-import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
+import {
+  createDebouncedStorageWriter,
+  readStorageRaw,
+  writeStorageRaw,
+} from '../utils/storageAdapter';
 import { create } from 'zustand';
 import { EmbyItem } from '../api/embyClient';
+import { useMusicTimeStore } from './useMusicTimeStore';
 
 export type ActiveSpace = 'video' | 'music';
 export type MusicPlayMode = 'sequence' | 'loop' | 'single' | 'shuffle';
@@ -20,9 +25,57 @@ interface PersistedMusicPrefs {
   muted: boolean;
   playMode: MusicPlayMode;
   nowPlayingVisualMode: NowPlayingVisualMode;
+  crossfadeEnabled: boolean;
+}
+
+interface PersistedQueueSnapshot {
+  serverId: string;
+  currentIndex: number;
+  savedTime: number;
+  queue: EmbyItem[];
 }
 
 const PREFS_STORAGE_KEY = 'nocta_music_prefs_v1';
+const QUEUE_STORAGE_KEY = 'nocta_music_queue_v1';
+const MAX_PERSISTED_QUEUE_ITEMS = 150;
+
+const queueWriter = createDebouncedStorageWriter<PersistedQueueSnapshot | null>(
+  QUEUE_STORAGE_KEY,
+  1200,
+  (snap) => JSON.stringify(snap)
+);
+
+function compactTrackForPersistence(track: EmbyItem): EmbyItem {
+  return {
+    Id: track.Id,
+    Name: track.Name,
+    Type: track.Type,
+    MediaType: track.MediaType,
+    RunTimeTicks: track.RunTimeTicks,
+    IndexNumber: track.IndexNumber,
+    Album: track.Album,
+    AlbumId: track.AlbumId,
+    AlbumArtist: track.AlbumArtist,
+    AlbumArtists: track.AlbumArtists,
+    Artists: track.Artists,
+    ArtistItems: track.ArtistItems,
+    AlbumPrimaryImageTag: track.AlbumPrimaryImageTag,
+    ImageTags: track.ImageTags,
+    BackdropImageTags: track.BackdropImageTags?.slice(0, 1),
+    Container: track.Container,
+    Bitrate: track.Bitrate,
+    UserData: track.UserData ? { IsFavorite: Boolean(track.UserData.IsFavorite) } : undefined,
+    MediaSources: track.MediaSources?.slice(0, 1).map((ms) => ({
+      Id: ms.Id,
+      Name: ms.Name,
+      Path: ms.Path,
+      Container: ms.Container,
+      Size: ms.Size,
+      Bitrate: ms.Bitrate,
+      MediaStreams: ms.MediaStreams?.filter((s) => s.Type === 'Audio').slice(0, 1),
+    })),
+  };
+}
 
 function loadPrefs(): PersistedMusicPrefs {
   try {
@@ -40,6 +93,7 @@ function loadPrefs(): PersistedMusicPrefs {
           ? parsed.playMode
           : 'loop',
         nowPlayingVisualMode: parsed.nowPlayingVisualMode === 'vinyl' ? 'vinyl' : 'cover',
+        crossfadeEnabled: parsed.crossfadeEnabled !== false,
       };
     }
   } catch {
@@ -51,6 +105,7 @@ function loadPrefs(): PersistedMusicPrefs {
     muted: false,
     playMode: 'loop',
     nowPlayingVisualMode: 'cover',
+    crossfadeEnabled: true,
   };
 }
 
@@ -62,6 +117,40 @@ function savePrefs(prefs: PersistedMusicPrefs) {
   }
 }
 
+function readPersistedQueueSnapshot(): PersistedQueueSnapshot | null {
+  try {
+    const raw = readStorageRaw(QUEUE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      typeof parsed.serverId !== 'string' ||
+      !Array.isArray(parsed.queue) ||
+      parsed.queue.length === 0
+    ) {
+      return null;
+    }
+    const validQueue = parsed.queue.filter((t: any) => t && typeof t.Id === 'string');
+    if (validQueue.length === 0) return null;
+    const idx =
+      typeof parsed.currentIndex === 'number'
+        ? Math.max(0, Math.min(Math.floor(parsed.currentIndex), validQueue.length - 1))
+        : 0;
+    const savedTime =
+      typeof parsed.savedTime === 'number' && Number.isFinite(parsed.savedTime) && parsed.savedTime >= 0
+        ? parsed.savedTime
+        : 0;
+    return {
+      serverId: parsed.serverId,
+      currentIndex: idx,
+      savedTime,
+      queue: validQueue,
+    };
+  } catch {
+    return null;
+  }
+}
+
 interface MusicPlayerState {
   activeSpace: ActiveSpace;
   queue: EmbyItem[];
@@ -70,19 +159,23 @@ interface MusicPlayerState {
   sourceServer: MusicServerContext | null;
   isPlaying: boolean;
   isLoading: boolean;
-  currentTime: number;
   duration: number;
-  buffered: number;
   volume: number;
   muted: boolean;
   playMode: MusicPlayMode;
+  crossfadeEnabled: boolean;
   error: string | null;
   isNowPlayingOpen: boolean;
   isQueueOpen: boolean;
   nowPlayingVisualMode: NowPlayingVisualMode;
   seekRequest: { time: number; seq: number } | null;
+  pendingResumeTime: number | null;
+  hydratedFromStorage: boolean;
 
   setActiveSpace: (space: ActiveSpace) => void;
+  hydratePersistedQueue: (servers: MusicServerContext[]) => void;
+  persistQueueSnapshot: (savedTime?: number) => void;
+  consumePendingResumeTime: () => number | null;
   playTracks: (tracks: EmbyItem[], startIndex: number, server: MusicServerContext) => void;
   appendToQueue: (tracks: EmbyItem[], server: MusicServerContext) => void;
   insertPlayNext: (track: EmbyItem, server: MusicServerContext) => void;
@@ -103,6 +196,7 @@ interface MusicPlayerState {
   setVolume: (volume: number) => void;
   toggleMute: () => void;
   cyclePlayMode: () => void;
+  toggleCrossfade: () => void;
   setNowPlayingOpen: (open: boolean) => void;
   setQueueOpen: (open: boolean) => void;
   setNowPlayingVisualMode: (mode: NowPlayingVisualMode) => void;
@@ -119,6 +213,43 @@ function persistFromState(s: MusicPlayerState) {
     muted: s.muted,
     playMode: s.playMode,
     nowPlayingVisualMode: s.nowPlayingVisualMode,
+    crossfadeEnabled: s.crossfadeEnabled,
+  });
+}
+
+function scheduleQueueSnapshot(
+  queue: EmbyItem[],
+  currentIndex: number,
+  sourceServer: MusicServerContext | null,
+  savedTime?: number
+) {
+  if (!sourceServer || queue.length === 0 || currentIndex < 0) {
+    queueWriter.schedule(null);
+    return;
+  }
+  // 截取以当前曲目为窗口的最多 150 首，防止超长歌单撑爆 localStorage
+  let sliceStart = 0;
+  if (queue.length > MAX_PERSISTED_QUEUE_ITEMS) {
+    sliceStart = Math.max(
+      0,
+      Math.min(
+        currentIndex - Math.floor(MAX_PERSISTED_QUEUE_ITEMS / 3),
+        queue.length - MAX_PERSISTED_QUEUE_ITEMS
+      )
+    );
+  }
+  const sliced = queue
+    .slice(sliceStart, sliceStart + MAX_PERSISTED_QUEUE_ITEMS)
+    .map(compactTrackForPersistence);
+  const adjustedIdx = Math.max(0, Math.min(currentIndex - sliceStart, sliced.length - 1));
+  queueWriter.schedule({
+    serverId: sourceServer.id,
+    currentIndex: adjustedIdx,
+    savedTime:
+      savedTime !== undefined
+        ? Math.max(0, Math.floor(savedTime))
+        : Math.max(0, Math.floor(useMusicTimeStore.getState().currentTime)),
+    queue: sliced,
   });
 }
 
@@ -130,17 +261,18 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
   sourceServer: null,
   isPlaying: false,
   isLoading: false,
-  currentTime: 0,
   duration: 0,
-  buffered: 0,
   volume: initialPrefs.volume,
   muted: initialPrefs.muted,
   playMode: initialPrefs.playMode,
+  crossfadeEnabled: initialPrefs.crossfadeEnabled,
   error: null,
   isNowPlayingOpen: false,
   isQueueOpen: false,
   nowPlayingVisualMode: initialPrefs.nowPlayingVisualMode,
   seekRequest: null,
+  pendingResumeTime: null,
+  hydratedFromStorage: false,
 
   setActiveSpace: (activeSpace) =>
     set((s) => {
@@ -149,10 +281,54 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
       return { activeSpace };
     }),
 
+  hydratePersistedQueue: (servers) => {
+    const state = get();
+    if (state.hydratedFromStorage || state.queue.length > 0 || servers.length === 0) return;
+    const snap = readPersistedQueueSnapshot();
+    if (!snap) {
+      set({ hydratedFromStorage: true });
+      return;
+    }
+    const matchedServer = servers.find((s) => s.id === snap.serverId);
+    if (!matchedServer) {
+      set({ hydratedFromStorage: true });
+      return;
+    }
+    const track = snap.queue[snap.currentIndex];
+    const dur = track?.RunTimeTicks ? track.RunTimeTicks / 10_000_000 : 0;
+    const clampedSaved = dur > 0 ? Math.min(snap.savedTime, Math.max(0, dur - 2)) : snap.savedTime;
+    useMusicTimeStore.getState().resetTime(clampedSaved);
+    set({
+      queue: snap.queue,
+      currentIndex: snap.currentIndex,
+      currentTrack: track,
+      sourceServer: matchedServer,
+      isPlaying: false,
+      isLoading: false,
+      duration: dur,
+      pendingResumeTime: clampedSaved > 1 ? clampedSaved : null,
+      hydratedFromStorage: true,
+    });
+  },
+
+  persistQueueSnapshot: (savedTime) => {
+    const s = get();
+    scheduleQueueSnapshot(s.queue, s.currentIndex, s.sourceServer, savedTime);
+  },
+
+  consumePendingResumeTime: () => {
+    const t = get().pendingResumeTime;
+    if (t !== null) {
+      set({ pendingResumeTime: null });
+    }
+    return t;
+  },
+
   playTracks: (tracks, startIndex, server) => {
     const validTracks = tracks.filter((t) => t && t.Id);
     if (validTracks.length === 0) return;
     const clampedIdx = Math.max(0, Math.min(startIndex, validTracks.length - 1));
+    useMusicTimeStore.getState().resetTime(0);
     set({
       queue: validTracks,
       currentIndex: clampedIdx,
@@ -160,13 +336,14 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
       sourceServer: server,
       isPlaying: true,
       isLoading: true,
-      currentTime: 0,
       duration: validTracks[clampedIdx].RunTimeTicks
         ? validTracks[clampedIdx].RunTimeTicks / 10_000_000
         : 0,
-      buffered: 0,
       error: null,
+      pendingResumeTime: null,
+      hydratedFromStorage: true,
     });
+    scheduleQueueSnapshot(validTracks, clampedIdx, server, 0);
   },
 
   appendToQueue: (tracks, server) => {
@@ -180,7 +357,9 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
     const existingIds = new Set(state.queue.map((t) => t.Id));
     const additions = valid.filter((t) => !existingIds.has(t.Id));
     if (additions.length === 0) return;
-    set({ queue: [...state.queue, ...additions] });
+    const nextQueue = [...state.queue, ...additions];
+    set({ queue: nextQueue });
+    scheduleQueueSnapshot(nextQueue, state.currentIndex, state.sourceServer || server);
   },
 
   insertPlayNext: (track, server) => {
@@ -195,10 +374,12 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
     const currIdx = filtered.findIndex((t) => t.Id === state.currentTrack?.Id);
     const insertAt = currIdx >= 0 ? currIdx + 1 : 0;
     filtered.splice(insertAt, 0, track);
+    const nextIndex = currIdx >= 0 ? currIdx : 0;
     set({
       queue: filtered,
-      currentIndex: currIdx >= 0 ? currIdx : 0,
+      currentIndex: nextIndex,
     });
+    scheduleQueueSnapshot(filtered, nextIndex, state.sourceServer || server);
   },
 
   removeFromQueue: (index) => {
@@ -208,55 +389,62 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
     nextQueue.splice(index, 1);
 
     if (nextQueue.length === 0) {
+      useMusicTimeStore.getState().resetTime(0);
       set({
         queue: [],
         currentIndex: -1,
         currentTrack: null,
         isPlaying: false,
         isLoading: false,
-        currentTime: 0,
         duration: 0,
-        buffered: 0,
         isNowPlayingOpen: false,
+        pendingResumeTime: null,
       });
+      scheduleQueueSnapshot([], -1, null, 0);
       return;
     }
 
     if (index === state.currentIndex) {
       const nextIdx = Math.min(index, nextQueue.length - 1);
+      useMusicTimeStore.getState().resetTime(0);
       set({
         queue: nextQueue,
         currentIndex: nextIdx,
         currentTrack: nextQueue[nextIdx],
-        currentTime: 0,
-        buffered: 0,
         isLoading: true,
         error: null,
+        pendingResumeTime: null,
       });
+      scheduleQueueSnapshot(nextQueue, nextIdx, state.sourceServer, 0);
     } else if (index < state.currentIndex) {
+      const nextIdx = state.currentIndex - 1;
       set({
         queue: nextQueue,
-        currentIndex: state.currentIndex - 1,
+        currentIndex: nextIdx,
       });
+      scheduleQueueSnapshot(nextQueue, nextIdx, state.sourceServer);
     } else {
       set({ queue: nextQueue });
+      scheduleQueueSnapshot(nextQueue, state.currentIndex, state.sourceServer);
     }
   },
 
-  clearQueue: () =>
+  clearQueue: () => {
+    useMusicTimeStore.getState().resetTime(0);
     set({
       queue: [],
       currentIndex: -1,
       currentTrack: null,
       isPlaying: false,
       isLoading: false,
-      currentTime: 0,
       duration: 0,
-      buffered: 0,
       error: null,
       isNowPlayingOpen: false,
       isQueueOpen: false,
-    }),
+      pendingResumeTime: null,
+    });
+    scheduleQueueSnapshot([], -1, null, 0);
+  },
 
   togglePlay: () => {
     const state = get();
@@ -278,8 +466,8 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
 
     if (autoEnded && playMode === 'single') {
       seekSeqCounter += 1;
+      useMusicTimeStore.getState().setCurrentTime(0);
       set({
-        currentTime: 0,
         seekRequest: { time: 0, seq: seekSeqCounter },
         isPlaying: true,
       });
@@ -293,34 +481,37 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
       } while (nextIndex === currentIndex);
     } else if (nextIndex >= queue.length) {
       if (autoEnded && playMode === 'sequence') {
-        set({ isPlaying: false, currentTime: 0 });
+        useMusicTimeStore.getState().setCurrentTime(0);
+        set({ isPlaying: false });
         return;
       }
       nextIndex = 0;
     }
 
     const nextTrack = queue[nextIndex];
+    useMusicTimeStore.getState().resetTime(0);
     set({
       currentIndex: nextIndex,
       currentTrack: nextTrack,
       isPlaying: true,
       isLoading: true,
-      currentTime: 0,
       duration: nextTrack.RunTimeTicks ? nextTrack.RunTimeTicks / 10_000_000 : 0,
-      buffered: 0,
       error: null,
+      pendingResumeTime: null,
     });
+    scheduleQueueSnapshot(queue, nextIndex, state.sourceServer, 0);
   },
 
   playPrev: () => {
     const state = get();
-    const { queue, currentIndex, currentTime, playMode } = state;
+    const { queue, currentIndex, playMode } = state;
+    const currentTime = useMusicTimeStore.getState().currentTime;
     if (queue.length === 0) return;
 
     if (currentTime > 4) {
       seekSeqCounter += 1;
+      useMusicTimeStore.getState().setCurrentTime(0);
       set({
-        currentTime: 0,
         seekRequest: { time: 0, seq: seekSeqCounter },
         isPlaying: true,
       });
@@ -337,30 +528,36 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
     }
 
     const prevTrack = queue[prevIndex];
+    useMusicTimeStore.getState().resetTime(0);
     set({
       currentIndex: prevIndex,
       currentTrack: prevTrack,
       isPlaying: true,
       isLoading: true,
-      currentTime: 0,
       duration: prevTrack.RunTimeTicks ? prevTrack.RunTimeTicks / 10_000_000 : 0,
-      buffered: 0,
       error: null,
+      pendingResumeTime: null,
     });
+    scheduleQueueSnapshot(queue, prevIndex, state.sourceServer, 0);
   },
 
   requestSeek: (seconds) => {
     seekSeqCounter += 1;
     const clamped = Math.max(0, seconds);
+    useMusicTimeStore.getState().setCurrentTime(clamped);
     set({
-      currentTime: clamped,
       seekRequest: { time: clamped, seq: seekSeqCounter },
+      pendingResumeTime: null,
     });
   },
 
-  setCurrentTime: (currentTime) => set({ currentTime }),
+  setCurrentTime: (currentTime) => {
+    useMusicTimeStore.getState().setCurrentTime(currentTime);
+  },
   setDuration: (duration) => set({ duration }),
-  setBuffered: (buffered) => set({ buffered }),
+  setBuffered: (buffered) => {
+    useMusicTimeStore.getState().setBuffered(buffered);
+  },
   setPlaying: (isPlaying) => set({ isPlaying }),
   setLoading: (isLoading) => set({ isLoading }),
   setError: (error) => set({ error }),
@@ -387,6 +584,13 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
       const next = { ...s, playMode: nextMode };
       persistFromState(next);
       return { playMode: nextMode };
+    }),
+
+  toggleCrossfade: () =>
+    set((s) => {
+      const next = { ...s, crossfadeEnabled: !s.crossfadeEnabled };
+      persistFromState(next);
+      return { crossfadeEnabled: next.crossfadeEnabled };
     }),
 
   setNowPlayingOpen: (isNowPlayingOpen) => set({ isNowPlayingOpen }),

@@ -119,6 +119,18 @@ export interface StreamTransferStatsDto {
   recentRequests: string[];
 }
 
+export interface RegisterAudioProxyRequestDto {
+  url: string;
+  proxyUrl?: string | null;
+  direct?: boolean;
+  headers?: Record<string, string>;
+}
+
+export interface RegisteredAudioProxyDto {
+  token: string;
+  localUrl: string;
+}
+
 export interface StartPreloadRequestDto {
   itemId: string;
   itemName: string;
@@ -347,6 +359,12 @@ export const streamCommands = {
   async startStreamRelay(request: StartRelayRequestDto): Promise<StartedRelayDto> {
     assertTauriEnv('start_stream_relay');
     return invoke<StartedRelayDto>('start_stream_relay', { request });
+  },
+  async registerAudioProxy(
+    request: RegisterAudioProxyRequestDto
+  ): Promise<RegisteredAudioProxyDto> {
+    assertTauriEnv('register_audio_proxy');
+    return invoke<RegisteredAudioProxyDto>('register_audio_proxy', { request });
   },
   async getStreamTransferStats(token: string): Promise<StreamTransferStatsDto | null> {
     if (!isTauriEnv()) return null;

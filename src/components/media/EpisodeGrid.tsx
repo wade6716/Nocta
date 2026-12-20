@@ -15,6 +15,7 @@ import {
   stripImageFormatWebp,
   ticksToSeconds,
 } from '../../api/embyClient';
+import { openMediaContextMenu } from '../common/MediaContextMenu';
 
 const EPISODES_PER_PAGE = 24;
 
@@ -380,6 +381,9 @@ const EpisodeGridComponent: React.FC<EpisodeGridProps> = ({
             <div
               key={ep.Id}
               onClick={() => onSelectEpisode(ep)}
+              onContextMenu={(e) =>
+                openMediaContextMenu(e, { kind: 'video', item: ep, onQuickPlay: onPlayEpisode })
+              }
               className={`group relative flex flex-col glass-surface rounded-2xl overflow-hidden border cursor-pointer transition-all duration-200 ${
                 isSelected
                   ? 'border-[#38BDF8] ring-2 ring-[#38BDF8]/40 shadow-lg shadow-sky-500/15'

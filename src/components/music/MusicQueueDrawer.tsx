@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { X, Trash2, Music } from 'lucide-react';
 import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 import {
@@ -8,6 +8,7 @@ import {
   resolveMusicCoverUrl,
 } from '../../api/embyMusicClient';
 import { MusicEqualizerBars } from './MusicEqualizerBars';
+import { useVirtualList } from '../../hooks/useVirtualWindow';
 
 export const MusicQueueDrawer: React.FC = () => {
   const isQueueOpen = useMusicPlayerStore((s) => s.isQueueOpen);
@@ -20,7 +21,32 @@ export const MusicQueueDrawer: React.FC = () => {
   const removeFromQueue = useMusicPlayerStore((s) => s.removeFromQueue);
   const clearQueue = useMusicPlayerStore((s) => s.clearQueue);
 
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const shouldVirtualize = queue.length > 40;
+  const virtualList = useVirtualList({
+    count: queue.length,
+    itemHeight: 62,
+    overscan: 8,
+    enabled: isQueueOpen && shouldVirtualize,
+    scrollContainerRef: listRef,
+  });
+
+  useEffect(() => {
+    if (!isQueueOpen || currentIndex < 0 || queue.length === 0) return;
+    const timer = window.setTimeout(() => {
+      if (shouldVirtualize) {
+        virtualList.scrollToIndex(currentIndex, 'center', 'smooth');
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [isQueueOpen, currentIndex, queue.length, shouldVirtualize, virtualList.scrollToIndex]);
+
   if (!isQueueOpen) return null;
+
+  const startOffset = shouldVirtualize ? virtualList.startIndex : 0;
+  const visibleQueue = shouldVirtualize
+    ? queue.slice(virtualList.startIndex, virtualList.endIndex + 1)
+    : queue;
 
   return (
     <div className="fixed inset-0 z-[60] flex justify-end select-none">
@@ -57,14 +83,27 @@ export const MusicQueueDrawer: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-3 space-y-1 custom-scrollbar">
+        <div ref={listRef} className="flex-1 overflow-y-auto p-3 custom-scrollbar">
           {queue.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-slate-500 text-xs space-y-2">
               <Music className="w-8 h-8 opacity-40" />
               <span>播放队列空空如也</span>
             </div>
           ) : (
-            queue.map((track, idx) => {
+            <div
+              ref={virtualList.anchorRef}
+              className="space-y-1"
+              style={
+                shouldVirtualize
+                  ? {
+                      paddingTop: `${virtualList.paddingTop}px`,
+                      paddingBottom: `${virtualList.paddingBottom}px`,
+                    }
+                  : undefined
+              }
+            >
+            {visibleQueue.map((track, localIdx) => {
+              const idx = startOffset + localIdx;
               const isCurrent = idx === currentIndex;
               const coverUrl = sourceServer
                 ? resolveMusicCoverUrl(sourceServer.url, track, { maxWidth: 100, quality: 80 })
@@ -123,7 +162,8 @@ export const MusicQueueDrawer: React.FC = () => {
                   </button>
                 </div>
               );
-            })
+            })}
+            </div>
           )}
         </div>
       </aside>

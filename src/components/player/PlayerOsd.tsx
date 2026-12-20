@@ -38,6 +38,7 @@ import { formatMediaSourceMeta } from '../../player/playbackSessionService';
 import { hasSeekPositionConverged } from '../../player/playbackStateGuard';
 import { computeSafeMaxSubPos } from '../../player/subtitleStyleUtils';
 import { SkipSegments, SkipSettings } from '../../stores/usePlayerStore';
+import type { DanmakuPeakPhrase } from '../../player/danmakuWorkerCore';
 
 const IS_MACOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 
@@ -69,6 +70,7 @@ interface PlayerOsdProps {
 
   chapters?: EmbyChapter[];
   danmakuHeatmap?: number[];
+  danmakuPeakPhrases?: Array<DanmakuPeakPhrase | null>;
   showHeatmap?: boolean;
   abLoopA?: number | null;
   abLoopB?: number | null;
@@ -276,6 +278,7 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
   proxyInfo,
   chapters = [],
   danmakuHeatmap = [],
+  danmakuPeakPhrases = [],
   showHeatmap = true,
   abLoopA = null,
   abLoopB = null,
@@ -581,6 +584,26 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
     }
   }
 
+  // 当前鼠标悬停位置命中的高能弹幕热词（允许 ±1 桶容差，更易命中热力波峰）
+  let hoveredPeakPhrase: DanmakuPeakPhrase | null = null;
+  if (showHeatmap && hoverTime !== null && duration > 0 && danmakuPeakPhrases.length > 0) {
+    const bucketIdx = Math.min(
+      danmakuPeakPhrases.length - 1,
+      Math.max(0, Math.floor((hoverTime / duration) * danmakuPeakPhrases.length))
+    );
+    const direct = danmakuPeakPhrases[bucketIdx];
+    const left = bucketIdx > 0 ? danmakuPeakPhrases[bucketIdx - 1] : null;
+    const right =
+      bucketIdx < danmakuPeakPhrases.length - 1 ? danmakuPeakPhrases[bucketIdx + 1] : null;
+    if (direct) {
+      hoveredPeakPhrase = direct;
+    } else if (left?.isPeak && (!right?.isPeak || left.count >= right.count)) {
+      hoveredPeakPhrase = left;
+    } else if (right?.isPeak) {
+      hoveredPeakPhrase = right;
+    }
+  }
+
   // 高能弹幕密度 SVG Path
   const heatmapPath = React.useMemo(() => {
     if (!showHeatmap || danmakuHeatmap.length < 2) return null;
@@ -759,14 +782,23 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
             onMouseLeave={handleMouseLeaveProgress}
             className="group relative flex items-center cursor-pointer select-none pt-2 pb-1"
           >
-            {/* Hover 预览气泡：时间 + 章节名 */}
+            {/* Hover 预览气泡：高能弹幕热词 + 章节名 + 精准时间 */}
             {hoverTime !== null && (
               <div
-                className="absolute bottom-6 -translate-x-1/2 px-2.5 py-1 rounded-lg bg-[#141416]/[0.95] border border-white/15 text-xs font-mono tabular-nums text-white pointer-events-none z-30 whitespace-nowrap flex flex-col items-center"
-                style={{ left: `${hoverPosition}%` }}
+                className="absolute bottom-6 -translate-x-1/2 px-2.5 py-1.5 rounded-lg bg-[#141416]/[0.95] border border-white/15 text-xs font-mono tabular-nums text-white pointer-events-none z-30 whitespace-nowrap flex flex-col items-center gap-0.5"
+                style={{ left: `${Math.min(92, Math.max(8, hoverPosition))}%` }}
               >
+                {hoveredPeakPhrase && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-sans text-amber-200 font-medium max-w-[240px] truncate">
+                    <span className="text-amber-400">{hoveredPeakPhrase.isPeak ? '高能' : '热评'}</span>
+                    <span className="truncate">「{hoveredPeakPhrase.text}」</span>
+                    <span className="text-[10px] font-mono text-amber-300/85">
+                      ×{hoveredPeakPhrase.count}
+                    </span>
+                  </span>
+                )}
                 {hoveredChapterName && (
-                  <span className="text-[10px] font-sans text-white/70 font-medium max-w-[180px] truncate mb-0.5">
+                  <span className="text-[10px] font-sans text-white/70 font-medium max-w-[180px] truncate">
                     {hoveredChapterName}
                   </span>
                 )}

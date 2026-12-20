@@ -1,19 +1,98 @@
 // src-tauri/src/image_proxy.rs
 
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::header::CONTENT_TYPE;
 use reqwest::Url;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024; // 单张图片最大 20 MiB 防护
 const MAX_CONCURRENT_IMAGE_FETCHES: usize = 24;
 const MAX_CACHED_CLIENTS: usize = 16;
 
+// L1 内存热点缓存上限（48 MiB）与单图内存准入上限（4 MiB）
+const MAX_MEM_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_MEM_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+const UNTAGGED_MEM_TTL: Duration = Duration::from_secs(300);
+
+// L2 磁盘持久缓存上限（500 MiB，清理目标水位 400 MiB）
+const MAX_DISK_CACHE_BYTES: u64 = 500 * 1024 * 1024;
+const DISK_CACHE_EVICT_TARGET_BYTES: u64 = 400 * 1024 * 1024;
+const DISK_CACHE_PRUNE_INTERVAL_WRITES: u64 = 32;
+const DISK_MAGIC: &[u8; 4] = b"NMG2";
+
+#[derive(Clone)]
+struct CachedImage {
+    content_type: String,
+    body: Arc<Vec<u8>>,
+    cached_at: Instant,
+    is_tagged: bool,
+}
+
+type InFlightResult = Result<CachedImage, (u16, String)>;
+type InFlightMap = HashMap<String, watch::Receiver<Option<InFlightResult>>>;
+
+#[derive(Default)]
+struct MemoryImageCache {
+    entries: HashMap<String, CachedImage>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl MemoryImageCache {
+    fn get(&mut self, key: &str) -> Option<CachedImage> {
+        let entry = self.entries.get(key)?.clone();
+        if !entry.is_tagged && entry.cached_at.elapsed() > UNTAGGED_MEM_TTL {
+            self.remove(key);
+            return None;
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: String, entry: CachedImage) {
+        let size = entry.body.len();
+        if size == 0 || size > MAX_MEM_ENTRY_BYTES {
+            return;
+        }
+        self.remove(&key);
+        while self.total_bytes.saturating_add(size) > MAX_MEM_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.body.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, entry);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+    }
+}
+
 static IMAGE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static IMAGE_CLIENTS: OnceLock<RwLock<HashMap<(String, String), reqwest::Client>>> = OnceLock::new();
+static IMAGE_MEM_CACHE: OnceLock<Mutex<MemoryImageCache>> = OnceLock::new();
+static IMAGE_INFLIGHT: OnceLock<Mutex<InFlightMap>> = OnceLock::new();
+static IMAGE_DISK_CACHE_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+static DISK_WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DISK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DISK_PRUNE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn semaphore() -> &'static Arc<Semaphore> {
     IMAGE_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_FETCHES)))
@@ -21,6 +100,285 @@ fn semaphore() -> &'static Arc<Semaphore> {
 
 fn clients_pool() -> &'static RwLock<HashMap<(String, String), reqwest::Client>> {
     IMAGE_CLIENTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn mem_cache() -> &'static Mutex<MemoryImageCache> {
+    IMAGE_MEM_CACHE.get_or_init(|| Mutex::new(MemoryImageCache::default()))
+}
+
+fn inflight_map() -> &'static Mutex<InFlightMap> {
+    IMAGE_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn disk_cache_dir_slot() -> &'static RwLock<Option<PathBuf>> {
+    IMAGE_DISK_CACHE_DIR.get_or_init(|| RwLock::new(None))
+}
+
+/// 在应用启动阶段注入持久图片缓存目录（`<app_cache_dir>/nocta-img-cache`）
+pub fn init_image_cache_dir(base_cache_dir: Option<PathBuf>) {
+    let Some(base) = base_cache_dir else {
+        return;
+    };
+    let dir = base.join("nocta-img-cache");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        if let Ok(mut guard) = disk_cache_dir_slot().write() {
+            *guard = Some(dir);
+        }
+    }
+}
+
+fn current_disk_cache_dir() -> Option<PathBuf> {
+    disk_cache_dir_slot().read().ok().and_then(|g| g.clone())
+}
+
+/// 无外部依赖的纯 Rust SHA-256（用于生成碰撞安全且文件名合法的图片缓存键）
+pub fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((input.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+fn has_immutable_image_tag(target_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(target_url) else {
+        return false;
+    };
+    parsed
+        .query_pairs()
+        .any(|(k, v)| k.eq_ignore_ascii_case("tag") && !v.trim().is_empty())
+}
+
+fn is_cacheable_image_content_type(content_type: &str) -> bool {
+    let lower = content_type.trim().to_ascii_lowercase();
+    if lower.starts_with("text/html") || lower.starts_with("application/xhtml") {
+        return false;
+    }
+    true
+}
+
+fn encode_disk_cache_blob(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let ct_bytes = content_type.as_bytes();
+    if ct_bytes.len() > u16::MAX as usize || body.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(4 + 2 + 4 + ct_bytes.len() + body.len());
+    buf.extend_from_slice(DISK_MAGIC);
+    buf.extend_from_slice(&(ct_bytes.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(ct_bytes);
+    buf.extend_from_slice(body);
+    Some(buf)
+}
+
+fn decode_disk_cache_blob(raw: &[u8]) -> Option<(String, Vec<u8>)> {
+    if raw.len() < 10 || &raw[0..4] != DISK_MAGIC {
+        return None;
+    }
+    let ct_len = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+    let body_len = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]) as usize;
+    let body_offset = 10usize.checked_add(ct_len)?;
+    let expected_total = body_offset.checked_add(body_len)?;
+    if body_len == 0 || raw.len() != expected_total {
+        return None;
+    }
+    let ct = std::str::from_utf8(&raw[10..body_offset]).ok()?.to_string();
+    if !is_cacheable_image_content_type(&ct) {
+        return None;
+    }
+    Some((ct, raw[body_offset..expected_total].to_vec()))
+}
+
+fn disk_cache_file_path(dir: &Path, key_hex: &str) -> PathBuf {
+    dir.join(format!("{key_hex}.nimg"))
+}
+
+fn read_disk_cache_sync(dir: &Path, key_hex: &str) -> Option<(String, Vec<u8>)> {
+    let path = disk_cache_file_path(dir, key_hex);
+    let raw = std::fs::read(&path).ok()?;
+    decode_disk_cache_blob(&raw)
+}
+
+fn write_disk_cache_sync(dir: &Path, key_hex: &str, content_type: &str, body: &[u8]) {
+    if !is_cacheable_image_content_type(content_type) {
+        return;
+    }
+    let Some(blob) = encode_disk_cache_blob(content_type, body) else {
+        return;
+    };
+    let final_path = disk_cache_file_path(dir, key_hex);
+    let seq = DISK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{key_hex}.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp_path, &blob).is_ok() {
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+fn prune_disk_cache_sync(dir: &Path, max_bytes: u64, target_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_size: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str());
+        if ext == Some("tmp") {
+            if let Ok(meta) = entry.metadata() {
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .map(|d| d > Duration::from_secs(300))
+                    .unwrap_or(true);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            continue;
+        }
+        if ext != Some("nimg") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total_size = total_size.saturating_add(len);
+            files.push((path, len, modified));
+        }
+    }
+
+    if total_size <= max_bytes {
+        return;
+    }
+
+    // 最旧优先淘汰
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in files {
+        if total_size <= target_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_size = total_size.saturating_sub(len);
+        }
+    }
+}
+
+struct PruneRunningGuard;
+
+impl Drop for PruneRunningGuard {
+    fn drop(&mut self) {
+        DISK_PRUNE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn schedule_disk_write_and_prune(key_hex: String, content_type: String, body: Arc<Vec<u8>>) {
+    if !is_cacheable_image_content_type(&content_type) {
+        return;
+    }
+    let Some(dir) = current_disk_cache_dir() else {
+        return;
+    };
+    let count = DISK_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let should_prune = count % DISK_CACHE_PRUNE_INTERVAL_WRITES == 0;
+
+    let _ = tokio::task::spawn_blocking(move || {
+        write_disk_cache_sync(&dir, &key_hex, &content_type, &body);
+        if should_prune
+            && !DISK_PRUNE_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _guard = PruneRunningGuard;
+            prune_disk_cache_sync(&dir, MAX_DISK_CACHE_BYTES, DISK_CACHE_EVICT_TARGET_BYTES);
+        }
+    });
 }
 
 fn normalize_image_proxy_url(raw: &str) -> String {
@@ -122,6 +480,117 @@ fn build_error_response(status: u16, message: &str) -> tauri::http::Response<Vec
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+fn build_image_ok_response(
+    content_type: &str,
+    body: Vec<u8>,
+    is_tagged: bool,
+) -> tauri::http::Response<Vec<u8>> {
+    let cache_control = if is_tagged {
+        "public, max-age=604800, immutable"
+    } else {
+        "public, max-age=300"
+    };
+    tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", content_type)
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Cache-Control", cache_control)
+        .body(body)
+        .unwrap_or_else(|_| build_error_response(500, "构造图片响应失败"))
+}
+
+struct InFlightGuard {
+    key: String,
+    tx: Option<watch::Sender<Option<InFlightResult>>>,
+}
+
+impl InFlightGuard {
+    fn complete(mut self, result: InFlightResult) {
+        if let Ok(mut map) = inflight_map().lock() {
+            map.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut map) = inflight_map().lock() {
+                map.remove(&self.key);
+            }
+            let _ = tx.send(Some(Err((502, "图片请求意外中断".to_string()))));
+        }
+    }
+}
+
+async fn fetch_image_upstream(
+    target_url: &str,
+    explicit_ua: Option<String>,
+    is_tagged: bool,
+) -> InFlightResult {
+    let Ok(_permit) = semaphore().acquire().await else {
+        return Err((503, "Image proxy shutdown".to_string()));
+    };
+
+    let policy = crate::proxy::resolve_runtime_proxy_policy(target_url);
+    let effective_proxy = policy.proxy_url.as_deref();
+    let final_ua = explicit_ua.unwrap_or(policy.user_agent);
+
+    let primary_client = get_or_build_image_client(effective_proxy, &final_ua)
+        .map_err(|err| (502, err))?;
+
+    let mut resp_result = primary_client.get(target_url).send().await;
+    if resp_result.is_err() && effective_proxy.is_some() && !policy.force_proxy {
+        if let Ok(direct_client) = get_or_build_image_client(None, &final_ua) {
+            resp_result = direct_client.get(target_url).send().await;
+        }
+    }
+
+    let mut upstream = resp_result.map_err(|err| (502, format!("拉取图片失败: {err}")))?;
+
+    let final_url = upstream.url().to_string();
+    crate::proxy::emit_observed_emby_host(target_url, &final_url, "image");
+
+    let status_code = upstream.status().as_u16();
+    let content_type = upstream
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+
+    let mut body = Vec::new();
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                    return Err((413, "图片体积超过安全上限".to_string()));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return Err((502, format!("图片流传输中断: {err}")));
+            }
+        }
+    }
+
+    if !(200..300).contains(&status_code) {
+        let snippet = String::from_utf8_lossy(&body[..body.len().min(256)]).to_string();
+        return Err((status_code, snippet));
+    }
+
+    Ok(CachedImage {
+        content_type,
+        body: Arc::new(body),
+        cached_at: Instant::now(),
+        is_tagged,
+    })
+}
+
 pub fn handle_image_protocol_request(
     request: tauri::http::Request<Vec<u8>>,
     responder: tauri::UriSchemeResponder,
@@ -137,82 +606,109 @@ pub fn handle_image_protocol_request(
             }
         };
 
-        let Ok(_permit) = semaphore().acquire().await else {
-            responder.respond(build_error_response(503, "Image proxy shutdown"));
-            return;
-        };
+        let is_tagged = has_immutable_image_tag(&target_url);
+        let cache_key = sha256_hex(target_url.as_bytes());
 
-        let policy = crate::proxy::resolve_runtime_proxy_policy(&target_url);
-        let effective_proxy = policy.proxy_url.as_deref();
-        let final_ua = explicit_ua.unwrap_or(policy.user_agent);
-
-        let primary_client = match get_or_build_image_client(effective_proxy, &final_ua) {
-            Ok(c) => c,
-            Err(err) => {
-                responder.respond(build_error_response(502, &err));
+        // 1. L1 内存热点缓存命中（微秒级响应）
+        if let Ok(mut guard) = mem_cache().lock() {
+            if let Some(hit) = guard.get(&cache_key) {
+                responder.respond(build_image_ok_response(
+                    &hit.content_type,
+                    (*hit.body).clone(),
+                    hit.is_tagged,
+                ));
                 return;
-            }
-        };
-
-        let mut resp_result = primary_client.get(&target_url).send().await;
-        if resp_result.is_err() && effective_proxy.is_some() && !policy.force_proxy {
-            if let Ok(direct_client) = get_or_build_image_client(None, &final_ua) {
-                resp_result = direct_client.get(&target_url).send().await;
             }
         }
 
-        let mut upstream = match resp_result {
-            Ok(r) => r,
-            Err(err) => {
-                responder.respond(build_error_response(502, &format!("拉取图片失败: {err}")));
-                return;
-            }
-        };
-
-        let final_url = upstream.url().to_string();
-        crate::proxy::emit_observed_emby_host(&target_url, &final_url, "image");
-
-        let status_code = upstream.status().as_u16();
-        let content_type = upstream
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-
-        let mut body = Vec::new();
-        loop {
-            match upstream.chunk().await {
-                Ok(Some(chunk)) => {
-                    if body.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                        responder.respond(build_error_response(413, "图片体积超过安全上限"));
-                        return;
+        // 2. L2 磁盘持久缓存命中（仅针对带内容哈希 tag 的不可变图片，ms 级响应）
+        if is_tagged {
+            if let Some(dir) = current_disk_cache_dir() {
+                let key_clone = cache_key.clone();
+                if let Ok(Some((ct, bytes))) = tokio::task::spawn_blocking(move || {
+                    read_disk_cache_sync(&dir, &key_clone)
+                })
+                .await
+                {
+                    let arc_body = Arc::new(bytes);
+                    let cached = CachedImage {
+                        content_type: ct.clone(),
+                        body: arc_body.clone(),
+                        cached_at: Instant::now(),
+                        is_tagged: true,
+                    };
+                    if let Ok(mut guard) = mem_cache().lock() {
+                        guard.insert(cache_key.clone(), cached);
                     }
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    responder.respond(build_error_response(502, &format!("图片流传输中断: {err}")));
+                    responder.respond(build_image_ok_response(&ct, (*arc_body).clone(), true));
                     return;
                 }
             }
         }
 
-        let cache_control = if (200..300).contains(&status_code) {
-            "public, max-age=86400"
-        } else {
-            "no-store"
+        // 3. Singleflight 并发去重：合并同一 URL 的并发请求，绝不持锁跨 .await
+        let inflight_role: Result<InFlightGuard, watch::Receiver<Option<InFlightResult>>> = {
+            let mut map = match inflight_map().lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    responder.respond(build_error_response(500, "图片并发锁异常"));
+                    return;
+                }
+            };
+            if let Some(existing_rx) = map.get(&cache_key) {
+                Err(existing_rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(cache_key.clone(), rx);
+                Ok(InFlightGuard {
+                    key: cache_key.clone(),
+                    tx: Some(tx),
+                })
+            }
         };
 
-        let response = tauri::http::Response::builder()
-            .status(status_code)
-            .header("Content-Type", content_type)
-            .header("Access-Control-Allow-Origin", "*")
-            .header("Cache-Control", cache_control)
-            .body(body)
-            .unwrap_or_else(|_| build_error_response(500, "构造图片响应失败"));
+        let outcome = match inflight_role {
+            Ok(guard) => {
+                let res = fetch_image_upstream(&target_url, explicit_ua, is_tagged).await;
+                if let Ok(ref img) = res {
+                    if !img.body.is_empty() && is_cacheable_image_content_type(&img.content_type) {
+                        if let Ok(mut mem) = mem_cache().lock() {
+                            mem.insert(cache_key.clone(), img.clone());
+                        }
+                        if is_tagged {
+                            schedule_disk_write_and_prune(
+                                cache_key.clone(),
+                                img.content_type.clone(),
+                                img.body.clone(),
+                            );
+                        }
+                    }
+                }
+                guard.complete(res.clone());
+                res
+            }
+            Err(mut rx) => {
+                match rx.wait_for(|v| v.is_some()).await {
+                    Ok(val) => val
+                        .clone()
+                        .unwrap_or_else(|| Err((502, "合并图片请求未返回结果".to_string()))),
+                    Err(_) => Err((502, "合并图片请求通道中断".to_string())),
+                }
+            }
+        };
 
-        responder.respond(response);
+        match outcome {
+            Ok(img) => {
+                responder.respond(build_image_ok_response(
+                    &img.content_type,
+                    (*img.body).clone(),
+                    img.is_tagged,
+                ));
+            }
+            Err((status, message)) => {
+                responder.respond(build_error_response(status, &message));
+            }
+        }
     });
 }
 
@@ -253,5 +749,78 @@ mod tests {
             normalize_image_proxy_url("http://127.0.0.1:7890"),
             "http://127.0.0.1:7890"
         );
+    }
+
+    #[test]
+    fn test_sha256_hex_matches_rfc_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn test_disk_blob_roundtrip_and_lru_prune() {
+        let blob = encode_disk_cache_blob("image/webp", &[1, 2, 3, 4]).expect("encode");
+        let (ct, body) = decode_disk_cache_blob(&blob).expect("decode");
+        assert_eq!(ct, "image/webp");
+        assert_eq!(body, vec![1, 2, 3, 4]);
+        assert!(decode_disk_cache_blob(b"BAD!").is_none());
+
+        assert!(has_immutable_image_tag(
+            "https://emby.example.com/emby/Items/1/Images/Primary?maxWidth=400&tag=abc123"
+        ));
+        assert!(!has_immutable_image_tag(
+            "https://emby.example.com/emby/Items/1/Images/Primary?maxWidth=400"
+        ));
+
+        let tmp_dir = std::env::temp_dir().join(format!("nocta-img-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let k1 = sha256_hex(b"img1");
+        let k2 = sha256_hex(b"img2");
+        write_disk_cache_sync(&tmp_dir, &k1, "image/webp", &vec![7u8; 1024]);
+        std::thread::sleep(Duration::from_millis(20));
+        write_disk_cache_sync(&tmp_dir, &k2, "image/png", &vec![9u8; 1024]);
+
+        let loaded = read_disk_cache_sync(&tmp_dir, &k1).expect("read k1");
+        assert_eq!(loaded.0, "image/webp");
+        assert_eq!(loaded.1.len(), 1024);
+
+        // 触发按容量淘汰（保留最新的 k2，淘汰最旧的 k1）
+        prune_disk_cache_sync(&tmp_dir, 1500, 1200);
+        assert!(read_disk_cache_sync(&tmp_dir, &k1).is_none());
+        assert!(read_disk_cache_sync(&tmp_dir, &k2).is_some());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_memory_cache_lru_and_oversized_rejection() {
+        let mut cache = MemoryImageCache::default();
+        cache.insert(
+            "k1".to_string(),
+            CachedImage {
+                content_type: "image/webp".to_string(),
+                body: Arc::new(vec![1u8; 1024]),
+                cached_at: Instant::now(),
+                is_tagged: true,
+            },
+        );
+        assert!(cache.get("k1").is_some());
+
+        // 超过单图内存上限的不入 L1
+        cache.insert(
+            "huge".to_string(),
+            CachedImage {
+                content_type: "image/png".to_string(),
+                body: Arc::new(vec![0u8; MAX_MEM_ENTRY_BYTES + 1]),
+                cached_at: Instant::now(),
+                is_tagged: true,
+            },
+        );
+        assert!(cache.get("huge").is_none());
     }
 }

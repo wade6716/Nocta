@@ -86,6 +86,23 @@ pub struct StreamTransferStatsDto {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RegisterAudioProxyRequest {
+    pub url: String,
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub direct: bool,
+    pub headers: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredAudioProxyDto {
+    pub token: String,
+    pub local_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StartPreloadRequest {
     pub item_id: String,
     pub item_name: String,

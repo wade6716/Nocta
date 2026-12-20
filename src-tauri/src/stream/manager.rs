@@ -7,8 +7,8 @@ use reqwest::header::{HeaderMap, CONTENT_RANGE, CONTENT_TYPE};
 use uuid::Uuid;
 
 use super::dto::{
-    ActivatedPreloadDto, PreloadStatusDto, StartPreloadRequest, StartRelayRequest, StartedRelayDto,
-    StreamTransferStatsDto,
+    ActivatedPreloadDto, PreloadStatusDto, RegisterAudioProxyRequest, RegisteredAudioProxyDto,
+    StartPreloadRequest, StartRelayRequest, StartedRelayDto, StreamTransferStatsDto,
 };
 use super::extent_store::{plan_preload_ranges_by_duration, ExtentStore};
 use super::http_client::{
@@ -224,11 +224,14 @@ pub(super) struct RelaySession {
     pub(super) transfer: StreamTransferTracker,
 }
 
+const MAX_AUDIO_RELAY_SLOTS: usize = 6;
+
 #[derive(Default)]
 pub(super) struct ManagerInner {
     pending: Option<Arc<PreloadSession>>,
     active: Option<Arc<PreloadSession>>,
     relay: Option<Arc<RelaySession>>,
+    audio_relays: VecDeque<Arc<RelaySession>>,
     pub(super) server_port: Option<u16>,
 }
 
@@ -250,6 +253,15 @@ pub(super) fn find_relay_by_token(token: &str) -> Option<Arc<RelaySession>> {
         .relay
         .as_ref()
         .filter(|r| r.token == token)
+        .cloned()
+}
+
+pub(super) fn find_audio_relay_by_token(token: &str) -> Option<Arc<RelaySession>> {
+    let guard = manager().inner.read().ok()?;
+    guard
+        .audio_relays
+        .iter()
+        .find(|r| r.token == token)
         .cloned()
 }
 
@@ -841,4 +853,82 @@ pub async fn stop_stream_relay(token: Option<String>) -> Result<(), String> {
         guard.relay = None;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn register_audio_proxy(
+    request: RegisterAudioProxyRequest,
+) -> Result<RegisteredAudioProxyDto, String> {
+    let parsed = reqwest::Url::parse(&request.url)
+        .map_err(|e| format!("无效音频流地址: {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("禁止代理非 HTTP/HTTPS 音频协议: {scheme}"));
+    }
+
+    let has_explicit_ua = request
+        .headers
+        .as_ref()
+        .map(|h| {
+            h.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("user-agent") && !v.trim().is_empty())
+        })
+        .unwrap_or(false);
+
+    let policy = if !request.direct || !has_explicit_ua {
+        Some(crate::proxy::resolve_runtime_proxy_policy(&request.url))
+    } else {
+        None
+    };
+
+    let effective_proxy = if request.direct {
+        None
+    } else {
+        request
+            .proxy_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| policy.as_ref().and_then(|p| p.proxy_url.as_deref()))
+    };
+
+    let (parsed_ua, header_map) = parse_request_headers(request.headers);
+    let final_ua = if has_explicit_ua {
+        parsed_ua
+    } else if let Some(pol_ua) = policy
+        .as_ref()
+        .map(|p| p.user_agent.trim())
+        .filter(|u| !u.is_empty())
+    {
+        pol_ua.to_string()
+    } else {
+        parsed_ua
+    };
+
+    let client = build_no_redirect_http_client(effective_proxy, &final_ua)?;
+    let token = Uuid::new_v4().to_string();
+
+    let session = Arc::new(RelaySession {
+        token: token.clone(),
+        upstream_url: request.url,
+        client,
+        headers: header_map,
+        resolved_target: RwLock::new(None),
+        slice: None,
+        transfer: StreamTransferTracker::default(),
+    });
+
+    {
+        let mut guard = manager()
+            .inner
+            .write()
+            .map_err(|_| "PreloadManager 锁异常".to_string())?;
+        while guard.audio_relays.len() >= MAX_AUDIO_RELAY_SLOTS {
+            guard.audio_relays.pop_front();
+        }
+        guard.audio_relays.push_back(session);
+    }
+
+    let port = ensure_proxy_server_started().await?;
+    let local_url = format!("http://127.0.0.1:{port}/audio/{token}");
+    Ok(RegisteredAudioProxyDto { token, local_url })
 }

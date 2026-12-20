@@ -413,6 +413,7 @@ pub fn run() {
             media_session::init_media_session(app.handle());
             media_session::init_audio_output_monitor(app.handle());
             proxy::init_app_handle(app.handle());
+            image_proxy::init_image_cache_dir(app.path().app_cache_dir().ok());
 
             Ok(())
         })
@@ -447,6 +448,7 @@ pub fn run() {
             stream::clear_all_preloads,
             stream::diagnose_stream_url,
             stream::start_stream_relay,
+            stream::register_audio_proxy,
             stream::get_stream_transfer_stats,
             stream::stop_stream_relay,
             speedtest::run_stream_speed_test,

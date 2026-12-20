@@ -56,6 +56,10 @@ import { CastRail } from '../components/media/CastRail';
 import { MediaRail } from '../components/media/MediaRail';
 import { MediaCard } from '../components/media/MediaCard';
 import { DetailAboutSection } from '../components/media/DetailAboutSection';
+import {
+  consumePrefetchedItemDetail,
+  preloadPlayerPageChunk,
+} from '../services/routePrefetch';
 
 function formatLedgerClock(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
@@ -578,12 +582,18 @@ export const DetailPage: React.FC = () => {
     }
 
     try {
-      const detail = await getItemDetail(
-        currentServer.url,
-        currentServer.userId,
-        itemId,
-        currentServer.accessToken
-      );
+      preloadPlayerPageChunk();
+      const prefetchedDetail = !isBackgroundRefresh
+        ? consumePrefetchedItemDetail(currentServer.id, itemId)
+        : null;
+      const detail =
+        prefetchedDetail ||
+        (await getItemDetail(
+          currentServer.url,
+          currentServer.userId,
+          itemId,
+          currentServer.accessToken
+        ));
       if (isStale()) return;
 
       setItem(detail);

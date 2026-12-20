@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  computeVirtualRange,
+  resolvePosterGridColumns,
+} from '../src/hooks/useVirtualWindow.ts';
+import {
+  computeDanmakuHeatmapAndPeaks,
+  suggestDanmakuOffsetAlignment,
+  transformDanmakuCommentsFast,
+} from '../src/player/danmakuWorkerCore.ts';
+import {
+  clearAllPageCaches,
+  registerPageCacheClearHook,
+} from '../src/services/pageCache.ts';
+
+test('computeVirtualRange handles empty lists and computes exact slice + padding invariants', () => {
+  const empty = computeVirtualRange({
+    rowCount: 0,
+    rowHeight: 60,
+    scrollTop: 0,
+    viewportHeight: 600,
+  });
+  assert.deepEqual(empty, {
+    startIndex: 0,
+    endIndex: -1,
+    paddingTop: 0,
+    paddingBottom: 0,
+    totalHeight: 0,
+  });
+
+  const mid = computeVirtualRange({
+    rowCount: 200,
+    rowHeight: 50,
+    scrollTop: 2500, // row 50
+    viewportHeight: 500, // 10 visible rows (50..59)
+    overscan: 3,
+  });
+  assert.equal(mid.startIndex, 47);
+  assert.equal(mid.endIndex, 62);
+  assert.equal(mid.paddingTop, 47 * 50);
+  assert.equal(mid.paddingBottom, (200 - 1 - 62) * 50);
+  assert.equal(
+    mid.paddingTop + (mid.endIndex - mid.startIndex + 1) * 50 + mid.paddingBottom,
+    mid.totalHeight
+  );
+
+  const clampedBottom = computeVirtualRange({
+    rowCount: 20,
+    rowHeight: 100,
+    scrollTop: 99999,
+    viewportHeight: 300,
+    overscan: 2,
+  });
+  assert.equal(clampedBottom.endIndex, 19);
+  assert.equal(clampedBottom.paddingBottom, 0);
+});
+
+test('resolvePosterGridColumns matches LibraryPage responsive breakpoints', () => {
+  assert.equal(resolvePosterGridColumns(400), 2);
+  assert.equal(resolvePosterGridColumns(640), 3);
+  assert.equal(resolvePosterGridColumns(768), 4);
+  assert.equal(resolvePosterGridColumns(1024), 5);
+  assert.equal(resolvePosterGridColumns(1280), 6);
+  assert.equal(resolvePosterGridColumns(1536), 7);
+});
+
+test('transformDanmakuCommentsFast shares flyweight style objects and does not mutate base style on duplicate merge', () => {
+  const raw = [
+    { cid: 1, p: '10.0,1,25,16777215', m: '前方高能' },
+    { cid: 2, p: '10.5,1,25,16777215', m: '前方高能' },
+    { cid: 3, p: '11.0,1,25,16777215', m: '前方高能' },
+    { cid: 4, p: '15.0,1,25,16777215', m: '普通白字A' },
+    { cid: 5, p: '16.0,1,25,16777215', m: '普通白字B' },
+    { cid: 6, p: '17.0,5,25,16711680', m: '红色顶部' },
+  ];
+
+  const items = transformDanmakuCommentsFast(raw, {
+    strokeWidth: 2,
+    mergeDuplicates: true,
+  });
+
+  assert.equal(items.length, 4);
+  assert.equal(items[0].text, '前方高能 ×3');
+  assert.equal(items[0].style.lineWidth, 3); // boosted shared style
+
+  // 普通白字 A 和 B 必须共享完全相同的 style 引用，且未被合并项污染 lineWidth
+  assert.equal(items[1].style, items[2].style);
+  assert.equal(items[1].style.lineWidth, 2);
+  assert.notEqual(items[0].style, items[1].style);
+  assert.equal(items[3].mode, 'top');
+  assert.equal(items[3].style.fillStyle, '#ff0000');
+});
+
+test('transformDanmakuCommentsFast filters by mode, colorMode, and blockedWords', () => {
+  const raw = [
+    { cid: 1, p: '1,1,25,16777215', m: '正常滚动' },
+    { cid: 2, p: '2,5,25,16777215', m: '顶部弹幕' },
+    { cid: 3, p: '3,4,25,16711680', m: '彩色底部' },
+    { cid: 4, p: '4,1,25,16777215', m: '剧透预警ABC' },
+  ];
+
+  const filtered = transformDanmakuCommentsFast(raw, {
+    blockTop: true,
+    colorMode: 'blocked',
+    blockedWords: ['剧透'],
+    mergeDuplicates: false,
+  });
+
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].text, '正常滚动');
+});
+
+test('computeDanmakuHeatmapAndPeaks computes normalized curve and peak phrases', () => {
+  const raw = [];
+  for (let i = 0; i < 8; i++) {
+    raw.push({ cid: i, p: `${50 + i * 0.1},1,25,16777215`, m: '名场面来了！！！' });
+  }
+  raw.push({ cid: 99, p: '10,1,25,16777215', m: '开场路过' });
+
+  const { heatmap, peakPhrases } = computeDanmakuHeatmapAndPeaks(raw, 100, 10);
+  assert.equal(heatmap.length, 10);
+  assert.equal(peakPhrases.length, 10);
+  assert.equal(Math.max(...heatmap), 1);
+
+  const bucket5 = peakPhrases[5];
+  assert.ok(bucket5);
+  assert.equal(bucket5.text, '名场面来了！！！');
+  assert.equal(bucket5.count, 8);
+  assert.equal(bucket5.isPeak, true);
+});
+
+test('suggestDanmakuOffsetAlignment follows MpvDanmakuBridge sign convention and OP anchor checks', () => {
+  // 1. 差异 <= 15s 不打扰
+  assert.equal(
+    suggestDanmakuOffsetAlignment({
+      rawComments: [],
+      sourceDuration: 2410,
+      embyDuration: 2400,
+    }),
+    null
+  );
+
+  // 2. 源站多 18s（前贴片广告）-> offset = +18s
+  const adSuggestion = suggestDanmakuOffsetAlignment({
+    rawComments: [],
+    sourceDuration: 2418,
+    embyDuration: 2400,
+  });
+  assert.ok(adSuggestion);
+  assert.equal(adSuggestion.recommendedOffsetSec, 18);
+  assert.equal(adSuggestion.likelyTailOnly, false);
+
+  // 3. OP 弹幕中位时间与 Emby introStartSec 相差 <= 6s -> 判定为仅片尾彩蛋差异
+  const opAlignedComments = [
+    { cid: 1, p: '88,1,25,16777215', m: '神OP来了' },
+    { cid: 2, p: '90,1,25,16777215', m: '跳过片头' },
+    { cid: 3, p: '92,1,25,16777215', m: 'op起！' },
+  ];
+  const tailOnly = suggestDanmakuOffsetAlignment({
+    rawComments: opAlignedComments,
+    sourceDuration: 2460,
+    embyDuration: 2400,
+    introStartSec: 90,
+  });
+  assert.ok(tailOnly);
+  assert.equal(tailOnly.likelyTailOnly, true);
+  assert.equal(tailOnly.recommendedOffsetSec, 0);
+  assert.equal(tailOnly.confidence, 'high');
+
+  // 4. OP 弹幕在 105s 而 Emby 片头在 90s -> 高置信度建议校准 +15s
+  const opShiftedComments = [
+    { cid: 1, p: '104,1,25,16777215', m: '神OP来了' },
+    { cid: 2, p: '105,1,25,16777215', m: '跳过片头' },
+    { cid: 3, p: '106,1,25,16777215', m: 'op起！' },
+  ];
+  const highConf = suggestDanmakuOffsetAlignment({
+    rawComments: opShiftedComments,
+    sourceDuration: 2445,
+    embyDuration: 2400,
+    introStartSec: 90,
+  });
+  assert.ok(highConf);
+  assert.equal(highConf.likelyTailOnly, false);
+  assert.equal(highConf.recommendedOffsetSec, 15);
+  assert.equal(highConf.confidence, 'high');
+});
+
+test('registerPageCacheClearHook runs on clearAllPageCaches and unregisters cleanly', () => {
+  let calls = 0;
+  const unregister = registerPageCacheClearHook(() => {
+    calls += 1;
+  });
+  clearAllPageCaches();
+  assert.equal(calls, 1);
+
+  unregister();
+  clearAllPageCaches();
+  assert.equal(calls, 1);
+});

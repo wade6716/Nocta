@@ -3,7 +3,6 @@ import { osdOverlayCommands } from '../../bridge/tauriCommands';
 import { emit, listen } from '@tauri-apps/api/event';
 import { FormattedDanmakuItem, RawDanmuComment } from '../../api/danmuClient';
 import {
-  OSD_OVERLAY_COMMENTS_EVENT,
   OSD_OVERLAY_COMMAND_EVENT,
   OSD_OVERLAY_RAW_COMMENTS_EVENT,
   OSD_OVERLAY_READY_EVENT,
@@ -21,7 +20,7 @@ interface UseMacOsdOverlaySyncParams {
   syncPayload: OsdSyncPayload | null;
   instantSyncKey: string;
   liveTimeRef: MutableRefObject<number>;
-  formattedComments: FormattedDanmakuItem[];
+  formattedComments?: FormattedDanmakuItem[];
   rawComments: RawDanmuComment[];
   onCommand: (cmd: OsdCommand) => void;
 }
@@ -37,19 +36,16 @@ export function useMacOsdOverlaySync({
   syncPayload,
   instantSyncKey,
   liveTimeRef,
-  formattedComments,
   rawComments,
   onCommand,
 }: UseMacOsdOverlaySyncParams) {
   const [osdOverlayActive, setOsdOverlayActive] = useState(false);
 
   const osdSyncPayloadRef = useRef<OsdSyncPayload | null>(null);
-  const osdCommentsRef = useRef<FormattedDanmakuItem[]>([]);
   const osdRawCommentsRef = useRef<RawDanmuComment[]>([]);
   const osdCommandHandlerRef = useRef<(cmd: OsdCommand) => void>(() => {});
 
   osdSyncPayloadRef.current = syncPayload;
-  osdCommentsRef.current = formattedComments;
   osdRawCommentsRef.current = rawComments;
   osdCommandHandlerRef.current = onCommand;
 
@@ -146,7 +142,6 @@ export function useMacOsdOverlaySync({
     const timer = window.setInterval(pushTick, 200);
     const unlistenReady = listen(OSD_OVERLAY_READY_EVENT, () => {
       pushFullSync();
-      void emit(OSD_OVERLAY_COMMENTS_EVENT, osdCommentsRef.current);
       void emit(OSD_OVERLAY_RAW_COMMENTS_EVENT, osdRawCommentsRef.current);
     });
 
@@ -169,11 +164,7 @@ export function useMacOsdOverlaySync({
     });
   }, [osdOverlayActive, instantSyncKey, liveTimeRef]);
 
-  useEffect(() => {
-    if (!osdOverlayActive) return;
-    void emit(OSD_OVERLAY_COMMENTS_EVENT, formattedComments);
-  }, [osdOverlayActive, formattedComments]);
-
+  // 仅同步一次原始弹幕；浮层侧自行在 Web Worker 内按同步的 danmakuSettings 格式化，消除重复大包 IPC
   useEffect(() => {
     if (!osdOverlayActive) return;
     void emit(OSD_OVERLAY_RAW_COMMENTS_EVENT, rawComments);

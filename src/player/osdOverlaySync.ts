@@ -1,5 +1,6 @@
 import type { EmbyChapter, EmbyItem, EmbyMediaSource, MappedTrack } from '../api/embyClient';
 import type { FormattedDanmakuItem, RawDanmuComment } from '../api/danmuClient';
+import type { DanmakuAlignmentSuggestion, DanmakuPeakPhrase } from './danmakuWorkerCore';
 import type { ProxyConfig } from '../api/http';
 import type { DanmuServerEntry } from '../stores/useDanmuStore';
 import type { PlayerOverlayStorePatch, SkipSegments, SkipSettings } from '../stores/usePlayerStore';
@@ -88,6 +89,7 @@ export interface OsdSyncPayload {
   proxyInfo?: ResolvedStreamProxyInfo | null;
   chapters?: EmbyChapter[];
   danmakuHeatmap?: number[];
+  danmakuPeakPhrases?: Array<DanmakuPeakPhrase | null>;
   showHeatmap?: boolean;
   showRemainingTime?: boolean;
   abLoopA?: number | null;
@@ -146,6 +148,12 @@ export interface OsdSyncPayload {
   sourceDuration?: number;
   danmuToast?: string | null;
   durationAlert?: string | null;
+  alignmentSuggestion?: DanmakuAlignmentSuggestion | null;
+  stallSwitchHint?: {
+    visible: boolean;
+    reason: string;
+    switching?: boolean;
+  } | null;
   resolvedTheme?: ResolvedTheme;
   storeSnapshot?: OverlayStoreSnapshot;
 }
@@ -163,6 +171,7 @@ export type OsdCommand =
   | { type: 'frame-step'; direction: 'forward' | 'backward' }
   | { type: 'toggle-danmaku' }
   | { type: 'danmaku-offset-delta'; delta: number }
+  | { type: 'apply-recommended-danmaku-offset'; offset: number; applyToSeries?: boolean }
   | { type: 'sub-delay-delta'; delta: number }
   | { type: 'osd-visibility'; visible: boolean; safeMaxSubPos?: number }
   | { type: 'sub-pos-preview'; active: boolean }
@@ -205,6 +214,8 @@ export type OsdCommand =
   | { type: 'select-media-source'; mediaSourceId: string }
   | { type: 'change-proxy-override'; mode: StreamProxyOverride }
   | { type: 'reload-stream' }
+  | { type: 'switch-best-backup-line' }
+  | { type: 'dismiss-stall-hint' }
   | { type: 'toggle-bottom-align' }
   | { type: 'cycle-aspect' };
 

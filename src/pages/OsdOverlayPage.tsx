@@ -24,7 +24,6 @@ import { useDanmuStore } from '../stores/useDanmuStore';
 import { PlayerOverlayStorePatch, usePlayerStore } from '../stores/usePlayerStore';
 import { applyThemeToDom, useThemeStore } from '../stores/useThemeStore';
 import {
-  OSD_OVERLAY_COMMENTS_EVENT,
   OSD_OVERLAY_COMMAND_EVENT,
   OSD_OVERLAY_RAW_COMMENTS_EVENT,
   OSD_OVERLAY_READY_EVENT,
@@ -36,6 +35,7 @@ import {
   OsdSyncPayload,
   OsdTickPayload,
 } from '../player/osdOverlaySync';
+import { runDanmakuTransformAsync } from '../player/danmakuWorkerClient';
 
 type ActivePanelType =
   | 'none'
@@ -246,10 +246,6 @@ export const OsdOverlayPage: React.FC = () => {
       bridge.onMpvSpeedChange(tick.playbackRate);
     });
 
-    const unlistenComments = listen<OsdCommentsPayload>(OSD_OVERLAY_COMMENTS_EVENT, (event) => {
-      setComments(event.payload);
-    });
-
     const unlistenRawComments = listen<OsdRawCommentsPayload>(
       OSD_OVERLAY_RAW_COMMENTS_EVENT,
       (event) => {
@@ -262,10 +258,54 @@ export const OsdOverlayPage: React.FC = () => {
     return () => {
       unlistenSync.then((unlisten) => unlisten());
       unlistenTick.then((unlisten) => unlisten());
-      unlistenComments.then((unlisten) => unlisten());
       unlistenRawComments.then((unlisten) => unlisten());
     };
   }, []);
+
+  // 浮层侧本地 Web Worker 格式化原始弹幕（严格不依赖 visible/opacity/speed/area/maxLines/bottomMargin/showHeatmap）
+  const overlayTransformSeqRef = useRef(0);
+  useEffect(() => {
+    if (rawComments.length === 0) {
+      overlayTransformSeqRef.current += 1;
+      setComments([]);
+      return;
+    }
+    const seq = ++overlayTransformSeqRef.current;
+    void runDanmakuTransformAsync({
+      rawComments,
+      options: {
+        fontSize: danmakuSettings.fontSize,
+        fontWeight: danmakuSettings.fontWeight,
+        strokeWidth: danmakuSettings.strokeWidth,
+        colorMode: danmakuSettings.colorMode,
+        blockScroll: danmakuSettings.blockScroll,
+        blockTop: danmakuSettings.blockTop,
+        blockBottom: danmakuSettings.blockBottom,
+        blockColor: danmakuSettings.blockColor,
+        blockedWords: danmakuSettings.blockedWords,
+        mergeDuplicates: danmakuSettings.mergeDuplicates,
+      },
+    }).then((res) => {
+      if (seq === overlayTransformSeqRef.current) {
+        setComments(res.formattedComments);
+      }
+    });
+    return () => {
+      overlayTransformSeqRef.current += 1;
+    };
+  }, [
+    rawComments,
+    danmakuSettings.fontSize,
+    danmakuSettings.fontWeight,
+    danmakuSettings.strokeWidth,
+    danmakuSettings.colorMode,
+    danmakuSettings.blockScroll,
+    danmakuSettings.blockTop,
+    danmakuSettings.blockBottom,
+    danmakuSettings.blockColor,
+    danmakuSettings.blockedWords,
+    danmakuSettings.mergeDuplicates,
+  ]);
 
   // OSD 自动显隐：与主窗口保持一致（开启任意抽屉/菜单或暂停时不自动隐藏，闲置 3.5 秒淡出）
   const resetHideTimer = useCallback(() => {
@@ -668,6 +708,7 @@ export const OsdOverlayPage: React.FC = () => {
         proxyInfo={sync.proxyInfo}
         chapters={sync.chapters}
         danmakuHeatmap={sync.danmakuHeatmap}
+        danmakuPeakPhrases={sync.danmakuPeakPhrases}
         showHeatmap={effectiveShowHeatmap}
         abLoopA={sync.abLoopA}
         abLoopB={sync.abLoopB}
@@ -790,11 +831,78 @@ export const OsdOverlayPage: React.FC = () => {
 
       <SkipNoticeToast message={sync.skipNotice ?? null} />
 
-      {/* 时长偏差提示 Banner */}
+      {/* 卡顿线路拥堵无感热切提示胶囊 */}
+      {sync.stallSwitchHint?.visible && (
+        <div className="fixed top-20 right-6 z-40 max-w-sm bg-[#141416]/[0.95] border border-sky-400/35 text-white text-xs p-3 rounded-xl flex items-start space-x-2.5 animate-in fade-in slide-in-from-top-2">
+          <div className="flex-1 space-y-2">
+            <div className="leading-relaxed text-white/90">{sync.stallSwitchHint.reason}</div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={sync.stallSwitchHint.switching}
+                onClick={() => send({ type: 'switch-best-backup-line' })}
+                className="px-2.5 py-1 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-slate-950 font-semibold transition cursor-pointer disabled:opacity-60"
+              >
+                {sync.stallSwitchHint.switching ? '测速切线中...' : '测速择优切线'}
+              </button>
+              <button
+                type="button"
+                onClick={() => send({ type: 'dismiss-stall-hint' })}
+                className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-white/75 hover:text-white transition cursor-pointer"
+              >
+                暂不切换
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 时长偏差提示 Banner（支持智能一键校准） */}
       {sync.durationAlert && (
         <div className="fixed top-32 right-6 z-40 max-w-sm bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-amber-600/30 dark:border-amber-400/30 text-[#B45309] dark:text-amber-300 text-xs p-3 rounded-xl flex items-start space-x-2 animate-in fade-in slide-in-from-top-2">
           <AlertCircle className="w-4 h-4 flex-shrink-0 text-[#B45309] dark:text-amber-400 mt-0.5" />
-          <div className="flex-1 leading-relaxed">{sync.durationAlert}</div>
+          <div className="flex-1 space-y-2">
+            <div className="leading-relaxed">
+              {sync.alignmentSuggestion?.reason || sync.durationAlert}
+            </div>
+            {sync.alignmentSuggestion &&
+              !sync.alignmentSuggestion.likelyTailOnly &&
+              sync.alignmentSuggestion.recommendedOffsetSec !== 0 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      send({
+                        type: 'apply-recommended-danmaku-offset',
+                        offset: sync.alignmentSuggestion!.recommendedOffsetSec,
+                        applyToSeries: false,
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/35 text-amber-900 dark:text-amber-100 font-semibold transition cursor-pointer"
+                  >
+                    一键对齐{' '}
+                    {sync.alignmentSuggestion.recommendedOffsetSec > 0
+                      ? `+${sync.alignmentSuggestion.recommendedOffsetSec}s`
+                      : `${sync.alignmentSuggestion.recommendedOffsetSec}s`}
+                  </button>
+                  {sync.item?.SeriesId && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        send({
+                          type: 'apply-recommended-danmaku-offset',
+                          offset: sync.alignmentSuggestion!.recommendedOffsetSec,
+                          applyToSeries: true,
+                        })
+                      }
+                      className="px-2 py-1 rounded-lg bg-black/[0.06] dark:bg-white/10 hover:bg-black/[0.12] dark:hover:bg-white/15 text-[#1D1D1F] dark:text-white/85 transition cursor-pointer"
+                    >
+                      应用整剧
+                    </button>
+                  )}
+                </div>
+              )}
+          </div>
           <button
             onClick={() => send({ type: 'dismiss-duration-alert' })}
             className="text-[#6E6E73] hover:text-[#1D1D1F] dark:text-white/55 dark:hover:text-white ml-1 cursor-pointer"

@@ -31,6 +31,7 @@ import {
   getUserViews,
 } from '../api/embyClient';
 import { MediaCard } from '../components/media/MediaCard';
+import { resolveSearchGridColumns, useVirtualPosterGrid } from '../hooks/useVirtualWindow';
 
 const HISTORY_STORAGE_KEY = 'emby_search_history';
 const MAX_HISTORY_COUNT = 15;
@@ -314,17 +315,25 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
     } catch {}
   };
 
-  // 卡片点击无缝切换服务器并进入详情页
-  const handleCardClick = (item: EmbyItem) => {
-    if (item.ServerId && item.ServerId !== currentServer?.id) {
-      const target = servers.find((s) => s.id === item.ServerId);
-      if (target) {
-        clearMediaCache();
-        setCurrentServer(target.id);
+  const serversRef = useRef(servers);
+  serversRef.current = servers;
+  const currentServerIdRef = useRef(currentServer?.id);
+  currentServerIdRef.current = currentServer?.id;
+
+  // 卡片点击无缝切换服务器并进入详情页（稳定回调引用，避免流式结果到达时击穿 MediaCard React.memo）
+  const handleCardClick = useCallback(
+    (item: EmbyItem) => {
+      if (item.ServerId && item.ServerId !== currentServerIdRef.current) {
+        const target = serversRef.current.find((s) => s.id === item.ServerId);
+        if (target) {
+          clearMediaCache();
+          setCurrentServer(target.id);
+        }
       }
-    }
-    navigate(`/detail/${item.Id}`, { state: { previewItem: item } });
-  };
+      navigate(`/detail/${item.Id}`, { state: { previewItem: item } });
+    },
+    [clearMediaCache, setCurrentServer, navigate]
+  );
 
   // 结果前端动态过滤（服务器二次筛选与媒体库二次筛选）
   const displayedResults = useMemo(() => {
@@ -339,6 +348,20 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
     }
     return list;
   }, [results, filterServerId, selectedLibraryId]);
+
+  const shouldVirtualizeResults = displayedResults.length > 60;
+  const virtualGrid = useVirtualPosterGrid({
+    itemCount: displayedResults.length,
+    enabled: shouldVirtualizeResults,
+    active: isActive,
+    gapPx: 16,
+    metaHeightPx: 54,
+    overscanRows: 3,
+    resolveColumns: resolveSearchGridColumns,
+  });
+  const visibleResults = shouldVirtualizeResults
+    ? displayedResults.slice(virtualGrid.startItemIndex, virtualGrid.endItemIndex + 1)
+    : displayedResults;
 
   // 统计信息
   const activeScopeServer = servers.find((s) => s.id === searchScope);
@@ -690,28 +713,40 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
               )}
             </div>
 
-            {/* 结果网格 */}
+            {/* 结果网格（超过 60 项自动启用虚拟窗口裁剪，降低跨服聚合 DOM 开销） */}
             {displayedResults.length > 0 ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                {displayedResults.map((item) => (
-                  <MediaCard
-                    key={`${item.ServerId || 'srv'}_${item.Id}`}
-                    item={item}
-                    serverUrl={item.ServerUrl || currentServer?.url}
-                    serverBadge={item.ServerName}
-                    onClick={handleCardClick}
-                    aspectRatio="poster"
-                    badge={
-                      item.LibraryName
-                        ? item.LibraryName
-                        : item.Type === 'Series'
-                        ? '剧集'
-                        : item.Type === 'Movie'
-                        ? '电影'
-                        : undefined
-                    }
-                  />
-                ))}
+              <div
+                ref={virtualGrid.gridRef}
+                style={
+                  shouldVirtualizeResults
+                    ? {
+                        paddingTop: `${virtualGrid.paddingTop}px`,
+                        paddingBottom: `${virtualGrid.paddingBottom}px`,
+                      }
+                    : undefined
+                }
+              >
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+                  {visibleResults.map((item) => (
+                    <MediaCard
+                      key={`${item.ServerId || 'srv'}_${item.Id}`}
+                      item={item}
+                      serverUrl={item.ServerUrl || currentServer?.url}
+                      serverBadge={item.ServerName}
+                      onClick={handleCardClick}
+                      aspectRatio="poster"
+                      badge={
+                        item.LibraryName
+                          ? item.LibraryName
+                          : item.Type === 'Series'
+                          ? '剧集'
+                          : item.Type === 'Movie'
+                          ? '电影'
+                          : undefined
+                      }
+                    />
+                  ))}
+                </div>
               </div>
             ) : (
               !loading && (

@@ -48,6 +48,7 @@ type ActivePanelType =
 
 export const OsdOverlayPage: React.FC = () => {
   const [sync, setSync] = useState<OsdSyncPayload | null>(null);
+  const [hasSyncedStore, setHasSyncedStore] = useState(false);
   const [comments, setComments] = useState<OsdCommentsPayload>([]);
   const [rawComments, setRawComments] = useState<OsdRawCommentsPayload>([]);
   const [osdVisible, setOsdVisible] = useState(true);
@@ -170,18 +171,18 @@ export const OsdOverlayPage: React.FC = () => {
       }
       setSync(payload);
 
-      if (
-        payload.storeSnapshot &&
-        payload.storeSnapshot.revision !== lastStoreRevisionRef.current
-      ) {
-        lastStoreRevisionRef.current = payload.storeSnapshot.revision;
-        applyingRemoteStoreRef.current = true;
-        try {
-          usePlayerStore
-            .getState()
-            .applyRemoteStoreSnapshot(payload.storeSnapshot, false);
-        } finally {
-          applyingRemoteStoreRef.current = false;
+      if (payload.storeSnapshot) {
+        setHasSyncedStore(true);
+        if (payload.storeSnapshot.revision !== lastStoreRevisionRef.current) {
+          lastStoreRevisionRef.current = payload.storeSnapshot.revision;
+          applyingRemoteStoreRef.current = true;
+          try {
+            usePlayerStore
+              .getState()
+              .applyRemoteStoreSnapshot(payload.storeSnapshot, false);
+          } finally {
+            applyingRemoteStoreRef.current = false;
+          }
         }
       }
 
@@ -599,17 +600,17 @@ export const OsdOverlayPage: React.FC = () => {
     };
   }, [resetHideTimer, send, contextMenu.visible, isProxyModalOpen, activePanel]);
 
-  const effectiveDanmakuStyle = sync?.storeSnapshot ? danmakuSettings : sync?.danmakuStyle;
-  const effectiveDanmakuVisible = sync?.storeSnapshot
+  const effectiveDanmakuStyle = hasSyncedStore ? danmakuSettings : sync?.danmakuStyle;
+  const effectiveDanmakuVisible = hasSyncedStore
     ? danmakuSettings.visible
     : sync?.danmakuVisible ?? true;
-  const effectiveShowHeatmap = sync?.storeSnapshot
+  const effectiveShowHeatmap = hasSyncedStore
     ? danmakuSettings.showHeatmap
     : sync?.showHeatmap ?? true;
-  const effectiveShowRemainingTime = sync?.storeSnapshot
+  const effectiveShowRemainingTime = hasSyncedStore
     ? playerPreferences.showRemainingTime
     : sync?.showRemainingTime ?? false;
-  const effectiveVideoAspect = sync?.storeSnapshot
+  const effectiveVideoAspect = hasSyncedStore
     ? playerPreferences.videoAspect
     : 'auto';
 

@@ -132,6 +132,24 @@ mod tests {
             .expect("should read across chunk boundary");
         assert_eq!(read_back, data[CHUNK_SIZE - 10..CHUNK_SIZE + 22]);
 
+        // 零拷贝分块视图跨越 chunk 边界时先返回首块尾段，再返回次块头段
+        let view1 = store
+            .read_cached_chunk_view(100 + CHUNK_SIZE as u64 - 10, 32)
+            .expect("view1");
+        assert_eq!(view1.as_slice(), &data[CHUNK_SIZE - 10..CHUNK_SIZE]);
+        let view2 = store
+            .read_cached_chunk_view(100 + CHUNK_SIZE as u64, 22)
+            .expect("view2");
+        assert_eq!(view2.as_slice(), &data[CHUNK_SIZE..CHUNK_SIZE + 22]);
+
+        // 当读者仍持有尾部 chunk 的 Arc 视图时继续向末尾追加，写入触发 COW 且旧视图内容保持不变
+        let tail_view = store
+            .read_cached_chunk_view(100 + size as u64 - 16, 16)
+            .expect("tail view");
+        let tail_snapshot = tail_view.as_slice().to_vec();
+        store.write_at(100 + size as u64, &[42u8; 32]);
+        assert_eq!(tail_view.as_slice(), tail_snapshot.as_slice());
+
         store.clear_and_shrink();
         assert_eq!(store.total_cached_bytes(), 0);
         assert!(store.is_empty());

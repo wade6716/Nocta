@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
@@ -13,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex as AsyncMutex;
 
 const DEFAULT_HTTP_USER_AGENT: &str = concat!("Nocta/", env!("CARGO_PKG_VERSION"), " (Desktop; EmbyClient)");
-const SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(3);
+const SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(12);
 const BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,8 +65,9 @@ impl Default for RuntimeProxyState {
     }
 }
 
-static RUNTIME_PROXY_STATE: OnceLock<RwLock<RuntimeProxyState>> = OnceLock::new();
+static RUNTIME_PROXY_STATE: OnceLock<RwLock<Arc<RuntimeProxyState>>> = OnceLock::new();
 static SYSTEM_PROXY_CACHE: OnceLock<RwLock<Option<(Instant, SystemProxyInfo)>>> = OnceLock::new();
+static SYSTEM_PROXY_REFRESHING: AtomicBool = AtomicBool::new(false);
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static OBSERVED_HOST_EMIT_CACHE: OnceLock<RwLock<HashMap<(String, String, String), Instant>>> =
     OnceLock::new();
@@ -83,6 +85,8 @@ pub struct ObservedEmbyHostPayload {
 
 pub fn init_app_handle(app_handle: &AppHandle) {
     let _ = APP_HANDLE.set(app_handle.clone());
+    // 启动阶段后台预热系统代理探测缓存，避免首批图片/API 请求触发冷启动同步阻塞
+    trigger_system_proxy_background_refresh();
 }
 
 fn observed_host_emit_cache() -> &'static RwLock<HashMap<(String, String, String), Instant>> {
@@ -158,8 +162,8 @@ pub fn emit_observed_emby_host(origin_url: &str, observed_url: &str, category: &
     }
 }
 
-fn runtime_state() -> &'static RwLock<RuntimeProxyState> {
-    RUNTIME_PROXY_STATE.get_or_init(|| RwLock::new(RuntimeProxyState::default()))
+fn runtime_state() -> &'static RwLock<Arc<RuntimeProxyState>> {
+    RUNTIME_PROXY_STATE.get_or_init(|| RwLock::new(Arc::new(RuntimeProxyState::default())))
 }
 
 fn system_proxy_cache() -> &'static RwLock<Option<(Instant, SystemProxyInfo)>> {
@@ -379,9 +383,41 @@ pub fn detect_system_proxy() -> SystemProxyInfo {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let mut sysproxy_url: Option<String> = None;
+        // macOS 优先单次调用 scutil --proxy（已完整包含 HTTP/HTTPS/SOCKS 与 ExceptionsList/ExcludeSimpleHostnames），
+        // 避免先触发 sysproxy(networksetup) 再触发 scutil 的双重子进程开销；仅 scutil 不可用时回退 sysproxy。
+        if let Some(info) = detect_macos_scutil_proxy() {
+            for rule in info.bypass {
+                if !bypass.contains(&rule) {
+                    bypass.push(rule);
+                }
+            }
+            if info.enabled && info.url.is_some() {
+                return SystemProxyInfo {
+                    enabled: true,
+                    url: info.url,
+                    bypass,
+                };
+            }
+        } else if let Ok(sys) = sysproxy::Sysproxy::get_system_proxy() {
+            for rule in parse_bypass_rules(&sys.bypass) {
+                if !bypass.contains(&rule) {
+                    bypass.push(rule);
+                }
+            }
+            if sys.enable && !sys.host.is_empty() && sys.port > 0 {
+                return SystemProxyInfo {
+                    enabled: true,
+                    url: Some(format!("http://{}:{}", sys.host, sys.port)),
+                    bypass,
+                };
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
         if let Ok(sys) = sysproxy::Sysproxy::get_system_proxy() {
             for rule in parse_bypass_rules(&sys.bypass) {
                 if !bypass.contains(&rule) {
@@ -389,35 +425,9 @@ pub fn detect_system_proxy() -> SystemProxyInfo {
                 }
             }
             if sys.enable && !sys.host.is_empty() && sys.port > 0 {
-                sysproxy_url = Some(format!("http://{}:{}", sys.host, sys.port));
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        let scutil_info = detect_macos_scutil_proxy();
-        #[cfg(target_os = "macos")]
-        if let Some(ref info) = scutil_info {
-            for rule in &info.bypass {
-                if !bypass.contains(rule) {
-                    bypass.push(rule.clone());
-                }
-            }
-        }
-
-        if let Some(url) = sysproxy_url {
-            return SystemProxyInfo {
-                enabled: true,
-                url: Some(url),
-                bypass,
-            };
-        }
-
-        #[cfg(target_os = "macos")]
-        if let Some(info) = scutil_info {
-            if info.enabled && info.url.is_some() {
                 return SystemProxyInfo {
                     enabled: true,
-                    url: info.url,
+                    url: Some(format!("http://{}:{}", sys.host, sys.port)),
                     bypass,
                 };
             }
@@ -440,13 +450,50 @@ pub fn detect_system_proxy() -> SystemProxyInfo {
     }
 }
 
+struct SystemProxyRefreshGuard;
+
+impl Drop for SystemProxyRefreshGuard {
+    fn drop(&mut self) {
+        SYSTEM_PROXY_REFRESHING.store(false, Ordering::Release);
+    }
+}
+
+fn trigger_system_proxy_background_refresh() {
+    if SYSTEM_PROXY_REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nocta-sysproxy-refresh".to_string())
+        .spawn(|| {
+            let _guard = SystemProxyRefreshGuard;
+            let fresh = detect_system_proxy();
+            if let Ok(mut guard) = system_proxy_cache().write() {
+                *guard = Some((Instant::now(), fresh));
+            }
+        });
+    if spawned.is_err() {
+        SYSTEM_PROXY_REFRESHING.store(false, Ordering::Release);
+    }
+}
+
 pub fn detect_system_proxy_cached() -> SystemProxyInfo {
-    if let Ok(guard) = system_proxy_cache().read() {
+    let stale_hit = if let Ok(guard) = system_proxy_cache().read() {
         if let Some((captured_at, ref info)) = *guard {
             if captured_at.elapsed() < SYSTEM_PROXY_CACHE_TTL {
                 return info.clone();
             }
+            Some(info.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    // Stale-While-Revalidate：已有缓存样本时立即返回并在后台线程刷新，绝不在 Tokio worker 同步阻塞探测
+    if let Some(stale) = stale_hit {
+        trigger_system_proxy_background_refresh();
+        return stale;
     }
 
     let fresh = detect_system_proxy();
@@ -700,7 +747,7 @@ pub fn sync_runtime_proxy_config(config: RuntimeProxySyncPayload) -> Result<(), 
     let mut guard = runtime_state()
         .write()
         .map_err(|_| "RuntimeProxyState 锁异常".to_string())?;
-    *guard = next;
+    *guard = Arc::new(next);
     Ok(())
 }
 
@@ -754,8 +801,8 @@ pub fn resolve_runtime_proxy_policy(target_url: &str) -> ResolvedRuntimeProxyPol
     let normalized_target = target_url.trim().to_ascii_lowercase();
     let state = runtime_state()
         .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+        .map(|g| Arc::clone(&g))
+        .unwrap_or_else(|_| Arc::new(RuntimeProxyState::default()));
 
     let user_agent = state
         .server_user_agents

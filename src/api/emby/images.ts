@@ -368,18 +368,19 @@ export function resolveItemBackdropUrl(
 export function resolveItemLogoUrl(
   serverUrl: string,
   item: EmbyItem,
-  options: { maxWidth?: number; quality?: number } = {}
+  options: { maxWidth?: number; quality?: number; format?: 'webp' | 'png' } = {}
 ): string {
   if (!serverUrl || !item?.Id) return '';
   const maxWidth = options.maxWidth ?? 600;
   const quality = options.quality ?? 90;
+  const format = options.format ?? 'webp';
 
   if (item.ImageTags?.Logo) {
     return buildItemImageUrl(serverUrl, item.Id, item.ImageTags.Logo, {
       type: 'Logo',
       maxWidth,
       quality,
-      format: 'png',
+      format,
     });
   }
   if (item.ParentLogoItemId && item.ParentLogoImageTag) {
@@ -387,7 +388,7 @@ export function resolveItemLogoUrl(
       type: 'Logo',
       maxWidth,
       quality,
-      format: 'png',
+      format,
     });
   }
   if (item.SeriesId && item.ParentLogoImageTag) {
@@ -395,7 +396,7 @@ export function resolveItemLogoUrl(
       type: 'Logo',
       maxWidth,
       quality,
-      format: 'png',
+      format,
     });
   }
   return '';

@@ -87,20 +87,35 @@ export function useMacOsdOverlaySync({
   }, [canUseMacOsdOverlay]);
 
   const lastSyncedKeyRef = useRef<string | null>(null);
+  const lastSyncedStoreRevisionRef = useRef<number>(-1);
+
+  const buildOutgoingSyncPayload = (
+    payload: OsdSyncPayload,
+    forceFullStore: boolean
+  ): OsdSyncPayload => {
+    const rev = payload.storeSnapshot?.revision ?? 0;
+    const includeStore = forceFullStore || rev !== lastSyncedStoreRevisionRef.current;
+    if (includeStore && payload.storeSnapshot) {
+      lastSyncedStoreRevisionRef.current = rev;
+    }
+    return {
+      ...payload,
+      currentTime: liveTimeRef.current ?? payload.currentTime,
+      storeSnapshot: includeStore ? payload.storeSnapshot : undefined,
+    };
+  };
 
   useEffect(() => {
     if (!osdOverlayActive) {
       lastSyncedKeyRef.current = null;
+      lastSyncedStoreRevisionRef.current = -1;
       return;
     }
 
-    const pushFullSync = () => {
+    const pushFullSync = (forceFullStore = true) => {
       const payload = osdSyncPayloadRef.current;
       if (!payload) return;
-      void emit(OSD_OVERLAY_SYNC_EVENT, {
-        ...payload,
-        currentTime: liveTimeRef.current ?? payload.currentTime,
-      });
+      void emit(OSD_OVERLAY_SYNC_EVENT, buildOutgoingSyncPayload(payload, forceFullStore));
     };
 
     const pushTick = () => {
@@ -137,11 +152,11 @@ export function useMacOsdOverlaySync({
       void emit(OSD_OVERLAY_TICK_EVENT, tick);
     };
 
-    pushFullSync();
+    pushFullSync(true);
     lastSyncedKeyRef.current = instantSyncKey;
     const timer = window.setInterval(pushTick, 200);
     const unlistenReady = listen(OSD_OVERLAY_READY_EVENT, () => {
-      pushFullSync();
+      pushFullSync(true);
       void emit(OSD_OVERLAY_RAW_COMMENTS_EVENT, osdRawCommentsRef.current);
     });
 
@@ -151,17 +166,14 @@ export function useMacOsdOverlaySync({
     };
   }, [osdOverlayActive, liveTimeRef]);
 
-  // 关键交互状态/元数据变化时零延迟推送完整 `osd:sync`
+  // 关键交互状态/元数据变化时零延迟推送 `osd:sync`（仅在 Store 修订号变动时附带大体积 storeSnapshot）
   useEffect(() => {
     if (!osdOverlayActive) return;
     if (lastSyncedKeyRef.current === instantSyncKey) return;
     lastSyncedKeyRef.current = instantSyncKey;
     const payload = osdSyncPayloadRef.current;
     if (!payload) return;
-    void emit(OSD_OVERLAY_SYNC_EVENT, {
-      ...payload,
-      currentTime: liveTimeRef.current ?? payload.currentTime,
-    });
+    void emit(OSD_OVERLAY_SYNC_EVENT, buildOutgoingSyncPayload(payload, false));
   }, [osdOverlayActive, instantSyncKey, liveTimeRef]);
 
   // 仅同步一次原始弹幕；浮层侧自行在 Web Worker 内按同步的 danmakuSettings 格式化，消除重复大包 IPC

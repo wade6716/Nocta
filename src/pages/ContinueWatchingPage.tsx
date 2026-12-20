@@ -1139,7 +1139,7 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
               return (
                 <div
                   key={itemKey}
-                  className="group rounded-2xl bg-[#131826]/80 hover:bg-[#171d2e] border border-white/[0.08] hover:border-[#38BDF8]/40 p-3.5 transition-all duration-200 flex flex-col md:flex-row items-stretch md:items-center gap-4 shadow-md shadow-black/25"
+                  className="cv-auto-card group rounded-2xl bg-[#131826]/80 hover:bg-[#171d2e] border border-white/[0.08] hover:border-[#38BDF8]/40 p-3.5 transition-all duration-200 flex flex-col md:flex-row items-stretch md:items-center gap-4 shadow-md shadow-black/25"
                 >
                   {/* 1. 左侧 16:9 剧照 */}
                   <button
@@ -1155,6 +1155,7 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
                         src={thumbUrl}
                         alt={mainTitle}
                         loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover transition-transform duration-300 group-hover/thumb:scale-105"
                         onError={(e) => {
                           const target = e.currentTarget;
@@ -1412,7 +1413,7 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
             return (
               <div
                 key={itemKey}
-                className="group rounded-2xl bg-[#131826]/80 hover:bg-[#171d2e] border border-white/[0.08] hover:border-[#38BDF8]/40 p-3.5 transition-all duration-200 flex flex-col md:flex-row items-stretch md:items-center gap-4 shadow-md shadow-black/25"
+                className="cv-auto-card group rounded-2xl bg-[#131826]/80 hover:bg-[#171d2e] border border-white/[0.08] hover:border-[#38BDF8]/40 p-3.5 transition-all duration-200 flex flex-col md:flex-row items-stretch md:items-center gap-4 shadow-md shadow-black/25"
               >
                 {/* 1. 左侧 16:9 剧照 */}
                 <button
@@ -1428,6 +1429,7 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
                       src={thumbUrl}
                       alt={item.Name}
                       loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover transition-transform duration-300 group-hover/thumb:scale-105"
                       onError={(e) => {
                         const target = e.currentTarget;

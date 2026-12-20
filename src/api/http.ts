@@ -124,29 +124,51 @@ export function formatProxyUrl(config: ProxyConfig): string | undefined {
 }
 
 let cachedSystemProxy: { time: number; result: SystemProxyResult } | null = null;
+let inflightSystemProxyPromise: Promise<SystemProxyResult> | null = null;
+const SYSTEM_PROXY_FRONTEND_CACHE_TTL_MS = 10_000;
 
 /**
  * 调用 Rust 后端跨平台获取系统代理 (Windows / macOS / Linux)
+ * 内置 Singleflight 并发合并：多服联合检索或冷启动并发请求共享同一笔 IPC 探测。
  */
 export async function fetchSystemProxy(forceRefresh = false): Promise<SystemProxyResult> {
   const now = Date.now();
-  if (!forceRefresh && cachedSystemProxy && now - cachedSystemProxy.time < 3000) {
+  if (
+    !forceRefresh &&
+    cachedSystemProxy &&
+    now - cachedSystemProxy.time < SYSTEM_PROXY_FRONTEND_CACHE_TTL_MS
+  ) {
     return cachedSystemProxy.result;
   }
 
-  if (isTauriEnvironment()) {
-    try {
-      const res = await proxyCommands.getSystemProxy();
-      cachedSystemProxy = { time: now, result: res };
-      return res;
-    } catch (e) {
-      console.warn('[Fetch System Proxy Error]', e);
-    }
+  if (!forceRefresh && inflightSystemProxyPromise) {
+    return inflightSystemProxyPromise;
   }
 
-  const fallback: SystemProxyResult = { enabled: false, url: null };
-  cachedSystemProxy = { time: now, result: fallback };
-  return fallback;
+  const task: Promise<SystemProxyResult> = (async () => {
+    if (isTauriEnvironment()) {
+      try {
+        const res = await proxyCommands.getSystemProxy();
+        cachedSystemProxy = { time: Date.now(), result: res };
+        return res;
+      } catch (e) {
+        console.warn('[Fetch System Proxy Error]', e);
+      }
+    }
+
+    const fallback: SystemProxyResult = { enabled: false, url: null };
+    cachedSystemProxy = { time: Date.now(), result: fallback };
+    return fallback;
+  })();
+
+  inflightSystemProxyPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (inflightSystemProxyPromise === task) {
+      inflightSystemProxyPromise = null;
+    }
+  }
 }
 
 /**

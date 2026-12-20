@@ -3,7 +3,14 @@ import test from 'node:test';
 import {
   computeVirtualRange,
   resolvePosterGridColumns,
+  resolveSearchGridColumns,
 } from '../src/hooks/useVirtualWindow.ts';
+import {
+  base64ToUint8Array,
+  decryptData,
+  encryptData,
+  uint8ArrayToBase64,
+} from '../src/utils/crypto.ts';
 import {
   computeDanmakuHeatmapAndPeaks,
   suggestDanmakuOffsetAlignment,
@@ -63,6 +70,42 @@ test('resolvePosterGridColumns matches LibraryPage responsive breakpoints', () =
   assert.equal(resolvePosterGridColumns(1024), 5);
   assert.equal(resolvePosterGridColumns(1280), 6);
   assert.equal(resolvePosterGridColumns(1536), 7);
+});
+
+test('resolveSearchGridColumns matches SearchPage responsive breakpoints', () => {
+  assert.equal(resolveSearchGridColumns(400), 2);
+  assert.equal(resolveSearchGridColumns(640), 3);
+  assert.equal(resolveSearchGridColumns(768), 4);
+  assert.equal(resolveSearchGridColumns(1024), 6);
+  assert.equal(resolveSearchGridColumns(1600), 6);
+});
+
+test('chunked Base64 encoding and AES-GCM crypto roundtrip handle large multi-chunk payloads', async () => {
+  assert.equal(uint8ArrayToBase64(new Uint8Array(0)), '');
+  assert.equal(base64ToUint8Array('').byteLength, 0);
+
+  // 超过 16 KiB 分块阈值数倍的二进制数据（140 KiB），验证跨块边界拼接准确性
+  const large = new Uint8Array(140 * 1024 + 13);
+  for (let i = 0; i < large.length; i++) {
+    large[i] = (i * 31 + 7) & 0xff;
+  }
+  const encoded = uint8ArrayToBase64(large);
+  const decoded = base64ToUint8Array(encoded);
+  assert.equal(decoded.byteLength, large.byteLength);
+  assert.deepEqual(decoded, large);
+
+  const sampleJson = JSON.stringify({
+    note: 'Nocta sync perf payload',
+    entries: Array.from({ length: 200 }, (_, i) => ({ id: `ep-${i}`, offset: i * 0.5 })),
+  });
+  const encrypted = await encryptData(sampleJson, 'test-passphrase-123');
+  const decrypted = await decryptData(
+    encrypted.ciphertext,
+    encrypted.iv,
+    encrypted.salt,
+    'test-passphrase-123'
+  );
+  assert.equal(decrypted, sampleJson);
 });
 
 test('transformDanmakuCommentsFast shares flyweight style objects and does not mutate base style on duplicate merge', () => {

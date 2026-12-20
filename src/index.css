@@ -94,6 +94,12 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   contain-intrinsic-size: auto 340px;
 }
 
+/* Off-screen history / favorite card layout & paint isolation */
+.cv-auto-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 156px;
+}
+
 /* ============================================================================
  * Apple TV+ Neutral Liquid Glass Material System (Light & Dark Vibrancy)
  * ============================================================================ */

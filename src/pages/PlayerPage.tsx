@@ -110,13 +110,45 @@ import { getOrFetchSeriesDetailForLedger } from '../services/watchHistoryRecorde
 const IS_MACOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 const RATE_STEPS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
 
-// 局部订阅高频播放进度，防止 250ms 刷新唤醒 PlayerPage 整树重渲染
-const PlayerOsdWithLiveTime: React.FC<
-  Omit<React.ComponentProps<typeof PlayerOsd>, 'currentTime'>
-> = React.memo((props) => {
-  const currentTime = usePlaybackTimeStore((s) => s.currentTime);
+type PlayerOsdLiveProps = Omit<React.ComponentProps<typeof PlayerOsd>, 'currentTime'>;
+
+function areHiddenOsdPropsEqual(prev: PlayerOsdLiveProps, next: PlayerOsdLiveProps): boolean {
+  // 控制栏隐藏态（95% 观影稳态）跳过低频网速/遥测变化引发的 1700 行 OSD 组件重算，仅当可见或中间点击层属性变化时重绘
+  if (!prev.visible && !next.visible) {
+    return (
+      prev.disableCenterClick === next.disableCenterClick &&
+      prev.onVideoClick === next.onVideoClick &&
+      prev.onVideoDoubleClick === next.onVideoDoubleClick &&
+      prev.onBottomBarMetricsChange === next.onBottomBarMetricsChange
+    );
+  }
+  const keys = Object.keys(next) as Array<keyof PlayerOsdLiveProps>;
+  if (keys.length !== Object.keys(prev).length) return false;
+  for (const k of keys) {
+    if (!Object.is(prev[k], next[k])) return false;
+  }
+  return true;
+}
+
+// 局部按需订阅高频播放进度：隐藏态退订 250ms 唤醒，显式唤起首帧同步读取实时时间
+const PlayerOsdWithLiveTime: React.FC<PlayerOsdLiveProps> = React.memo((props) => {
+  const subscribedTime = usePlaybackTimeStore((s) => (props.visible ? s.currentTime : -1));
+  const currentTime = props.visible
+    ? subscribedTime
+    : usePlaybackTimeStore.getState().currentTime;
   return <PlayerOsd {...props} currentTime={currentTime} />;
-});
+}, areHiddenOsdPropsEqual);
+
+function slimEpisodeForOverlay(ep: EmbyItem): EmbyItem {
+  const hasLongOverview = Boolean(ep.Overview && ep.Overview.length > 120);
+  const hasSources = Boolean(ep.MediaSources?.length);
+  if (!hasLongOverview && !hasSources) return ep;
+  const { MediaSources: _sources, ...rest } = ep;
+  if (hasLongOverview && rest.Overview) {
+    rest.Overview = `${rest.Overview.slice(0, 120)}…`;
+  }
+  return rest;
+}
 
 export const PlayerPage: React.FC = () => {
   const { itemId } = useParams<{ itemId: string }>();
@@ -2765,8 +2797,9 @@ export const PlayerPage: React.FC = () => {
   resetHideTimerRef.current = resetHideTimer;
 
   // macOS 原生全屏时，mpv 窗口会盖住 WebView；改用独立透明浮层承载 OSD 与弹幕。
-  // 其他平台与窗口模式完全沿用原有单窗口渲染路径。
+  // 其他平台与非全屏窗口态直接短路跳过大对象构建，彻底消除无谓堆分配与字符串拼接。
   const canUseMacOsdOverlay = isTauriEnvironment() && IS_MACOS && engineType === 'mpv';
+  const shouldSyncMacOsd = canUseMacOsdOverlay && isFullscreen && !videoError;
 
   // 顶部标题旁画质微标（如 4K · HDR）
   const vStream = mediaSource?.MediaStreams?.find((s) => s.Type === 'Video');
@@ -2776,175 +2809,183 @@ export const PlayerPage: React.FC = () => {
   if (vStream?.VideoRange && vStream.VideoRange !== 'SDR') specParts.push(vStream.VideoRange);
   const videoSpecLabel = specParts.join(' · ') || undefined;
 
-  const livePlayerState = usePlayerStore.getState();
-  const osdSyncPayload: OsdSyncPayload | null = item
-    ? {
-        title: item.Name,
-        subtitle: item.SeriesName
-          ? `${item.SeriesName} · 第 ${item.IndexNumber || 1} 集`
-          : undefined,
+  const overlayEpisodes = useMemo(
+    () => (shouldSyncMacOsd ? episodes.map(slimEpisodeForOverlay) : []),
+    [shouldSyncMacOsd, episodes]
+  );
+
+  const livePlayerState = shouldSyncMacOsd ? usePlayerStore.getState() : null;
+  const osdSyncPayload: OsdSyncPayload | null =
+    shouldSyncMacOsd && item && livePlayerState
+      ? {
+          title: item.Name,
+          subtitle: item.SeriesName
+            ? `${item.SeriesName} · 第 ${item.IndexNumber || 1} 集`
+            : undefined,
+          paused,
+          currentTime: lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime,
+          duration: effectiveDuration,
+          volume,
+          playbackRate,
+          networkSpeed,
+          engineType,
+          videoSpecLabel,
+          telemetry,
+          proxyInfo,
+          chapters,
+          danmakuHeatmap,
+          danmakuPeakPhrases,
+          showHeatmap: danmakuSettings.showHeatmap,
+          showRemainingTime: playerPreferences.showRemainingTime,
+          abLoopA,
+          abLoopB,
+          longPressSpeed: playerPreferences.longPressSpeed,
+          miniHud: miniHud
+            ? {
+                id: miniHud.id,
+                icon: miniHud.icon,
+                label: miniHud.label,
+                subLabel: miniHud.subLabel,
+                progress: miniHud.progress,
+                progressWarn: miniHud.progressWarn,
+              }
+            : null,
+          fastForwardRate,
+          danmakuVisible: danmakuSettings.visible,
+          danmakuCount: rawComments.length,
+          danmakuOffset: savedOffset,
+          matchedTitle,
+          audioTracks,
+          subtitleTracks,
+          selectedAudioId,
+          selectedSubtitleId,
+          selectedSecondarySubtitleId,
+          danmakuStyle: {
+            speed: danmakuSettings.speed,
+            opacity: danmakuSettings.opacity,
+            area: danmakuSettings.area,
+            maxLines: danmakuSettings.maxLines,
+            bottomMargin: danmakuSettings.bottomMargin,
+          },
+          isLoading: isLoadingVideo,
+          isBuffering,
+          hasFirstFrame,
+          skipSegments: currentSkipSegments || null,
+          outroToast: {
+            visible: Boolean(outroToast),
+            remainingMs: outroRemainingMs,
+            totalMs: outroToast?.totalMs ?? OUTRO_TOAST_MS,
+          },
+          skipNotice,
+          skipOutroAction: skipSettings.skipOutroAction,
+          item,
+          mediaSource,
+          availableMediaSources,
+          streamUrl: upstreamStreamUrlRef.current || currentStreamUrl || streamUrl,
+          currentServerName: currentServer?.name,
+          currentServerUrl: currentServer?.url,
+          userAgent: currentUserAgent,
+          seasons,
+          selectedSeasonId,
+          episodes: overlayEpisodes,
+          episodesLoading,
+          hasNextEpisode: !!nextEpisode,
+          hasPrevEpisode: !!prevEpisode,
+          nextEpisode,
+          nextPreloadStatus,
+          mkvCuesStatus: effectiveMkvCues,
+          mkvCuesStatusDetail: effectiveMkvCuesStatus,
+          mkvCuesCoverageSec: effectiveMkvCuesCoverageSec,
+          showSkipIntro,
+          autoNextCountdown,
+          speedHistory,
+          proxyOverride,
+          proxySummaryLabel,
+          layoutKey,
+          videoAspectRatio,
+          isWidescreen,
+          sourceDuration,
+          danmuToast,
+          durationAlert,
+          alignmentSuggestion,
+          stallSwitchHint,
+          resolvedTheme,
+          storeSnapshot: {
+            revision: storeRevisionRef.current,
+            danmakuSettings,
+            playerPreferences,
+            videoLayouts,
+            itemOffsets: livePlayerState.itemOffsets,
+            seriesOffsets: livePlayerState.seriesOffsets,
+            danmakuBindings: livePlayerState.danmakuBindings,
+            seriesDanmakuBindings: livePlayerState.seriesDanmakuBindings,
+            skipSegments: livePlayerState.skipSegments,
+            skipSettings,
+            engineType,
+          },
+        }
+      : null;
+
+  const instantSyncKey = shouldSyncMacOsd
+    ? [
         paused,
-        currentTime: lastValidTimeRef.current || usePlaybackTimeStore.getState().currentTime,
-        duration: effectiveDuration,
-        volume,
+        danmakuSettings.visible,
+        savedOffset,
         playbackRate,
-        networkSpeed,
-        engineType,
-        videoSpecLabel,
-        telemetry,
-        proxyInfo,
-        chapters,
-        danmakuHeatmap,
-        danmakuPeakPhrases,
-        showHeatmap: danmakuSettings.showHeatmap,
-        showRemainingTime: playerPreferences.showRemainingTime,
-        abLoopA,
-        abLoopB,
-        longPressSpeed: playerPreferences.longPressSpeed,
-        miniHud: miniHud
-          ? {
-              id: miniHud.id,
-              icon: miniHud.icon,
-              label: miniHud.label,
-              subLabel: miniHud.subLabel,
-              progress: miniHud.progress,
-              progressWarn: miniHud.progressWarn,
-            }
-          : null,
-        fastForwardRate,
-        danmakuVisible: danmakuSettings.visible,
-        danmakuCount: rawComments.length,
-        danmakuOffset: savedOffset,
-        matchedTitle,
-        audioTracks,
-        subtitleTracks,
+        volume,
         selectedAudioId,
         selectedSubtitleId,
         selectedSecondarySubtitleId,
-        danmakuStyle: {
-          speed: danmakuSettings.speed,
-          opacity: danmakuSettings.opacity,
-          area: danmakuSettings.area,
-          maxLines: danmakuSettings.maxLines,
-          bottomMargin: danmakuSettings.bottomMargin,
-        },
-        isLoading: isLoadingVideo,
+        isLoadingVideo,
         isBuffering,
         hasFirstFrame,
-        skipSegments: currentSkipSegments || null,
-        outroToast: {
-          visible: Boolean(outroToast),
-          remainingMs: outroRemainingMs,
-          totalMs: outroToast?.totalMs ?? OUTRO_TOAST_MS,
-        },
-        skipNotice,
-        skipOutroAction: skipSettings.skipOutroAction,
-        item,
-        mediaSource,
-        availableMediaSources,
-        streamUrl: upstreamStreamUrlRef.current || currentStreamUrl || streamUrl,
-        currentServerName: currentServer?.name,
-        currentServerUrl: currentServer?.url,
-        userAgent: currentUserAgent,
-        seasons,
-        selectedSeasonId,
-        episodes,
-        episodesLoading,
-        hasNextEpisode: !!nextEpisode,
-        hasPrevEpisode: !!prevEpisode,
-        nextEpisode,
-        nextPreloadStatus,
-        mkvCuesStatus: effectiveMkvCues,
-        mkvCuesStatusDetail: effectiveMkvCuesStatus,
-        mkvCuesCoverageSec: effectiveMkvCuesCoverageSec,
+        videoSpecLabel,
+        miniHud?.id ?? 0,
+        fastForwardRate ?? '',
+        outroToast?.deadline ?? 0,
+        skipNotice ?? '',
+        currentSkipSegments?.introEnd ?? '',
+        currentSkipSegments?.outroStart ?? '',
+        currentSkipSegments?.outroOffsetFromEnd ?? '',
+        skipSettings.skipIntroEnabled,
+        skipSettings.skipOutroEnabled,
+        skipSettings.skipOutroAction,
+        playerPreferences.seekStepSeconds,
+        danmuToast ?? '',
+        durationAlert ?? '',
+        alignmentSuggestion?.recommendedOffsetSec ?? '',
+        stallSwitchHint?.visible ? (stallSwitchHint.switching ? 'sw' : 'vis') : '',
+        autoNextCountdown ?? '',
         showSkipIntro,
-        autoNextCountdown,
-        speedHistory,
+        abLoopA ?? '',
+        abLoopB ?? '',
         proxyOverride,
-        proxySummaryLabel,
-        layoutKey,
-        videoAspectRatio,
-        isWidescreen,
-        sourceDuration,
-        danmuToast,
-        durationAlert,
-        alignmentSuggestion,
-        stallSwitchHint,
+        currentUserAgent,
+        selectedSeasonId ?? '',
+        episodes.length,
+        mediaSource?.Id ?? '',
+        availableMediaSources.map((m) => m.Id).join(','),
+        item?.Id ?? '',
+        nextPreloadStatus?.token ?? '',
+        nextPreloadStatus?.status ?? '',
+        Math.floor(nextPreloadStatus?.cachedDurationSec ?? 0),
+        effectiveMkvCues ?? '',
+        effectiveMkvCuesStatus ?? '',
+        effectiveMkvCuesCoverageSec ?? '',
+        matchedTitle ?? '',
+        chapters.length,
+        rawComments.length,
+        danmakuHeatmap.length,
+        seasons.length,
+        episodesLoading,
+        telemetry.hwdecCurrent ?? '',
+        telemetry.videoCodec ?? '',
+        proxyInfo?.mode ?? '',
         resolvedTheme,
-        storeSnapshot: {
-          revision: storeRevisionRef.current,
-          danmakuSettings,
-          playerPreferences,
-          videoLayouts,
-          itemOffsets: livePlayerState.itemOffsets,
-          seriesOffsets: livePlayerState.seriesOffsets,
-          danmakuBindings: livePlayerState.danmakuBindings,
-          seriesDanmakuBindings: livePlayerState.seriesDanmakuBindings,
-          skipSegments: livePlayerState.skipSegments,
-          skipSettings,
-          engineType,
-        },
-      }
-    : null;
-
-  const instantSyncKey = [
-    paused,
-    danmakuSettings.visible,
-    savedOffset,
-    playbackRate,
-    volume,
-    selectedAudioId,
-    selectedSubtitleId,
-    selectedSecondarySubtitleId,
-    isLoadingVideo,
-    isBuffering,
-    hasFirstFrame,
-    videoSpecLabel,
-    miniHud?.id ?? 0,
-    fastForwardRate ?? '',
-    outroToast?.deadline ?? 0,
-    skipNotice ?? '',
-    currentSkipSegments?.introEnd ?? '',
-    currentSkipSegments?.outroStart ?? '',
-    currentSkipSegments?.outroOffsetFromEnd ?? '',
-    skipSettings.skipIntroEnabled,
-    skipSettings.skipOutroEnabled,
-    skipSettings.skipOutroAction,
-    playerPreferences.seekStepSeconds,
-    danmuToast ?? '',
-    durationAlert ?? '',
-    alignmentSuggestion?.recommendedOffsetSec ?? '',
-    stallSwitchHint?.visible ? (stallSwitchHint.switching ? 'sw' : 'vis') : '',
-    autoNextCountdown ?? '',
-    showSkipIntro,
-    abLoopA ?? '',
-    abLoopB ?? '',
-    proxyOverride,
-    currentUserAgent,
-    selectedSeasonId ?? '',
-    episodes.length,
-    mediaSource?.Id ?? '',
-    availableMediaSources.map((m) => m.Id).join(','),
-    item?.Id ?? '',
-    nextPreloadStatus?.token ?? '',
-    nextPreloadStatus?.status ?? '',
-    Math.floor(nextPreloadStatus?.cachedDurationSec ?? 0),
-    effectiveMkvCues ?? '',
-    effectiveMkvCuesStatus ?? '',
-    effectiveMkvCuesCoverageSec ?? '',
-    matchedTitle ?? '',
-    chapters.length,
-    rawComments.length,
-    danmakuHeatmap.length,
-    seasons.length,
-    episodesLoading,
-    telemetry.hwdecCurrent ?? '',
-    telemetry.videoCodec ?? '',
-    proxyInfo?.mode ?? '',
-    resolvedTheme,
-    osdSeekSyncTick,
-    storeRevisionRef.current,
-  ].join('|');
+        osdSeekSyncTick,
+        storeRevisionRef.current,
+      ].join('|')
+    : '';
 
   const { handleOsdCommand } = useOsdCommandRouter({
     volume,
@@ -3096,6 +3137,94 @@ export const PlayerPage: React.FC = () => {
     playerPreferences.subBold,
     playerPreferences.subOverrideAssStyle,
   ]);
+
+  const osdActionBridgeRef = useRef({
+    handleBack,
+    handleHome,
+    handleTogglePlay,
+    handleSeek,
+    handleSeekDelta,
+    updatePlayerPreferences,
+    showRemainingTime: playerPreferences.showRemainingTime,
+    nextEpisode,
+    switchToEpisode,
+    handleVolumeChange,
+    handleRateChange,
+    handleSelectAudioTrack,
+    handleSelectSubtitleTrack,
+    handleTogglePin,
+    handleToggleWindowMode,
+    handleToggleFullscreen,
+    handleMarkIntroEnd,
+    handleMarkOutroStart,
+    handleClearSkipSegment,
+  });
+  osdActionBridgeRef.current = {
+    handleBack,
+    handleHome,
+    handleTogglePlay,
+    handleSeek,
+    handleSeekDelta,
+    updatePlayerPreferences,
+    showRemainingTime: playerPreferences.showRemainingTime,
+    nextEpisode,
+    switchToEpisode,
+    handleVolumeChange,
+    handleRateChange,
+    handleSelectAudioTrack,
+    handleSelectSubtitleTrack,
+    handleTogglePin,
+    handleToggleWindowMode,
+    handleToggleFullscreen,
+    handleMarkIntroEnd,
+    handleMarkOutroStart,
+    handleClearSkipSegment,
+  };
+
+  const stableOsdCallbacks = useMemo(
+    () => ({
+      onBack: () => osdActionBridgeRef.current.handleBack(),
+      onHome: () => osdActionBridgeRef.current.handleHome(),
+      onTogglePlay: () => osdActionBridgeRef.current.handleTogglePlay(false),
+      onSeek: (sec: number) => osdActionBridgeRef.current.handleSeek(sec),
+      onSeekDelta: (delta: number) => osdActionBridgeRef.current.handleSeekDelta(delta),
+      onSeekStepChange: (seconds: number) =>
+        osdActionBridgeRef.current.updatePlayerPreferences({ seekStepSeconds: seconds }),
+      onToggleRemainingTime: () =>
+        osdActionBridgeRef.current.updatePlayerPreferences({
+          showRemainingTime: !osdActionBridgeRef.current.showRemainingTime,
+        }),
+      onNextEpisode: () => {
+        const ep = osdActionBridgeRef.current.nextEpisode;
+        if (ep) void osdActionBridgeRef.current.switchToEpisode(ep);
+      },
+      onVolumeChange: (v: number) => osdActionBridgeRef.current.handleVolumeChange(v, false),
+      onRateChange: (r: number) => osdActionBridgeRef.current.handleRateChange(r, false),
+      onToggleDanmakuDrawer: () =>
+        setActivePanel((p) => (p === 'danmaku' ? 'none' : 'danmaku')),
+      onToggleVideoProPanel: () =>
+        setActivePanel((p) => (p === 'videoPro' ? 'none' : 'videoPro')),
+      onToggleEpisodeDrawer: () =>
+        setActivePanel((p) => (p === 'episodes' ? 'none' : 'episodes')),
+      onToggleNetworkPopover: () =>
+        setActivePanel((p) => (p === 'network' ? 'none' : 'network')),
+      onTogglePlaybackInfo: () => setActivePanel((p) => (p === 'info' ? 'none' : 'info')),
+      onSelectAudioTrack: (id: string | null) =>
+        osdActionBridgeRef.current.handleSelectAudioTrack(id),
+      onSelectSubtitleTrack: (id: string | null) =>
+        osdActionBridgeRef.current.handleSelectSubtitleTrack(id),
+      onTogglePin: () => void osdActionBridgeRef.current.handleTogglePin(),
+      onMinimizeWindow: () => getCurrentWindow().minimize().catch(() => {}),
+      onCloseWindow: () => getCurrentWindow().close().catch(() => {}),
+      onToggleWindowMode: () => void osdActionBridgeRef.current.handleToggleWindowMode(),
+      onToggleFullscreen: () => void osdActionBridgeRef.current.handleToggleFullscreen(),
+      onMarkIntroEnd: () => osdActionBridgeRef.current.handleMarkIntroEnd(),
+      onMarkOutroStart: () => osdActionBridgeRef.current.handleMarkOutroStart(),
+      onClearSkipSegment: (field: 'introEnd' | 'outroStart') =>
+        osdActionBridgeRef.current.handleClearSkipSegment(field),
+    }),
+    []
+  );
 
   if (!item) {
     return (
@@ -3251,11 +3380,9 @@ export const PlayerPage: React.FC = () => {
         abLoopA={abLoopA}
         abLoopB={abLoopB}
         showRemainingTime={playerPreferences.showRemainingTime}
-        onToggleRemainingTime={() =>
-          updatePlayerPreferences({ showRemainingTime: !playerPreferences.showRemainingTime })
-        }
+        onToggleRemainingTime={stableOsdCallbacks.onToggleRemainingTime}
         hasNextEpisode={!!nextEpisode}
-        onNextEpisode={() => nextEpisode && switchToEpisode(nextEpisode)}
+        onNextEpisode={stableOsdCallbacks.onNextEpisode}
         availableMediaSources={availableMediaSources}
         activeMediaSourceId={mediaSource?.Id}
         onSelectMediaSource={switchMediaSource}
@@ -3280,40 +3407,34 @@ export const PlayerPage: React.FC = () => {
         isEpisodeDrawerOpen={activePanel === 'episodes'}
         isNetworkPopoverOpen={activePanel === 'network'}
         isPlaybackInfoOpen={activePanel === 'info'}
-        onBack={handleBack}
-        onHome={handleHome}
-        onTogglePlay={() => handleTogglePlay(false)}
-        onSeek={handleSeek}
-        onSeekDelta={(delta) => handleSeekDelta(delta)}
-        onSeekStepChange={(seconds) => updatePlayerPreferences({ seekStepSeconds: seconds })}
-        onVolumeChange={(v) => handleVolumeChange(v, false)}
-        onRateChange={(r) => handleRateChange(r, false)}
+        onBack={stableOsdCallbacks.onBack}
+        onHome={stableOsdCallbacks.onHome}
+        onTogglePlay={stableOsdCallbacks.onTogglePlay}
+        onSeek={stableOsdCallbacks.onSeek}
+        onSeekDelta={stableOsdCallbacks.onSeekDelta}
+        onSeekStepChange={stableOsdCallbacks.onSeekStepChange}
+        onVolumeChange={stableOsdCallbacks.onVolumeChange}
+        onRateChange={stableOsdCallbacks.onRateChange}
         onToggleDanmaku={handleToggleDanmakuWithHud}
-        onToggleDanmakuDrawer={() =>
-          setActivePanel((p) => (p === 'danmaku' ? 'none' : 'danmaku'))
-        }
-        onToggleVideoProPanel={() =>
-          setActivePanel((p) => (p === 'videoPro' ? 'none' : 'videoPro'))
-        }
+        onToggleDanmakuDrawer={stableOsdCallbacks.onToggleDanmakuDrawer}
+        onToggleVideoProPanel={stableOsdCallbacks.onToggleVideoProPanel}
         onToggleEpisodeDrawer={
           episodes.length > 0 || availableMediaSources.length > 1
-            ? () => setActivePanel((p) => (p === 'episodes' ? 'none' : 'episodes'))
+            ? stableOsdCallbacks.onToggleEpisodeDrawer
             : undefined
         }
-        onToggleNetworkPopover={() =>
-          setActivePanel((p) => (p === 'network' ? 'none' : 'network'))
-        }
-        onTogglePlaybackInfo={() => setActivePanel((p) => (p === 'info' ? 'none' : 'info'))}
-        onSelectAudioTrack={handleSelectAudioTrack}
-        onSelectSubtitleTrack={handleSelectSubtitleTrack}
-        onTogglePin={handleTogglePin}
-        onMinimizeWindow={() => getCurrentWindow().minimize().catch(() => {})}
-        onCloseWindow={() => getCurrentWindow().close().catch(() => {})}
-        onToggleWindowMode={handleToggleWindowMode}
-        onToggleFullscreen={handleToggleFullscreen}
-        onMarkIntroEnd={() => handleMarkIntroEnd()}
-        onMarkOutroStart={() => handleMarkOutroStart()}
-        onClearSkipSegment={handleClearSkipSegment}
+        onToggleNetworkPopover={stableOsdCallbacks.onToggleNetworkPopover}
+        onTogglePlaybackInfo={stableOsdCallbacks.onTogglePlaybackInfo}
+        onSelectAudioTrack={stableOsdCallbacks.onSelectAudioTrack}
+        onSelectSubtitleTrack={stableOsdCallbacks.onSelectSubtitleTrack}
+        onTogglePin={stableOsdCallbacks.onTogglePin}
+        onMinimizeWindow={stableOsdCallbacks.onMinimizeWindow}
+        onCloseWindow={stableOsdCallbacks.onCloseWindow}
+        onToggleWindowMode={stableOsdCallbacks.onToggleWindowMode}
+        onToggleFullscreen={stableOsdCallbacks.onToggleFullscreen}
+        onMarkIntroEnd={stableOsdCallbacks.onMarkIntroEnd}
+        onMarkOutroStart={stableOsdCallbacks.onMarkOutroStart}
+        onClearSkipSegment={stableOsdCallbacks.onClearSkipSegment}
         onUpdateSkipSettings={updateSkipSettings}
         onVideoClick={handleVideoClick}
         onVideoDoubleClick={handleVideoDoubleClick}

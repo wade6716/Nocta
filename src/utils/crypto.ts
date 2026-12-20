@@ -1,21 +1,42 @@
 // src/utils/crypto.ts
 
+const BASE64_CHUNK_SIZE = 0x4000; // 16 KiB 分块，兼容所有 JS 引擎参数栈上限并消除逐字节字符串拼接
+
 /**
  * 将 Uint8Array 转换为标准 Base64 字符串
  */
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const nativeToBase64 = (bytes as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (typeof nativeToBase64 === 'function') {
+    return nativeToBase64.call(bytes);
   }
-  return btoa(binary);
+  const len = bytes.byteLength;
+  if (len === 0) return '';
+  if (len <= BASE64_CHUNK_SIZE) {
+    return btoa(String.fromCharCode(...bytes));
+  }
+  const chunks: string[] = [];
+  for (let i = 0; i < len; i += BASE64_CHUNK_SIZE) {
+    const sub = bytes.subarray(i, Math.min(i + BASE64_CHUNK_SIZE, len));
+    chunks.push(String.fromCharCode(...sub));
+  }
+  return btoa(chunks.join(''));
 }
 
 /**
  * 将 Base64 字符串解析为 Uint8Array
  */
 export function base64ToUint8Array(base64: string): Uint8Array {
+  const nativeFromBase64 = (
+    Uint8Array as unknown as { fromBase64?: (input: string) => Uint8Array }
+  ).fromBase64;
+  if (typeof nativeFromBase64 === 'function') {
+    try {
+      return nativeFromBase64(base64);
+    } catch {
+      // 遇非标准空白等边缘输入回退至 atob 解析
+    }
+  }
   const binary = atob(base64);
   const len = binary.length;
   const bytes = new Uint8Array(len);

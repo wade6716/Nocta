@@ -298,14 +298,26 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = React.memo(({
           {/* 第 2 层：片名透明 Logo（优先）或紧字距大字排印 */}
           {logoUrl ? (
             <img
+              key={logoUrl}
               src={logoUrl}
               alt={displayTitle}
-              onError={() =>
+              decoding="async"
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (!target.dataset.fallbackStep) {
+                  const noWebp = stripImageFormatWebp(target.src);
+                  if (noWebp) {
+                    target.dataset.fallbackStep = '1';
+                    target.src = noWebp;
+                    return;
+                  }
+                }
+                target.dataset.fallbackStep = 'done';
                 setLogoFailedIds((prev) => ({
                   ...prev,
                   [currentItem.Id]: true,
-                }))
-              }
+                }));
+              }}
               className="max-h-14 sm:max-h-20 max-w-[280px] sm:max-w-[360px] w-auto object-contain object-left drop-shadow-[0_8px_24px_rgba(0,0,0,0.45)] mb-2"
             />
           ) : (

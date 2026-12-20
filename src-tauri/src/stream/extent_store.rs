@@ -1,4 +1,23 @@
+use std::ops::Range;
+use std::sync::Arc;
+
 use super::dto::{CHUNK_SIZE, HEAD_WARMUP_BYTES, SMALL_FULL_FILE_THRESHOLD, TAIL_INDEX_BYTES};
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedChunkSlice {
+    chunk: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl CachedChunkSlice {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.chunk[self.range.clone()]
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.range.end.saturating_sub(self.range.start)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreloadPlan {
@@ -12,12 +31,12 @@ pub struct PreloadPlan {
     pub capped_by_memory: bool,
 }
 
-/// 纯内存 1 MiB 分块区间存储（零磁盘 IO）。
+/// 纯内存 1 MiB 分块区间存储（零磁盘 IO；分块以 Arc 共享以支持本地回环零拷贝读取）。
 #[derive(Debug, Default)]
 pub(super) struct MemExtent {
     start: u64,
     len: u64,
-    chunks: Vec<Vec<u8>>,
+    chunks: Vec<Arc<Vec<u8>>>,
 }
 
 impl MemExtent {
@@ -35,11 +54,11 @@ impl MemExtent {
 
     pub(super) fn append(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
-            if let Some(last) = self.chunks.last_mut() {
-                let avail = CHUNK_SIZE.saturating_sub(last.len());
+            if let Some(last_arc) = self.chunks.last_mut() {
+                let avail = CHUNK_SIZE.saturating_sub(last_arc.len());
                 if avail > 0 {
                     let take = avail.min(data.len());
-                    last.extend_from_slice(&data[..take]);
+                    Arc::make_mut(last_arc).extend_from_slice(&data[..take]);
                     self.len += take as u64;
                     data = &data[take..];
                     continue;
@@ -48,12 +67,36 @@ impl MemExtent {
             let take = CHUNK_SIZE.min(data.len());
             let mut next_chunk = Vec::with_capacity(CHUNK_SIZE.min(data.len().max(64 * 1024)));
             next_chunk.extend_from_slice(&data[..take]);
-            self.chunks.push(next_chunk);
+            self.chunks.push(Arc::new(next_chunk));
             self.len += take as u64;
             data = &data[take..];
         }
     }
 
+    /// 零拷贝读取当前 offset 所在分块内的连续视图（仅克隆 Arc 引用，避免每次切片堆分配与 memcpy）
+    pub(super) fn read_chunk_view(&self, offset: u64, max_len: usize) -> Option<CachedChunkSlice> {
+        if offset < self.start || offset >= self.end() || max_len == 0 {
+            return None;
+        }
+        let avail = (self.end() - offset).min(max_len as u64) as usize;
+        let rel = (offset - self.start) as usize;
+        let chunk_idx = rel / CHUNK_SIZE;
+        let chunk_off = rel % CHUNK_SIZE;
+        let chunk = self.chunks.get(chunk_idx)?;
+        if chunk_off >= chunk.len() {
+            return None;
+        }
+        let take = (chunk.len() - chunk_off).min(avail);
+        if take == 0 {
+            return None;
+        }
+        Some(CachedChunkSlice {
+            chunk: Arc::clone(chunk),
+            range: chunk_off..(chunk_off + take),
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn read_slice(&self, offset: u64, max_len: usize) -> Vec<u8> {
         if offset < self.start || offset >= self.end() || max_len == 0 {
             return Vec::new();
@@ -144,6 +187,19 @@ impl ExtentStore {
         }
     }
 
+    pub(super) fn read_cached_chunk_view(
+        &self,
+        offset: u64,
+        max_len: usize,
+    ) -> Option<CachedChunkSlice> {
+        let ext = self
+            .extents
+            .iter()
+            .find(|e| offset >= e.start && offset < e.end())?;
+        ext.read_chunk_view(offset, max_len)
+    }
+
+    #[cfg(test)]
     pub(super) fn read_cached_prefix(&self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
         let ext = self
             .extents

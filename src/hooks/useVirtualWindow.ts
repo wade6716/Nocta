@@ -206,33 +206,50 @@ export function resolvePosterGridColumns(viewportWidth: number): number {
   return 2;
 }
 
+/**
+ * 匹配 SearchPage Tailwind 断点的列数计算（2 / sm:3 / md:4 / lg:6）
+ */
+export function resolveSearchGridColumns(viewportWidth: number): number {
+  if (viewportWidth >= 1024) return 6;
+  if (viewportWidth >= 768) return 4;
+  if (viewportWidth >= 640) return 3;
+  return 2;
+}
+
 export interface UseVirtualPosterGridOptions {
   itemCount: number;
   enabled?: boolean;
+  /** Keep-Alive 隐藏态传 false：保留上次裁剪窗口与占位高度，同时暂停滚动/Resize 监听避免 0x0 误测量 */
+  active?: boolean;
   gapPx?: number;
   metaHeightPx?: number;
   overscanRows?: number;
+  resolveColumns?: (viewportWidth: number) => number;
 }
 
 export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
   const {
     itemCount,
     enabled = true,
+    active = true,
     gapPx = 20,
     metaHeightPx = 56,
     overscanRows = 3,
+    resolveColumns = resolvePosterGridColumns,
   } = options;
 
   const gridRef = useRef<HTMLDivElement | null>(null);
+  const resolveColumnsRef = useRef(resolveColumns);
+  resolveColumnsRef.current = resolveColumns;
   const [layout, setLayout] = useState(() => ({
-    columns: typeof window !== 'undefined' ? resolvePosterGridColumns(window.innerWidth) : 5,
+    columns: typeof window !== 'undefined' ? resolveColumns(window.innerWidth) : 5,
     gridWidth: typeof window !== 'undefined' ? Math.max(320, window.innerWidth - 280) : 1000,
     scrollTop: 0,
     viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 800,
   }));
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !active) return;
     const gridEl = gridRef.current;
     if (!gridEl) return;
     const scrollParent = findNearestScrollParent(gridEl);
@@ -244,7 +261,7 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
       const gRect = gridEl.getBoundingClientRect();
       const sRect = scrollParent.getBoundingClientRect();
       const relativeTop = Math.max(0, sRect.top - gRect.top);
-      const nextCols = resolvePosterGridColumns(window.innerWidth);
+      const nextCols = resolveColumnsRef.current(window.innerWidth);
       const nextWidth = Math.max(240, gridEl.clientWidth || sRect.width);
       const nextVh = scrollParent.clientHeight || window.innerHeight || 800;
 
@@ -284,7 +301,7 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
       window.removeEventListener('resize', schedule);
       ro?.disconnect();
     };
-  }, [enabled, itemCount]);
+  }, [enabled, active, itemCount]);
 
   const cardWidth = Math.max(
     80,

@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::dto::{KEEP_ALIVE_IDLE_TIMEOUT, PROXY_READ_SLICE_BYTES};
-use super::extent_store::{parse_http_range, RangeParseResult};
+use super::extent_store::{parse_http_range, CachedChunkSlice, RangeParseResult};
 use super::http_client::{
     send_with_cached_redirects,
 };
@@ -251,16 +251,16 @@ async fn handle_stream_request(
         let remaining = (req_end - cursor + 1) as usize;
         let read_max = remaining.min(PROXY_READ_SLICE_BYTES);
 
-        // 严格不在持锁状态下执行 .await
+        // 严格不在持锁状态下执行 .await；命中缓存时仅克隆 Arc 分块视图实现零拷贝发送
         enum SliceAction {
-            Cached(Vec<u8>),
+            Cached(CachedChunkSlice),
             GapTo(u64),
         }
 
         let action = {
             let rt = session.runtime.read().map_err(|_| ())?;
-            if let Some(bytes) = rt.extents.read_cached_prefix(cursor, read_max) {
-                SliceAction::Cached(bytes)
+            if let Some(view) = rt.extents.read_cached_chunk_view(cursor, read_max) {
+                SliceAction::Cached(view)
             } else {
                 let next_start = rt.extents.next_cached_start_after(cursor, req_end + 1);
                 let gap_end = next_start.map(|s| s - 1).unwrap_or(req_end);
@@ -269,9 +269,9 @@ async fn handle_stream_request(
         };
 
         match action {
-            SliceAction::Cached(bytes) => {
-                let len = bytes.len() as u64;
-                if stream.write_all(&bytes).await.is_err() {
+            SliceAction::Cached(view) => {
+                let len = view.len() as u64;
+                if stream.write_all(view.as_slice()).await.is_err() {
                     return Ok(false);
                 }
                 session.transfer.add_bytes(len);

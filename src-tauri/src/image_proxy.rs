@@ -1,7 +1,8 @@
 // src-tauri/src/image_proxy.rs
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,7 +22,8 @@ const UNTAGGED_MEM_TTL: Duration = Duration::from_secs(300);
 // L2 磁盘持久缓存上限（500 MiB，清理目标水位 400 MiB）
 const MAX_DISK_CACHE_BYTES: u64 = 500 * 1024 * 1024;
 const DISK_CACHE_EVICT_TARGET_BYTES: u64 = 400 * 1024 * 1024;
-const DISK_CACHE_PRUNE_INTERVAL_WRITES: u64 = 32;
+const DISK_CACHE_PRUNE_INTERVAL_WRITES: u64 = 64;
+const DISK_LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
 const DISK_MAGIC: &[u8; 4] = b"NMG2";
 
 #[derive(Clone)]
@@ -37,22 +39,29 @@ type InFlightMap = HashMap<String, watch::Receiver<Option<InFlightResult>>>;
 
 #[derive(Default)]
 struct MemoryImageCache {
-    entries: HashMap<String, CachedImage>,
-    order: VecDeque<String>,
+    entries: HashMap<String, (CachedImage, u64)>,
+    lru_order: BTreeMap<u64, String>,
+    next_seq: u64,
     total_bytes: usize,
 }
 
 impl MemoryImageCache {
     fn get(&mut self, key: &str) -> Option<CachedImage> {
-        let entry = self.entries.get(key)?.clone();
-        if !entry.is_tagged && entry.cached_at.elapsed() > UNTAGGED_MEM_TTL {
-            self.remove(key);
-            return None;
+        let (entry, old_seq) = {
+            let (e, seq) = self.entries.get(key)?;
+            if !e.is_tagged && e.cached_at.elapsed() > UNTAGGED_MEM_TTL {
+                self.remove(key);
+                return None;
+            }
+            (e.clone(), *seq)
+        };
+        self.lru_order.remove(&old_seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let new_seq = self.next_seq;
+        if let Some((_, seq_slot)) = self.entries.get_mut(key) {
+            *seq_slot = new_seq;
         }
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.to_string());
+        self.lru_order.insert(new_seq, key.to_string());
         Some(entry)
     }
 
@@ -63,24 +72,24 @@ impl MemoryImageCache {
         }
         self.remove(&key);
         while self.total_bytes.saturating_add(size) > MAX_MEM_CACHE_BYTES {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((_, oldest_key)) = self.lru_order.pop_first() else {
                 break;
             };
-            if let Some(evicted) = self.entries.remove(&oldest) {
+            if let Some((evicted, _)) = self.entries.remove(&oldest_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.body.len());
             }
         }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
         self.total_bytes = self.total_bytes.saturating_add(size);
-        self.order.push_back(key.clone());
-        self.entries.insert(key, entry);
+        self.lru_order.insert(seq, key.clone());
+        self.entries.insert(key, (entry, seq));
     }
 
     fn remove(&mut self, key: &str) {
-        if let Some(old) = self.entries.remove(key) {
+        if let Some((old, old_seq)) = self.entries.remove(key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
-        }
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
+            self.lru_order.remove(&old_seq);
         }
     }
 }
@@ -90,9 +99,11 @@ static IMAGE_CLIENTS: OnceLock<RwLock<HashMap<(String, String), reqwest::Client>
 static IMAGE_MEM_CACHE: OnceLock<Mutex<MemoryImageCache>> = OnceLock::new();
 static IMAGE_INFLIGHT: OnceLock<Mutex<InFlightMap>> = OnceLock::new();
 static IMAGE_DISK_CACHE_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
-static DISK_WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISK_PRUNE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DISK_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static DISK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static DISK_PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
+static DISK_APPROX_BYTES: AtomicU64 = AtomicU64::new(0);
+static DISK_BYTES_READY: AtomicBool = AtomicBool::new(false);
 
 fn semaphore() -> &'static Arc<Semaphore> {
     IMAGE_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_FETCHES)))
@@ -122,8 +133,23 @@ pub fn init_image_cache_dir(base_cache_dir: Option<PathBuf>) {
     let dir = base.join("nocta-img-cache");
     if std::fs::create_dir_all(&dir).is_ok() {
         if let Ok(mut guard) = disk_cache_dir_slot().write() {
-            *guard = Some(dir);
+            *guard = Some(dir.clone());
         }
+        // 启动阶段后台单次扫描汇总磁盘体积并在超限时清理，运行期通过原子计数避免高频全目录 stat 风暴
+        let _ = std::thread::Builder::new()
+            .name("nocta-img-cache-init".to_string())
+            .spawn(move || {
+                if !DISK_PRUNE_RUNNING.swap(true, Ordering::AcqRel) {
+                    let _guard = PruneRunningGuard;
+                    let remaining = prune_disk_cache_sync(
+                        &dir,
+                        MAX_DISK_CACHE_BYTES,
+                        DISK_CACHE_EVICT_TARGET_BYTES,
+                    );
+                    DISK_APPROX_BYTES.store(remaining, Ordering::Relaxed);
+                    DISK_BYTES_READY.store(true, Ordering::Release);
+                }
+            });
     }
 }
 
@@ -229,6 +255,85 @@ fn has_immutable_image_tag(target_url: &str) -> bool {
         .any(|(k, v)| k.eq_ignore_ascii_case("tag") && !v.trim().is_empty())
 }
 
+/// 为携带内容哈希 tag 的标准 Emby/Jellyfin 图片生成与线路域名无关的规范缓存键：
+/// 多备用线路切线或故障转移时复用同一份 L1/L2 缓存，实现 0ms 瞬时命中并避免磁盘重复落盘。
+fn canonicalize_tagged_emby_image_identity(target_url: &str) -> Option<String> {
+    let parsed = Url::parse(target_url).ok()?;
+    let segs: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let items_pos = segs.iter().position(|s| s.eq_ignore_ascii_case("items"))?;
+    let item_id = *segs.get(items_pos + 1)?;
+    let images_kw = *segs.get(items_pos + 2)?;
+    let image_type = *segs.get(items_pos + 3)?;
+    if item_id.is_empty() || !images_kw.eq_ignore_ascii_case("images") || image_type.is_empty() {
+        return None;
+    }
+
+    let tail_len = segs.len().saturating_sub(items_pos + 4);
+    if tail_len > 1 {
+        return None;
+    }
+    let image_index = if tail_len == 1 {
+        let idx = *segs.get(items_pos + 4)?;
+        if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(idx)
+    } else {
+        None
+    };
+
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut has_tag = false;
+    for (k, v) in parsed.query_pairs() {
+        let key_lower = k.to_ascii_lowercase();
+        if key_lower == "api_key" || key_lower == "x-emby-token" {
+            continue;
+        }
+        let val = v.trim().to_string();
+        if key_lower == "tag" && !val.is_empty() {
+            has_tag = true;
+        }
+        params.push((key_lower, val));
+    }
+    if !has_tag {
+        return None;
+    }
+    params.sort();
+
+    let mut canonical = format!(
+        "emby-tagged:/items/{}/images/{}",
+        item_id.to_ascii_lowercase(),
+        image_type.to_ascii_lowercase()
+    );
+    if let Some(idx) = image_index {
+        canonical.push('/');
+        canonical.push_str(idx);
+    }
+    canonical.push('?');
+    for (i, (k, v)) in params.iter().enumerate() {
+        if i > 0 {
+            canonical.push('&');
+        }
+        canonical.push_str(k);
+        canonical.push('=');
+        canonical.push_str(v);
+    }
+    Some(canonical)
+}
+
+pub fn compute_image_cache_key(target_url: &str, is_tagged: bool) -> String {
+    if is_tagged {
+        if let Some(canonical) = canonicalize_tagged_emby_image_identity(target_url) {
+            return sha256_hex(canonical.as_bytes());
+        }
+    }
+    sha256_hex(target_url.as_bytes())
+}
+
 fn is_cacheable_image_content_type(content_type: &str) -> bool {
     let lower = content_type.trim().to_ascii_lowercase();
     if lower.starts_with("text/html") || lower.starts_with("application/xhtml") {
@@ -269,44 +374,108 @@ fn decode_disk_cache_blob(raw: &[u8]) -> Option<(String, Vec<u8>)> {
     Some((ct, raw[body_offset..expected_total].to_vec()))
 }
 
-fn disk_cache_file_path(dir: &Path, key_hex: &str) -> PathBuf {
+fn disk_cache_sharded_path(dir: &Path, key_hex: &str) -> PathBuf {
+    if key_hex.len() >= 2 && key_hex.as_bytes()[0..2].iter().all(|b| b.is_ascii_hexdigit()) {
+        dir.join(&key_hex[0..2]).join(format!("{key_hex}.nimg"))
+    } else {
+        dir.join(format!("{key_hex}.nimg"))
+    }
+}
+
+fn disk_cache_legacy_path(dir: &Path, key_hex: &str) -> PathBuf {
     dir.join(format!("{key_hex}.nimg"))
 }
 
-fn read_disk_cache_sync(dir: &Path, key_hex: &str) -> Option<(String, Vec<u8>)> {
-    let path = disk_cache_file_path(dir, key_hex);
-    let raw = std::fs::read(&path).ok()?;
-    decode_disk_cache_blob(&raw)
+fn touch_disk_cache_mtime_if_stale(path: &Path, touch_interval: Duration) {
+    let should_touch = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|mtime| mtime.elapsed().ok())
+        .map(|age| age >= touch_interval)
+        .unwrap_or(false);
+    if should_touch {
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
 }
 
-fn write_disk_cache_sync(dir: &Path, key_hex: &str, content_type: &str, body: &[u8]) {
-    if !is_cacheable_image_content_type(content_type) {
-        return;
-    }
-    let Some(blob) = encode_disk_cache_blob(content_type, body) else {
-        return;
-    };
-    let final_path = disk_cache_file_path(dir, key_hex);
-    let seq = DISK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = dir.join(format!("{key_hex}.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp_path, &blob).is_ok() {
-        if std::fs::rename(&tmp_path, &final_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
+fn read_disk_cache_sync_with_touch(
+    dir: &Path,
+    key_hex: &str,
+    touch_interval: Duration,
+) -> Option<(String, Vec<u8>)> {
+    let sharded = disk_cache_sharded_path(dir, key_hex);
+    let candidate = if sharded.is_file() {
+        sharded
+    } else {
+        let legacy = disk_cache_legacy_path(dir, key_hex);
+        if legacy.is_file() {
+            legacy
+        } else {
+            return None;
         }
+    };
+    let raw = std::fs::read(&candidate).ok()?;
+    let decoded = decode_disk_cache_blob(&raw)?;
+    touch_disk_cache_mtime_if_stale(&candidate, touch_interval);
+    Some(decoded)
+}
+
+fn read_disk_cache_sync(dir: &Path, key_hex: &str) -> Option<(String, Vec<u8>)> {
+    read_disk_cache_sync_with_touch(dir, key_hex, DISK_LRU_TOUCH_INTERVAL)
+}
+
+fn write_disk_cache_sync(dir: &Path, key_hex: &str, content_type: &str, body: &[u8]) -> Option<u64> {
+    if !is_cacheable_image_content_type(content_type) {
+        return None;
+    }
+    let blob = encode_disk_cache_blob(content_type, body)?;
+    let final_path = disk_cache_sharded_path(dir, key_hex);
+    let parent_dir = final_path.parent().unwrap_or(dir);
+    if parent_dir != dir {
+        let _ = std::fs::create_dir_all(parent_dir);
+    }
+    let prev_len = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    let seq = DISK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!("{key_hex}.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp_path, &blob).is_ok() {
+        if std::fs::rename(&tmp_path, &final_path).is_ok() {
+            return Some((blob.len() as u64).saturating_sub(prev_len));
+        }
+        let _ = std::fs::remove_file(&tmp_path);
     } else {
         let _ = std::fs::remove_file(&tmp_path);
     }
+    None
 }
 
-fn prune_disk_cache_sync(dir: &Path, max_bytes: u64, target_bytes: u64) {
+fn is_two_hex_shard_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .map(|s| s.len() == 2 && s.as_bytes().iter().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or(false)
+}
+
+fn scan_cache_bucket_dir(
+    dir: &Path,
+    files: &mut Vec<(PathBuf, u64, SystemTime)>,
+    total_size: &mut u64,
+    allow_subdirs: bool,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-    let mut total_size: u64 = 0;
 
     for entry in entries.flatten() {
         let path = entry.path();
+        if allow_subdirs && is_two_hex_shard_dir(&entry.file_name()) {
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() {
+                    scan_cache_bucket_dir(&path, files, total_size, false);
+                    continue;
+                }
+            }
+        }
         let ext = path.extension().and_then(|e| e.to_str());
         if ext == Some("tmp") {
             if let Ok(meta) = entry.metadata() {
@@ -331,16 +500,22 @@ fn prune_disk_cache_sync(dir: &Path, max_bytes: u64, target_bytes: u64) {
             }
             let len = meta.len();
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            total_size = total_size.saturating_add(len);
+            *total_size = total_size.saturating_add(len);
             files.push((path, len, modified));
         }
     }
+}
+
+fn prune_disk_cache_sync(dir: &Path, max_bytes: u64, target_bytes: u64) -> u64 {
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_size: u64 = 0;
+    scan_cache_bucket_dir(dir, &mut files, &mut total_size, true);
 
     if total_size <= max_bytes {
-        return;
+        return total_size;
     }
 
-    // 最旧优先淘汰
+    // 最久未访问/最旧优先淘汰（配合读命中节流更新 mtime 实现真 LRU）
     files.sort_by_key(|(_, _, mtime)| *mtime);
     for (path, len, _) in files {
         if total_size <= target_bytes {
@@ -350,13 +525,14 @@ fn prune_disk_cache_sync(dir: &Path, max_bytes: u64, target_bytes: u64) {
             total_size = total_size.saturating_sub(len);
         }
     }
+    total_size
 }
 
 struct PruneRunningGuard;
 
 impl Drop for PruneRunningGuard {
     fn drop(&mut self) {
-        DISK_PRUNE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        DISK_PRUNE_RUNNING.store(false, Ordering::Release);
     }
 }
 
@@ -367,16 +543,25 @@ fn schedule_disk_write_and_prune(key_hex: String, content_type: String, body: Ar
     let Some(dir) = current_disk_cache_dir() else {
         return;
     };
-    let count = DISK_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let should_prune = count % DISK_CACHE_PRUNE_INTERVAL_WRITES == 0;
+    let count = DISK_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
 
     let _ = tokio::task::spawn_blocking(move || {
-        write_disk_cache_sync(&dir, &key_hex, &content_type, &body);
-        if should_prune
-            && !DISK_PRUNE_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+        let added = write_disk_cache_sync(&dir, &key_hex, &content_type, &body).unwrap_or(0);
+        let approx = if added > 0 {
+            DISK_APPROX_BYTES.fetch_add(added, Ordering::Relaxed).saturating_add(added)
+        } else {
+            DISK_APPROX_BYTES.load(Ordering::Relaxed)
+        };
+        let ready = DISK_BYTES_READY.load(Ordering::Acquire);
+        let should_prune =
+            approx > MAX_DISK_CACHE_BYTES || (!ready && count % DISK_CACHE_PRUNE_INTERVAL_WRITES == 0);
+
+        if should_prune && !DISK_PRUNE_RUNNING.swap(true, Ordering::AcqRel) {
             let _guard = PruneRunningGuard;
-            prune_disk_cache_sync(&dir, MAX_DISK_CACHE_BYTES, DISK_CACHE_EVICT_TARGET_BYTES);
+            let remaining =
+                prune_disk_cache_sync(&dir, MAX_DISK_CACHE_BYTES, DISK_CACHE_EVICT_TARGET_BYTES);
+            DISK_APPROX_BYTES.store(remaining, Ordering::Relaxed);
+            DISK_BYTES_READY.store(true, Ordering::Release);
         }
     });
 }
@@ -607,7 +792,7 @@ pub fn handle_image_protocol_request(
         };
 
         let is_tagged = has_immutable_image_tag(&target_url);
-        let cache_key = sha256_hex(target_url.as_bytes());
+        let cache_key = compute_image_cache_key(&target_url, is_tagged);
 
         // 1. L1 内存热点缓存命中（微秒级响应）
         if let Ok(mut guard) = mem_cache().lock() {
@@ -822,5 +1007,51 @@ mod tests {
             },
         );
         assert!(cache.get("huge").is_none());
+    }
+
+    #[test]
+    fn test_cross_line_tagged_emby_image_shares_canonical_cache_key() {
+        let line_a = "https://line1.example.com:8443/emby/Items/1042/Images/Primary?maxWidth=400&quality=85&format=webp&tag=deadbeef1234";
+        let line_b = "http://192.168.1.50:8096/Items/1042/Images/Primary?tag=deadbeef1234&format=webp&quality=85&maxWidth=400&api_key=tempToken";
+        let diff_size = "https://line1.example.com:8443/emby/Items/1042/Images/Primary?maxWidth=1200&quality=85&format=webp&tag=deadbeef1234";
+        let diff_tag = "https://line1.example.com:8443/emby/Items/1042/Images/Primary?maxWidth=400&quality=85&format=webp&tag=newtag9999";
+
+        let key_a = compute_image_cache_key(line_a, true);
+        let key_b = compute_image_cache_key(line_b, true);
+        let key_size = compute_image_cache_key(diff_size, true);
+        let key_tag = compute_image_cache_key(diff_tag, true);
+
+        assert_eq!(key_a, key_b);
+        assert_ne!(key_a, key_size);
+        assert_ne!(key_a, key_tag);
+
+        // 非带 tag 图片按完整 URL 区分，不跨域名合并
+        let untagged_a = compute_image_cache_key("https://line1.example.com/emby/Items/1/Images/Primary", false);
+        let untagged_b = compute_image_cache_key("https://line2.example.com/emby/Items/1/Images/Primary", false);
+        assert_ne!(untagged_a, untagged_b);
+    }
+
+    #[test]
+    fn test_disk_cache_true_lru_touch_retains_hot_entry() {
+        let tmp_dir = std::env::temp_dir().join(format!("nocta-img-lru-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let k1 = sha256_hex(b"hot-poster");
+        let k2 = sha256_hex(b"cold-poster");
+
+        write_disk_cache_sync(&tmp_dir, &k1, "image/webp", &vec![1u8; 1024]);
+        std::thread::sleep(Duration::from_millis(25));
+        write_disk_cache_sync(&tmp_dir, &k2, "image/webp", &vec![2u8; 1024]);
+        std::thread::sleep(Duration::from_millis(25));
+
+        // 命中 k1 并触发 LRU mtime 刷新，使 k1 比 k2 更新
+        let hit = read_disk_cache_sync_with_touch(&tmp_dir, &k1, Duration::from_millis(1));
+        assert!(hit.is_some());
+
+        // 淘汰最久未使用的 k2，保留刚访问过的 k1
+        let remaining = prune_disk_cache_sync(&tmp_dir, 1500, 1200);
+        assert!(remaining <= 1200);
+        assert!(read_disk_cache_sync(&tmp_dir, &k1).is_some());
+        assert!(read_disk_cache_sync(&tmp_dir, &k2).is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

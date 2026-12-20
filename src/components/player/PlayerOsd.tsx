@@ -252,7 +252,7 @@ const SkipSegmentRow: React.FC<SkipSegmentRowProps> = ({
   </div>
 );
 
-export const PlayerOsd: React.FC<PlayerOsdProps> = ({
+const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
   title,
   subtitle,
   visible,
@@ -373,20 +373,26 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
     };
   }, []);
 
-  // 实时时钟
-  const [clockText, setClockText] = useState(() => {
+  // 实时时钟（仅在控制栏可见时轮询，隐藏态零空转唤醒）
+  const formatClockNow = () => {
     const now = new Date();
     return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
-  });
+  };
+  const [clockText, setClockText] = useState(formatClockNow);
   useEffect(() => {
+    if (!visible) return;
+    setClockText((prev) => {
+      const next = formatClockNow();
+      return prev === next ? prev : next;
+    });
     const timer = window.setInterval(() => {
-      const now = new Date();
-      setClockText(
-        `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`
-      );
+      setClockText((prev) => {
+        const next = formatClockNow();
+        return prev === next ? prev : next;
+      });
     }, 15000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [visible]);
 
   // 进度条拖拽防抖状态（含松手后短窗口收敛锁，防止异步 IPC / 引擎回弹导致进度条闪回原位）
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -555,30 +561,34 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
       ? Math.min(100, Math.max(progressPercent, (telemetry.bufferedEnd / duration) * 100))
       : 0;
 
-  // 章节列表预处理
-  const chapterMarkers =
-    duration > 0
-      ? chapters
-          .map((c) => ({
-            time: ticksToSeconds(c.StartPositionTicks || 0),
-            name: c.Name || '章节',
-          }))
-          .filter((c) => c.time > 0 && c.time < duration)
-          .sort((a, b) => a.time - b.time)
-      : [];
+  // 章节列表预处理（Memoize 避免 250ms 进度刷新及鼠标滑动时重复拷贝与排序）
+  const sortedChapters = React.useMemo(
+    () =>
+      chapters
+        .map((c) => ({
+          time: ticksToSeconds(c.StartPositionTicks || 0),
+          name: c.Name || '',
+        }))
+        .sort((a, b) => a.time - b.time),
+    [chapters]
+  );
+
+  const chapterMarkers = React.useMemo(
+    () =>
+      duration > 0
+        ? sortedChapters
+            .filter((c) => c.time > 0 && c.time < duration)
+            .map((c) => ({ time: c.time, name: c.name || '章节' }))
+        : [],
+    [sortedChapters, duration]
+  );
 
   // 当前鼠标悬停时间点所在章节名
   let hoveredChapterName: string | null = null;
-  if (hoverTime !== null && chapters.length > 0) {
-    const sorted = [...chapters]
-      .map((c) => ({
-        time: ticksToSeconds(c.StartPositionTicks || 0),
-        name: c.Name || '',
-      }))
-      .sort((a, b) => a.time - b.time);
-    for (let i = sorted.length - 1; i >= 0; i--) {
-      if (hoverTime >= sorted[i].time) {
-        hoveredChapterName = sorted[i].name || null;
+  if (hoverTime !== null && sortedChapters.length > 0) {
+    for (let i = sortedChapters.length - 1; i >= 0; i--) {
+      if (hoverTime >= sortedChapters[i].time) {
+        hoveredChapterName = sortedChapters[i].name || null;
         break;
       }
     }
@@ -1699,4 +1709,5 @@ export const PlayerOsd: React.FC<PlayerOsdProps> = ({
   );
 };
 
+export const PlayerOsd = React.memo(PlayerOsdComponent);
 export default PlayerOsd;

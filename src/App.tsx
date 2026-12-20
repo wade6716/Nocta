@@ -3,17 +3,30 @@ import { Routes, Route, useLocation, useNavigate } from 'react-router-dom';
 import { TitleBar } from './components/layout/TitleBar';
 import { Sidebar } from './components/layout/Sidebar';
 import { HomePage } from './pages/HomePage';
-import { ContinueWatchingPage } from './pages/ContinueWatchingPage';
-import { SearchPage } from './pages/SearchPage';
-import { MusicHomePage } from './pages/music/MusicHomePage';
 import { MusicAudioController } from './music/MusicAudioController';
 import { MusicPlayerDock } from './components/music/MusicPlayerDock';
-import { NowPlayingOverlay } from './components/music/NowPlayingOverlay';
-import { MusicQueueDrawer } from './components/music/MusicQueueDrawer';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { UpdateBannerModal } from './components/common/UpdateBannerModal';
-import { CommandPalette } from './components/common/CommandPalette';
 import { MediaContextMenuHost } from './components/common/MediaContextMenu';
+
+const ContinueWatchingPage = React.lazy(() =>
+  import('./pages/ContinueWatchingPage').then((m) => ({ default: m.ContinueWatchingPage }))
+);
+const SearchPage = React.lazy(() =>
+  import('./pages/SearchPage').then((m) => ({ default: m.SearchPage }))
+);
+const MusicHomePage = React.lazy(() =>
+  import('./pages/music/MusicHomePage').then((m) => ({ default: m.MusicHomePage }))
+);
+const NowPlayingOverlay = React.lazy(() =>
+  import('./components/music/NowPlayingOverlay').then((m) => ({ default: m.NowPlayingOverlay }))
+);
+const MusicQueueDrawer = React.lazy(() =>
+  import('./components/music/MusicQueueDrawer').then((m) => ({ default: m.MusicQueueDrawer }))
+);
+const CommandPalette = React.lazy(() =>
+  import('./components/common/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
 
 const LoginPage = React.lazy(() =>
   import('./pages/LoginPage').then((m) => ({ default: m.LoginPage }))
@@ -109,6 +122,8 @@ export const App: React.FC = () => {
   const isLoginPage = location.pathname === '/login';
   const serversCount = useAuthStore((s) => s.servers.length);
   const hasMusicTrack = useMusicPlayerStore((s) => Boolean(s.currentTrack));
+  const isNowPlayingOpen = useMusicPlayerStore((s) => s.isNowPlayingOpen);
+  const isQueueOpen = useMusicPlayerStore((s) => s.isQueueOpen);
   const activeSpace = useMusicPlayerStore((s) => s.activeSpace);
   const resolvedTheme = useThemeStore((s) => s.resolvedTheme);
   const nativeGlass = useThemeStore((s) => s.nativeGlass);
@@ -269,32 +284,52 @@ export const App: React.FC = () => {
 
   // 初始化 Emby 域名收集器：预置已有服务器地址，并挂载 HTTP 响应与 Rust 网络事件监听
   useEffect(() => {
-    const findServerIdForOriginUrl = (rawUrl: string): string | null => {
-      if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
-      const lowerUrl = rawUrl.trim().toLowerCase();
-      const { servers, currentServerId } = useAuthStore.getState();
+    // 按 servers 引用缓存前缀表与 hostname -> serverId 索引，避免每次 HTTP 响应重复 new URL(line.url)
+    let indexedServersRef: ReturnType<typeof useAuthStore.getState>['servers'] | null = null;
+    let cachedPrefixes: Array<{ prefix: string; serverId: string }> = [];
+    let cachedHostMap = new Map<string, string>();
+
+    const ensureServerLookupIndex = () => {
+      const { servers } = useAuthStore.getState();
+      if (servers === indexedServersRef) return;
+      indexedServersRef = servers;
+      const nextPrefixes: Array<{ prefix: string; serverId: string }> = [];
+      const nextHostMap = new Map<string, string>();
       for (const srv of servers) {
         for (const line of getServerAllLines(srv)) {
           const prefix = line.url.trim().replace(/\/+$/, '').toLowerCase();
-          if (prefix && lowerUrl.startsWith(prefix)) {
-            return srv.id;
+          if (prefix) {
+            nextPrefixes.push({ prefix, serverId: srv.id });
           }
+          try {
+            const srvHost = new URL(line.url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+            if (srvHost && !nextHostMap.has(srvHost)) {
+              nextHostMap.set(srvHost, srv.id);
+            }
+          } catch {
+            // ignore invalid server url
+          }
+        }
+      }
+      nextPrefixes.sort((a, b) => b.prefix.length - a.prefix.length);
+      cachedPrefixes = nextPrefixes;
+      cachedHostMap = nextHostMap;
+    };
+
+    const findServerIdForOriginUrl = (rawUrl: string): string | null => {
+      if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
+      ensureServerLookupIndex();
+      const lowerUrl = rawUrl.trim().toLowerCase();
+      for (const entry of cachedPrefixes) {
+        if (lowerUrl.startsWith(entry.prefix)) {
+          return entry.serverId;
         }
       }
       try {
         const originHost = new URL(rawUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
-        for (const srv of servers) {
-          for (const line of getServerAllLines(srv)) {
-            try {
-              const srvHost = new URL(line.url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
-              if (srvHost && srvHost === originHost) {
-                return srv.id;
-              }
-            } catch {
-              // ignore invalid server url
-            }
-          }
-        }
+        const directHostMatch = cachedHostMap.get(originHost);
+        if (directHostMatch) return directHostMatch;
+        const { currentServerId } = useAuthStore.getState();
         if (currentServerId) {
           const collected = useEmbyHostsStore.getState().hostsByServerId[currentServerId] || [];
           if (collected.some((entry) => entry.host === originHost)) {
@@ -467,7 +502,9 @@ export const App: React.FC = () => {
                       active={isContinueTab}
                       className="pt-12"
                     >
-                      <ContinueWatchingPage isActive={isContinueTab} />
+                      <React.Suspense fallback={null}>
+                        <ContinueWatchingPage isActive={isContinueTab} />
+                      </React.Suspense>
                     </KeepAliveTabPane>
                   )}
                   {visitedTabs.search && (
@@ -476,7 +513,9 @@ export const App: React.FC = () => {
                       active={isSearchTab}
                       className="pt-12"
                     >
-                      <SearchPage isActive={isSearchTab} />
+                      <React.Suspense fallback={null}>
+                        <SearchPage isActive={isSearchTab} />
+                      </React.Suspense>
                     </KeepAliveTabPane>
                   )}
                   {visitedTabs.musicHome && (
@@ -485,7 +524,9 @@ export const App: React.FC = () => {
                       active={isMusicHomeTab}
                       className="pt-12"
                     >
-                      <MusicHomePage isActive={isMusicHomeTab} />
+                      <React.Suspense fallback={null}>
+                        <MusicHomePage isActive={isMusicHomeTab} />
+                      </React.Suspense>
                     </KeepAliveTabPane>
                   )}
                 </>
@@ -554,17 +595,29 @@ export const App: React.FC = () => {
           </main>
         </div>
 
-        {/* 沉浸式全屏正在播放浮层、队列抽屉、Spotlight 命令面板与右键菜单 */}
+        {/* 沉浸式全屏正在播放浮层、队列抽屉、Spotlight 命令面板（按需懒加载与挂载）与右键菜单 */}
         {!isPlayerPage && !isLoginPage && (
           <>
-            <div className="preserve-dark">
-              <NowPlayingOverlay />
-            </div>
-            <MusicQueueDrawer />
-            <CommandPalette
-              isOpen={commandPaletteOpen}
-              onClose={() => setCommandPaletteOpen(false)}
-            />
+            {isNowPlayingOpen && hasMusicTrack && (
+              <div className="preserve-dark">
+                <React.Suspense fallback={null}>
+                  <NowPlayingOverlay />
+                </React.Suspense>
+              </div>
+            )}
+            {isQueueOpen && (
+              <React.Suspense fallback={null}>
+                <MusicQueueDrawer />
+              </React.Suspense>
+            )}
+            {commandPaletteOpen && (
+              <React.Suspense fallback={null}>
+                <CommandPalette
+                  isOpen={commandPaletteOpen}
+                  onClose={() => setCommandPaletteOpen(false)}
+                />
+              </React.Suspense>
+            )}
             <MediaContextMenuHost />
           </>
         )}

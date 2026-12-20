@@ -19,11 +19,15 @@ import {
   getLatestItems,
   getViewItemCounts,
   ViewCounts,
-  mergeMediaBySeries,
   isVideoMedia,
   isMusicLibraryView,
   ticksToSeconds,
 } from '../api/embyClient';
+import {
+  isItemNextUp,
+  isNewlyAddedNextUp,
+  mergeContinueWatchingForHome,
+} from '../utils/continueWatchingUtils';
 import { MediaCard } from '../components/media/MediaCard';
 import { HeroCarousel } from '../components/media/HeroCarousel';
 import { MediaRail } from '../components/media/MediaRail';
@@ -471,17 +475,17 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
     loadData(true);
   }, [loadData]);
 
-  // 用于 Hero Spotlight 的精选候选计算
-  const continueWatchingItems = useMemo(() => {
-    let sourceList: EmbyItem[] = [];
-    if (resumeItems.length > 0 || nextUpItems.length > 0) {
-      sourceList = [...resumeItems, ...nextUpItems];
-    } else if (recentlyPlayedItems.length > 0) {
-      sourceList = recentlyPlayedItems;
-    }
-    const videoOnly = sourceList.filter(isVideoMedia);
-    return mergeMediaBySeries(videoOnly);
-  }, [resumeItems, nextUpItems, recentlyPlayedItems]);
+  // 用于 Hero Spotlight 与首行「继续观看」的聚合计算（Resume 优先，刚更新的 NextUp 自动浮顶）
+  const continueWatchingItems = useMemo(
+    () =>
+      mergeContinueWatchingForHome({
+        resumeItems,
+        nextUpItems,
+        recentlyPlayedItems,
+        filterFn: isVideoMedia,
+      }),
+    [resumeItems, nextUpItems, recentlyPlayedItems]
+  );
 
   // Hero Spotlight 轮播候选（最多 6 部：优先续看首位，其余按视觉质量评分择优挑选）
   const spotlightItems = useMemo(() => {
@@ -602,7 +606,11 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
                   const posSec = ticksToSeconds(item.UserData?.PlaybackPositionTicks || 0);
                   const totalSec = ticksToSeconds(item.RunTimeTicks || 0);
                   const remainMin =
-                    totalSec > posSec ? Math.max(1, Math.ceil((totalSec - posSec) / 60)) : 0;
+                    posSec > 0 && totalSec > posSec
+                      ? Math.max(1, Math.ceil((totalSec - posSec) / 60))
+                      : 0;
+                  const nextUp = isItemNextUp(item);
+                  const newlyAdded = nextUp && isNewlyAddedNextUp(item);
 
                   const epPrefix =
                     item.ParentIndexNumber !== undefined && item.IndexNumber !== undefined
@@ -625,8 +633,17 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
                         onQuickPlay={handleSpotlightPlay}
                         isQuickPlaying={startingPlayItemId === item.Id}
                         aspectRatio="backdrop"
+                        badge={nextUp ? (newlyAdded ? '新集更新' : '待播下一集') : undefined}
                         subtitle={continueSubtitle}
-                        remainingLabel={remainMin > 0 ? `剩余 ${remainMin} 分钟` : undefined}
+                        remainingLabel={
+                          remainMin > 0
+                            ? `剩余 ${remainMin} 分钟`
+                            : nextUp
+                            ? newlyAdded
+                              ? '新集待播'
+                              : '下一集'
+                            : undefined
+                        }
                       />
                     </div>
                   );

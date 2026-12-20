@@ -202,6 +202,7 @@ export const MediaContextMenuHost: React.FC = () => {
       try {
         await setItemFavoriteStatus(srv.url, srv.userId, item.Id, !isFav, srv.accessToken);
         useMediaStore.getState().markPlaybackDirty();
+        useMediaStore.getState().markFavoritesDirty();
         clearAllPageCaches();
         showToast(!isFav ? '已加入收藏' : '已取消收藏');
       } catch {

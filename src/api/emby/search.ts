@@ -2,7 +2,18 @@
 
 import { httpClient, ProxyConfig } from '../http';
 import { buildEmbyHeaders, normalizeServerUrl } from './headers';
-import { getRecentlyPlayedItems, getResumeItems, getUserViews } from './media';
+import {
+  getFavoriteVideoItems,
+  getNextUpEpisodes,
+  getRecentlyPlayedItems,
+  getResumeItems,
+  getUserViews,
+} from './media';
+import {
+  compareFavoriteWatchlistItems,
+  comparePlaybackActivity,
+  mergeServerPlaybackHistory,
+} from '../../utils/continueWatchingUtils';
 import {
   type EmbyItem,
   type FederatedHistoryServerStat,
@@ -425,32 +436,15 @@ export async function searchFederatedMediaItems(
   };
 }
 
-function getLastPlayedMs(item: EmbyItem): number {
-  const raw = item.UserData?.LastPlayedDate;
-  if (!raw) return 0;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? ms : 0;
-}
-
 export function comparePlaybackRecency(a: EmbyItem, b: EmbyItem): number {
-  const aMs = getLastPlayedMs(a);
-  const bMs = getLastPlayedMs(b);
-  const aHasPos = (a.UserData?.PlaybackPositionTicks || 0) > 0;
-  const bHasPos = (b.UserData?.PlaybackPositionTicks || 0) > 0;
-  const aNoTimeResume = aMs === 0 && aHasPos;
-  const bNoTimeResume = bMs === 0 && bHasPos;
-
-  if (aNoTimeResume !== bNoTimeResume) return aNoTimeResume ? -1 : 1;
-  if (aMs !== bMs) return bMs - aMs;
-  if (aHasPos !== bHasPos) return aHasPos ? -1 : 1;
-  return 0;
+  return comparePlaybackActivity(a, b);
 }
 
 /**
- * 跨多个 Emby 服务器并发聚合「继续观看」与「最近播放记录」
+ * 跨多个 Emby 服务器并发聚合「继续观看」、「待播下一集 (NextUp)」与「最近播放记录」
  * - 严格过滤非视频（排除音乐、音频、歌单）
- * - 单服内同剧集按最新进度折叠（mergeMediaBySeries）
- * - 跨服按最近播放时间与未完播断点智能排序，并注入 ServerId / ServerName / ServerUrl
+ * - 单服内同剧集按 Resume > NextUp > RecentlyPlayed 优先级折叠
+ * - 跨服按最近活跃时间（含追更新集入库时间）与未完播断点智能排序，并注入 ServerId / ServerName / ServerUrl
  */
 export async function getFederatedPlaybackHistory(
   targets: FederatedServerTarget[],
@@ -465,6 +459,7 @@ export async function getFederatedPlaybackHistory(
   }
 
   const timeoutMs = options?.timeoutMs ?? 10000;
+  const nextUpLimit = Math.min(30, Math.max(24, limitPerServer));
 
   const tasks = targets.map(async (target) => {
     const startTime = performance.now();
@@ -486,11 +481,17 @@ export async function getFederatedPlaybackHistory(
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const [resumeRes, recentItems] = await Promise.race([
+      const [resumeRes, nextUpItems, recentItems] = await Promise.race([
         Promise.all([
           getResumeItems(target.url, target.userId, target.accessToken, limitPerServer, {
             throwOnError: true,
           }),
+          getNextUpEpisodes(
+            target.url,
+            target.userId,
+            target.accessToken,
+            nextUpLimit
+          ).catch(() => [] as EmbyItem[]),
           getRecentlyPlayedItems(target.url, target.userId, target.accessToken, limitPerServer, {
             throwOnError: true,
           }),
@@ -500,44 +501,12 @@ export async function getFederatedPlaybackHistory(
         }),
       ]);
 
-      const byId = new Map<string, EmbyItem>();
-      const rawCombined = [...(resumeRes.Items || []), ...(recentItems || [])];
-
-      for (const it of rawCombined) {
-        if (!it || !it.Id || !isVideoMedia(it)) continue;
-        const existing = byId.get(it.Id);
-        if (!existing) {
-          byId.set(it.Id, { ...it });
-          continue;
-        }
-
-        const existingPos = existing.UserData?.PlaybackPositionTicks || 0;
-        const incomingPos = it.UserData?.PlaybackPositionTicks || 0;
-        const existingMs = getLastPlayedMs(existing);
-        const incomingMs = getLastPlayedMs(it);
-
-        existing.UserData = {
-          ...(existing.UserData || {}),
-          ...(it.UserData || {}),
-          PlaybackPositionTicks: Math.max(existingPos, incomingPos),
-          Played:
-            existingPos > 0
-              ? existing.UserData?.Played
-              : incomingPos > 0
-              ? it.UserData?.Played
-              : existing.UserData?.Played || it.UserData?.Played,
-          LastPlayedDate:
-            incomingMs >= existingMs
-              ? it.UserData?.LastPlayedDate || existing.UserData?.LastPlayedDate
-              : existing.UserData?.LastPlayedDate,
-        };
-        if (!existing.Overview && it.Overview) existing.Overview = it.Overview;
-        if (!existing.RunTimeTicks && it.RunTimeTicks) existing.RunTimeTicks = it.RunTimeTicks;
-        if (!existing.MediaSources && it.MediaSources) existing.MediaSources = it.MediaSources;
-      }
-
-      const sortedSingleServer = Array.from(byId.values()).sort(comparePlaybackRecency);
-      const mergedBySeries = mergeMediaBySeries(sortedSingleServer).map((it) => ({
+      const mergedBySeries = mergeServerPlaybackHistory({
+        resumeItems: resumeRes.Items || [],
+        nextUpItems: nextUpItems || [],
+        recentlyPlayedItems: recentItems || [],
+        filterFn: isVideoMedia,
+      }).map((it) => ({
         ...it,
         ServerId: target.id,
         ServerName: target.name,
@@ -591,6 +560,111 @@ export async function getFederatedPlaybackHistory(
   }
 
   allItems.sort(comparePlaybackRecency);
+
+  return {
+    items: allItems,
+    stats,
+  };
+}
+
+/**
+ * 跨多个 Emby 服务器并发聚合「追剧与收藏」影视列表
+ * - 仅包含 Series / Movie，严格过滤音频/音乐
+ * - 有未看集数的追剧排在最前，同级按最近活跃/入库时间降序
+ */
+export async function getFederatedFavoriteVideoItems(
+  targets: FederatedServerTarget[],
+  limitPerServer = 60,
+  options?: {
+    timeoutMs?: number;
+    onServerResult?: (payload: { stat: FederatedHistoryServerStat; items: EmbyItem[] }) => void;
+  }
+): Promise<FederatedPlaybackHistoryResponse> {
+  if (targets.length === 0) {
+    return { items: [], stats: [] };
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 10000;
+
+  const tasks = targets.map(async (target) => {
+    const startTime = performance.now();
+    if (!target.url || !target.userId || !target.accessToken) {
+      const stat: FederatedHistoryServerStat = {
+        serverId: target.id,
+        serverName: target.name,
+        ok: false,
+        count: 0,
+        durationMs: 0,
+        error: '未完成登录认证',
+      };
+      options?.onServerResult?.({ stat, items: [] });
+      return { ...stat, items: [] as EmbyItem[] };
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const rawItems = await Promise.race([
+        getFavoriteVideoItems(target.url, target.userId, target.accessToken, limitPerServer, {
+          throwOnError: true,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('请求超时')), timeoutMs);
+        }),
+      ]);
+
+      const scopedItems = rawItems
+        .map((it) => ({
+          ...it,
+          ServerId: target.id,
+          ServerName: target.name,
+          ServerUrl: target.url,
+        }))
+        .sort(compareFavoriteWatchlistItems);
+
+      const durationMs = Math.round(performance.now() - startTime);
+      const stat: FederatedHistoryServerStat = {
+        serverId: target.id,
+        serverName: target.name,
+        ok: true,
+        count: scopedItems.length,
+        durationMs,
+      };
+      options?.onServerResult?.({ stat, items: scopedItems });
+      return { ...stat, items: scopedItems };
+    } catch (err: any) {
+      const durationMs = Math.round(performance.now() - startTime);
+      console.warn(
+        `[getFederatedFavoriteVideoItems] Server ${target.name} (${target.id}) error:`,
+        err
+      );
+      const stat: FederatedHistoryServerStat = {
+        serverId: target.id,
+        serverName: target.name,
+        ok: false,
+        count: 0,
+        durationMs,
+        error: err?.message || '连接失败或超时',
+      };
+      options?.onServerResult?.({ stat, items: [] });
+      return { ...stat, items: [] as EmbyItem[] };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  });
+
+  const settled = await Promise.allSettled(tasks);
+  const stats: FederatedHistoryServerStat[] = [];
+  const allItems: EmbyItem[] = [];
+
+  for (const s of settled) {
+    if (s.status === 'fulfilled') {
+      const { items, ...stat } = s.value;
+      stats.push(stat);
+      allItems.push(...items);
+    }
+  }
+
+  allItems.sort(compareFavoriteWatchlistItems);
 
   return {
     items: allItems,

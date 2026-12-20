@@ -82,7 +82,7 @@ export async function getUserViews(
  * 支持双重降级兜底，兼容所有 Emby 服务器版本
  */
 const PLAYBACK_MEDIA_FIELDS =
-  'PrimaryImageAspectRatio,BasicSyncInfo,MediaSources,Path,Overview,UserData,SeriesPrimaryImageTag,SeriesThumbImageTag,ParentThumbImageTag,ParentBackdropImageTags,ImageTags,BackdropImageTags,SeriesInfo,ChildCount,RecursiveItemCount,Status,CommunityRating,ParentLogoItemId,ParentLogoImageTag,ProductionYear,PremiereDate,Genres,OfficialRating,RunTimeTicks,Taglines';
+  'PrimaryImageAspectRatio,BasicSyncInfo,MediaSources,Path,Overview,UserData,SeriesPrimaryImageTag,SeriesThumbImageTag,ParentThumbImageTag,ParentBackdropImageTags,ImageTags,BackdropImageTags,SeriesInfo,ChildCount,RecursiveItemCount,Status,CommunityRating,ParentLogoItemId,ParentLogoImageTag,ProductionYear,PremiereDate,DateCreated,Genres,OfficialRating,RunTimeTicks,Taglines';
 
 /**
  * 获取继续观看列表 (GET /emby/Users/{UserId}/Items/Resume)
@@ -201,7 +201,7 @@ export async function getNextUpEpisodes(
   serverUrl: string,
   userId: string,
   accessToken: string,
-  limit = 16
+  limit = 24
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   try {
@@ -509,6 +509,49 @@ export async function setItemFavoriteStatus(
     throw new Error(`更新收藏状态失败: HTTP ${res.status}`);
   }
   return true;
+}
+
+export const setVideoItemFavorite = setItemFavoriteStatus;
+
+/**
+ * 获取单台 Emby 服务器中用户收藏的影视条目（仅 Series / Movie，严格排除音乐音频）
+ */
+export async function getFavoriteVideoItems(
+  serverUrl: string,
+  userId: string,
+  accessToken: string,
+  limit = 60,
+  options?: { throwOnError?: boolean }
+): Promise<EmbyItem[]> {
+  const base = normalizeServerUrl(serverUrl);
+  try {
+    const params = new URLSearchParams({
+      Recursive: 'true',
+      Filters: 'IsFavorite',
+      IncludeItemTypes: 'Series,Movie',
+      SortBy: 'DateLastContentAdded,DatePlayed,DateCreated,SortName',
+      SortOrder: 'Descending',
+      Limit: String(limit),
+      Fields: PLAYBACK_MEDIA_FIELDS,
+    });
+    const url = `${base}/emby/Users/${encodeURIComponent(userId)}/Items?${params.toString()}`;
+    const res = await httpClient(url, {
+      method: 'GET',
+      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const rawList: EmbyItem[] = Array.isArray(data?.Items) ? data.Items : [];
+    return rawList.filter((it) => (it.Type === 'Series' || it.Type === 'Movie') && isVideoMedia(it));
+  } catch (e) {
+    console.warn('[getFavoriteVideoItems error]', e);
+    if (options?.throwOnError) {
+      throw e instanceof Error ? e : new Error(String(e));
+    }
+    return [];
+  }
 }
 
 /**

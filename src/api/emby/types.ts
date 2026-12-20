@@ -141,8 +141,13 @@ export interface EmbyItem {
     IsFavorite?: boolean;
     Played?: boolean;
     LastPlayedDate?: string;
+    UnplayedItemCount?: number;
     Key?: string;
   };
+  /** 客户端聚合标记：来自 Emby Shows/NextUp 的待播下一集 */
+  IsNextUp?: boolean;
+  /** 客户端聚合排序时间戳（ISO 字符串，结合上次观看时间与新集入库时间） */
+  ActivityDate?: string;
   MediaType?: string;
   SeriesPrimaryImageTag?: string;
   SeriesThumbImageTag?: string;

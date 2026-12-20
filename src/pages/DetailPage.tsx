@@ -3,6 +3,7 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Check,
+  Heart,
   History,
   Layers,
   Loader2,
@@ -30,6 +31,7 @@ import {
   getSimilarItems,
   getSeriesSeasons,
   getSeriesEpisodes,
+  setVideoItemFavorite,
   resolveItemBackdropUrl,
   resolveItemPosterUrl,
   stripImageFormatWebp,
@@ -192,6 +194,7 @@ export const DetailPage: React.FC = () => {
   const watchLedgerRecords = usePlaybackSyncStore((s) => s.records);
   const setPlaybackContext = usePlayerStore((s) => s.setPlaybackContext);
   const playbackDirtyRevision = useMediaStore((s) => s.playbackDirtyRevision);
+  const markFavoritesDirty = useMediaStore((s) => s.markFavoritesDirty);
 
   const cachedPlayerItem = usePlayerStore((s) => s.item);
   const routePreview = (location.state as { previewItem?: EmbyItem } | null)?.previewItem ?? null;
@@ -219,6 +222,7 @@ export const DetailPage: React.FC = () => {
   const [episodesLoading, setEpisodesLoading] = useState(bootSnap.episodesLoading);
   const [similarItems, setSimilarItems] = useState<EmbyItem[]>(bootSnap.similarItems);
   const [startingPlay, setStartingPlay] = useState(false);
+  const [togglingFavorite, setTogglingFavorite] = useState(false);
   const [overviewExpanded, setOverviewExpanded] = useState(false);
   const [overviewMode, setOverviewMode] = useState<'episode' | 'series'>('episode');
   const [selectedEpisode, setSelectedEpisode] = useState<EmbyItem | null>(() =>
@@ -762,6 +766,80 @@ export const DetailPage: React.FC = () => {
     fetchEpisodeFullDetail(ep);
   };
 
+  const handleToggleFavorite = useCallback(async () => {
+    if (!currentServer || !item || togglingFavorite) return;
+    const isEpWithSeries = item.Type === 'Episode' && Boolean(item.SeriesId);
+    const targetEntity = isEpWithSeries ? seriesItem : item;
+    if (!targetEntity?.Id) return;
+
+    const prevFav = Boolean(targetEntity.UserData?.IsFavorite);
+    const nextFav = !prevFav;
+
+    const applyFavoriteToStateAndCache = (favValue: boolean) => {
+      const patchUserData = (entity: EmbyItem): EmbyItem => ({
+        ...entity,
+        UserData: {
+          ...(entity.UserData || {}),
+          IsFavorite: favValue,
+        },
+      });
+
+      if (isEpWithSeries) {
+        setSeriesItem((prev) => (prev && prev.Id === targetEntity.Id ? patchUserData(prev) : prev));
+      } else {
+        setItem((prev) => (prev && prev.Id === targetEntity.Id ? patchUserData(prev) : prev));
+      }
+
+      if (itemId) {
+        const currentCacheKey = buildServerScopedKey(currentServer.id, itemId);
+        const cached = detailPageCache.get(currentCacheKey)?.data;
+        if (cached) {
+          detailPageCache.set(currentCacheKey, {
+            ...cached,
+            item: cached.item.Id === targetEntity.Id ? patchUserData(cached.item) : cached.item,
+            seriesItem:
+              cached.seriesItem && cached.seriesItem.Id === targetEntity.Id
+                ? patchUserData(cached.seriesItem)
+                : cached.seriesItem,
+          });
+        }
+      }
+
+      if (targetEntity.Id !== itemId) {
+        const targetCacheKey = buildServerScopedKey(currentServer.id, targetEntity.Id);
+        const targetCached = detailPageCache.get(targetCacheKey)?.data;
+        if (targetCached) {
+          detailPageCache.set(targetCacheKey, {
+            ...targetCached,
+            item:
+              targetCached.item.Id === targetEntity.Id
+                ? patchUserData(targetCached.item)
+                : targetCached.item,
+          });
+        }
+      }
+    };
+
+    setTogglingFavorite(true);
+    applyFavoriteToStateAndCache(nextFav);
+    try {
+      await setVideoItemFavorite(
+        currentServer.url,
+        currentServer.userId,
+        targetEntity.Id,
+        nextFav,
+        currentServer.accessToken
+      );
+      markFavoritesDirty();
+    } catch (err: any) {
+      applyFavoriteToStateAndCache(prevFav);
+      console.error('[DetailPage] 切换收藏状态失败:', err);
+      alert(`操作失败: ${err?.message || '请检查服务器连接'}`);
+    } finally {
+      setTogglingFavorite(false);
+    }
+  }, [currentServer, item, itemId, seriesItem, togglingFavorite, markFavoritesDirty]);
+
   // Launch Playback for an item (movie or episode)
   const startPlayback = async (
     targetItem: EmbyItem,
@@ -916,6 +994,16 @@ export const DetailPage: React.FC = () => {
   const isSeries = item.Type === 'Series';
   const isEpisodeWithSeries = item.Type === 'Episode' && !!item.SeriesId;
   const heroEntity = isEpisodeWithSeries ? seriesItem || item : item;
+  const favoriteTargetEntity = isEpisodeWithSeries ? seriesItem : item;
+  const isFavorited = Boolean(favoriteTargetEntity?.UserData?.IsFavorite);
+  const canToggleFavorite = Boolean(favoriteTargetEntity?.Id);
+  const favoriteActionLabel = hasSeriesContext
+    ? isFavorited
+      ? '已追剧'
+      : '追剧'
+    : isFavorited
+    ? '已收藏'
+    : '收藏';
 
   const displayTitle = isEpisodeWithSeries
     ? seriesItem?.Name || item.SeriesName || item.Name
@@ -1333,6 +1421,37 @@ export const DetailPage: React.FC = () => {
                 >
                   <Play className="w-4 h-4 fill-current" />
                   <span>{primaryPlayLabel}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleFavorite}
+                  disabled={togglingFavorite || !canToggleFavorite}
+                  className={`px-4 py-2.5 rounded-full font-medium text-sm transition cursor-pointer inline-flex items-center gap-2 border shrink-0 disabled:opacity-50 ${
+                    isFavorited
+                      ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-400/45 text-rose-100'
+                      : 'bg-white/[0.12] hover:bg-white/[0.2] border-white/[0.2] text-white'
+                  }`}
+                  title={
+                    hasSeriesContext
+                      ? isFavorited
+                        ? '已加入 Emby 追剧收藏（点击取消）'
+                        : '加入 Emby 追剧收藏，连载更新后可在「继续观看 / 追剧收藏」快速找到'
+                      : isFavorited
+                      ? '已加入 Emby 收藏（点击取消）'
+                      : '加入 Emby 收藏'
+                  }
+                >
+                  {togglingFavorite ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Heart
+                      className={`w-4 h-4 transition-transform ${
+                        isFavorited ? 'fill-rose-400 text-rose-400 scale-105' : 'text-white/90'
+                      }`}
+                    />
+                  )}
+                  <span>{favoriteActionLabel}</span>
                 </button>
 
                 {sortedItemMediaSources.length > 1 && (

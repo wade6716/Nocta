@@ -4,6 +4,7 @@ import { EmbyItem, EmbyMediaSource, FederatedHistoryServerStat, ViewCounts } fro
 import { clearAllPageCaches } from '../services/pageCache';
 
 const CONTINUE_WATCHING_CACHE_KEY = 'nocta_continue_watching_cache_v1';
+const FAVORITES_CACHE_KEY = 'nocta_favorites_cache_v1';
 const MAX_PERSISTED_HISTORY_ITEMS = 120;
 
 export interface ContinueWatchingCacheData {
@@ -49,6 +50,7 @@ function compactHistoryItemForCache(item: EmbyItem): EmbyItem {
     ...(item.IndexNumber !== undefined ? { IndexNumber: item.IndexNumber } : {}),
     ...(item.ParentIndexNumber !== undefined ? { ParentIndexNumber: item.ParentIndexNumber } : {}),
     ...(item.PremiereDate ? { PremiereDate: item.PremiereDate } : {}),
+    ...(item.DateCreated ? { DateCreated: item.DateCreated } : {}),
     ...(item.ProductionYear !== undefined ? { ProductionYear: item.ProductionYear } : {}),
     ...(item.RunTimeTicks !== undefined ? { RunTimeTicks: item.RunTimeTicks } : {}),
     ...(item.PrimaryImageAspectRatio !== undefined
@@ -59,6 +61,8 @@ function compactHistoryItemForCache(item: EmbyItem): EmbyItem {
     ...(item.CommunityRating !== undefined ? { CommunityRating: item.CommunityRating } : {}),
     ...(item.OfficialRating ? { OfficialRating: item.OfficialRating } : {}),
     ...(item.UserData ? { UserData: item.UserData } : {}),
+    ...(item.IsNextUp ? { IsNextUp: item.IsNextUp } : {}),
+    ...(item.ActivityDate ? { ActivityDate: item.ActivityDate } : {}),
     ...(item.SeriesPrimaryImageTag ? { SeriesPrimaryImageTag: item.SeriesPrimaryImageTag } : {}),
     ...(item.SeriesThumbImageTag ? { SeriesThumbImageTag: item.SeriesThumbImageTag } : {}),
     ...(item.ParentThumbImageTag ? { ParentThumbImageTag: item.ParentThumbImageTag } : {}),
@@ -85,9 +89,9 @@ function compactHistoryItemForCache(item: EmbyItem): EmbyItem {
   };
 }
 
-function loadPersistedContinueWatchingCache(): ContinueWatchingCacheData | null {
+function loadPersistedCacheByKey(storageKey: string): ContinueWatchingCacheData | null {
   try {
-    const raw = readStorageRaw(CONTINUE_WATCHING_CACHE_KEY);
+    const raw = readStorageRaw(storageKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (
@@ -116,10 +120,10 @@ function loadPersistedContinueWatchingCache(): ContinueWatchingCacheData | null 
   }
 }
 
-function persistContinueWatchingCache(cache: ContinueWatchingCacheData | null): void {
+function persistCacheByKey(storageKey: string, cache: ContinueWatchingCacheData | null): void {
   try {
     if (!cache) {
-      removeStorageKey(CONTINUE_WATCHING_CACHE_KEY);
+      removeStorageKey(storageKey);
       return;
     }
     const payload = {
@@ -129,7 +133,7 @@ function persistContinueWatchingCache(cache: ContinueWatchingCacheData | null): 
       stats: cache.stats,
       fetchedAt: cache.fetchedAt,
     };
-    writeStorageRaw(CONTINUE_WATCHING_CACHE_KEY, JSON.stringify(payload));
+    writeStorageRaw(storageKey, JSON.stringify(payload));
   } catch {
     // ignore storage quota errors
   }
@@ -146,7 +150,9 @@ interface MediaStoreState {
   viewCounts: Record<string, ViewCounts>;
   lastViewCountsSyncAt: number;
   playbackDirtyRevision: number;
+  favoritesDirtyRevision: number;
   continueWatchingCache: ContinueWatchingCacheData | null;
+  favoritesCache: ContinueWatchingCacheData | null;
   isLoaded: boolean;
   isRefreshing: boolean;
   homeScrollY: number;
@@ -170,7 +176,9 @@ interface MediaStoreState {
   setViewCounts: (counts: Record<string, ViewCounts>) => void;
   updateViewCount: (viewId: string, count: ViewCounts) => void;
   setContinueWatchingCache: (cache: ContinueWatchingCacheData | null) => void;
+  setFavoritesCache: (cache: ContinueWatchingCacheData | null) => void;
   markPlaybackDirty: () => void;
+  markFavoritesDirty: () => void;
   setRefreshing: (isRefreshing: boolean) => void;
   setHomeScrollY: (y: number) => void;
   clearMediaCache: () => void;
@@ -187,7 +195,9 @@ export const useMediaStore = create<MediaStoreState>((set) => ({
   viewCounts: {},
   lastViewCountsSyncAt: 0,
   playbackDirtyRevision: 0,
-  continueWatchingCache: loadPersistedContinueWatchingCache(),
+  favoritesDirtyRevision: 0,
+  continueWatchingCache: loadPersistedCacheByKey(CONTINUE_WATCHING_CACHE_KEY),
+  favoritesCache: loadPersistedCacheByKey(FAVORITES_CACHE_KEY),
   isLoaded: false,
   isRefreshing: false,
   homeScrollY: 0,
@@ -236,13 +246,26 @@ export const useMediaStore = create<MediaStoreState>((set) => ({
     const normalized = continueWatchingCache
       ? { ...continueWatchingCache, hydratedFromDisk: false }
       : null;
-    persistContinueWatchingCache(normalized);
+    persistCacheByKey(CONTINUE_WATCHING_CACHE_KEY, normalized);
     set({ continueWatchingCache: normalized });
+  },
+
+  setFavoritesCache: (favoritesCache) => {
+    const normalized = favoritesCache
+      ? { ...favoritesCache, hydratedFromDisk: false }
+      : null;
+    persistCacheByKey(FAVORITES_CACHE_KEY, normalized);
+    set({ favoritesCache: normalized });
   },
 
   markPlaybackDirty: () =>
     set((state) => ({
       playbackDirtyRevision: state.playbackDirtyRevision + 1,
+    })),
+
+  markFavoritesDirty: () =>
+    set((state) => ({
+      favoritesDirtyRevision: state.favoritesDirtyRevision + 1,
     })),
 
   setRefreshing: (isRefreshing) =>
@@ -297,6 +320,12 @@ export function findCachedItemById(
   const cwItems = state.continueWatchingCache?.items;
   if (cwItems?.length) {
     const hit = cwItems.find((it) => it.Id === itemId && it.ServerId === serverId);
+    if (hit) return hit;
+  }
+
+  const favItems = state.favoritesCache?.items;
+  if (favItems?.length) {
+    const hit = favItems.find((it) => it.Id === itemId && it.ServerId === serverId);
     if (hit) return hit;
   }
 

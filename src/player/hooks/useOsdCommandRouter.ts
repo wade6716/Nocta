@@ -63,8 +63,15 @@ export interface UseOsdCommandRouterOptions {
   handleCommentsLoaded: (
     comments: RawDanmuComment[],
     sourceDuration?: number,
-    meta?: { animeTitle: string; episodeTitle: string; episodeId: number | string }
+    meta?: {
+      animeTitle: string;
+      episodeTitle: string;
+      episodeId: number | string;
+      sources?: import('../../api/danmuClient').DanmuCommentSourceBreakdown[];
+      suggestedOffset?: number;
+    }
   ) => void;
+  handleToggleDanmuSource?: (platform: string) => void;
   triggerDanmakuLoad: (force?: boolean) => void;
   handleSelectSeasonInDrawer: (seasonId: string) => void;
   switchToEpisode: (targetEp: EmbyItem) => void | Promise<void>;
@@ -126,6 +133,9 @@ export function useOsdCommandRouter(opts: UseOsdCommandRouterOptions) {
         break;
       case 'toggle-danmaku':
         opts.handleToggleDanmakuWithHud();
+        break;
+      case 'toggle-danmu-source':
+        opts.handleToggleDanmuSource?.(cmd.platform);
         break;
       case 'danmaku-offset-delta':
         opts.handleAdjustDanmakuOffset(cmd.delta);

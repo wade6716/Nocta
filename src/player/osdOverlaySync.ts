@@ -146,6 +146,9 @@ export interface OsdSyncPayload {
   videoAspectRatio?: number;
   isWidescreen?: boolean;
   sourceDuration?: number;
+  danmuSources?: import('../api/danmuClient').DanmuCommentSourceBreakdown[];
+  suggestedOffset?: number;
+  disabledDanmuSources?: string[];
   danmuToast?: string | null;
   durationAlert?: string | null;
   alignmentSuggestion?: DanmakuAlignmentSuggestion | null;
@@ -170,6 +173,7 @@ export type OsdCommand =
   | { type: 'rate-temp'; rate: number | null }
   | { type: 'frame-step'; direction: 'forward' | 'backward' }
   | { type: 'toggle-danmaku' }
+  | { type: 'toggle-danmu-source'; platform: string }
   | { type: 'danmaku-offset-delta'; delta: number }
   | { type: 'apply-recommended-danmaku-offset'; offset: number; applyToSeries?: boolean }
   | { type: 'sub-delay-delta'; delta: number }
@@ -202,7 +206,13 @@ export type OsdCommand =
       type: 'comments-loaded';
       comments: RawDanmuComment[];
       sourceDuration?: number;
-      meta?: { animeTitle: string; episodeTitle: string; episodeId: number | string };
+      meta?: {
+        animeTitle: string;
+        episodeTitle: string;
+        episodeId: number | string;
+        sources?: import('../api/danmuClient').DanmuCommentSourceBreakdown[];
+        suggestedOffset?: number;
+      };
     }
   | { type: 're-auto-match' }
   | { type: 'dismiss-duration-alert' }

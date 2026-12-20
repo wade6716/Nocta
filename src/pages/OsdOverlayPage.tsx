@@ -264,6 +264,7 @@ export const OsdOverlayPage: React.FC = () => {
   }, []);
 
   // 浮层侧本地 Web Worker 格式化原始弹幕（严格不依赖 visible/opacity/speed/area/maxLines/bottomMargin/showHeatmap）
+  const disabledDanmuSourcesKey = (sync?.disabledDanmuSources || []).join(',');
   const overlayTransformSeqRef = useRef(0);
   useEffect(() => {
     if (rawComments.length === 0) {
@@ -271,6 +272,9 @@ export const OsdOverlayPage: React.FC = () => {
       setComments([]);
       return;
     }
+    const disabledSources = disabledDanmuSourcesKey
+      ? disabledDanmuSourcesKey.split(',').filter(Boolean)
+      : [];
     const seq = ++overlayTransformSeqRef.current;
     void runDanmakuTransformAsync({
       rawComments,
@@ -284,6 +288,7 @@ export const OsdOverlayPage: React.FC = () => {
         blockBottom: danmakuSettings.blockBottom,
         blockColor: danmakuSettings.blockColor,
         blockedWords: danmakuSettings.blockedWords,
+        disabledSources,
         mergeDuplicates: danmakuSettings.mergeDuplicates,
       },
     }).then((res) => {
@@ -296,6 +301,7 @@ export const OsdOverlayPage: React.FC = () => {
     };
   }, [
     rawComments,
+    disabledDanmuSourcesKey,
     danmakuSettings.fontSize,
     danmakuSettings.fontWeight,
     danmakuSettings.strokeWidth,
@@ -930,6 +936,12 @@ export const OsdOverlayPage: React.FC = () => {
           }
           sourceDuration={sync.sourceDuration}
           videoDuration={sync.duration}
+          danmuSources={sync.danmuSources}
+          suggestedOffset={sync.suggestedOffset}
+          disabledDanmuSources={sync.disabledDanmuSources}
+          onToggleDanmuSource={(platform) =>
+            send({ type: 'toggle-danmu-source', platform })
+          }
           rawComments={rawComments}
           currentTime={activePanel === 'danmaku' ? Math.floor(sync.currentTime) : 0}
           onSeekToTime={(sec) => send({ type: 'seek', seconds: sec })}

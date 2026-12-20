@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { EmbyItem, ticksToSeconds } from '../../api/embyClient';
+import { EmbyItem, extractIntroRange, ticksToSeconds } from '../../api/embyClient';
 import {
   autoMatchAndFetchDanmu,
+  DanmuCommentSourceBreakdown,
   DanmuEpisode,
   fetchCommentsById,
   FormattedDanmakuItem,
+  getDanmuBangumiEpisodes,
+  normalizeDanmuPlatform,
+  normalizeDanmuProviderIds,
   parseDanmuEpisodeInfo,
+  probeServerCapabilities,
   RawDanmuComment,
 } from '../../api/danmuClient';
+import { rankMatchingEpisodes } from '../../api/danmuMatchPolicy';
 import {
   computeDanmakuHeatmapAndPeaks,
   DanmakuAlignmentSuggestion,
@@ -15,14 +21,15 @@ import {
   suggestDanmakuOffsetAlignment,
 } from '../danmakuWorkerCore';
 import { runDanmakuTransformAsync } from '../danmakuWorkerClient';
-import { extractIntroRange } from '../../api/embyClient';
 import {
   isRetryableDanmuTransportError,
   recordServerFailure,
 } from '../../api/danmuServerHealth';
 import { MpvDanmakuBridge } from '../../components/player/MpvDanmakuBridge';
+import type { SavedServer } from '../../stores/useAuthStore';
 import { DanmuServerEntry, useDanmuStore } from '../../stores/useDanmuStore';
 import { usePlayerStore } from '../../stores/usePlayerStore';
+import { getOrFetchSeriesDetailForLedger } from '../../services/watchHistoryRecorder';
 
 function resolveBindingServer(
   binding: { danmuServerId?: string; danmuServerBaseUrl?: string },
@@ -48,20 +55,50 @@ function resolveBindingServer(
   return fallback;
 }
 
+function extractPremiereYear(premiereDate?: string): number | undefined {
+  if (!premiereDate) return undefined;
+  const match = premiereDate.match(/^(\d{4})/);
+  if (!match) return undefined;
+  const yr = Number(match[1]);
+  return Number.isFinite(yr) && yr > 1800 ? yr : undefined;
+}
+
+async function fetchSeriesDetailWithBudget(
+  server: SavedServer,
+  seriesId: string,
+  budgetMs = 1500
+): Promise<EmbyItem | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race<EmbyItem | null>([
+      getOrFetchSeriesDetailForLedger(server, seriesId),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), budgetMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 interface UseDanmakuSessionParams {
   item: EmbyItem | null;
   itemId?: string;
+  currentServer?: SavedServer | null;
   effectiveDuration: number;
   bridge: MpvDanmakuBridge;
   activeDanmuServer: DanmuServerEntry;
 }
 
 /**
- * 管理弹幕加载会话、同剧延续绑定、并发切集竞态锁、Worker 零闪烁弹幕格式化、热度曲线与高能热词。
+ * 管理弹幕加载会话、同剧延续绑定、Protocol v2.1 零搜索连播、并发切集竞态锁、Worker 零闪烁弹幕格式化、多源过滤与高能热词。
  */
 export function useDanmakuSession({
   item,
   itemId,
+  currentServer,
   effectiveDuration,
   bridge,
   activeDanmuServer,
@@ -76,12 +113,17 @@ export function useDanmakuSession({
   const [formattedComments, setFormattedComments] = useState<FormattedDanmakuItem[]>([]);
   const [matchedTitle, setMatchedTitle] = useState<string>('');
   const [sourceDuration, setSourceDuration] = useState<number | undefined>();
+  const [danmuSources, setDanmuSources] = useState<DanmuCommentSourceBreakdown[]>([]);
+  const [suggestedOffset, setSuggestedOffset] = useState<number | undefined>();
+  const [disabledDanmuSources, setDisabledDanmuSources] = useState<string[]>([]);
   const [danmuToast, setDanmuToast] = useState<string | null>(null);
   const [durationAlert, setDurationAlert] = useState<string | null>(null);
 
   const danmakuReqIdRef = useRef(0);
   const transformReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
   const activeItemIdRef = useRef<string | undefined>(item?.Id);
+  const currentServerRef = useRef<SavedServer | null | undefined>(currentServer);
   const danmuToastTimerRef = useRef<number | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
   const autoSeriesCacheRef = useRef<
@@ -91,16 +133,21 @@ export function useDanmakuSession({
         animeId?: number | string;
         animeTitle: string;
         episodes: DanmuEpisode[];
+        preferredPlatform?: string;
         primaryServerKey: string;
         server: DanmuServerEntry;
+        reqId: number;
       }
     >
   >({});
   const effectiveDurationRef = useRef(effectiveDuration);
 
   activeItemIdRef.current = item?.Id;
+  currentServerRef.current = currentServer;
   effectiveDurationRef.current = effectiveDuration;
   const serverKey = `${activeDanmuServer.id}::${activeDanmuServer.baseUrl}`;
+  const activeServerKeyRef = useRef(serverKey);
+  activeServerKeyRef.current = serverKey;
 
   const showToast = useCallback((msg: string) => {
     setDanmuToast(msg);
@@ -113,8 +160,18 @@ export function useDanmakuSession({
     }, 3500);
   }, []);
 
+  const toggleDanmuSource = useCallback((platform: string) => {
+    const norm = normalizeDanmuPlatform(platform);
+    if (!norm) return;
+    setDisabledDanmuSources((prev) =>
+      prev.includes(norm) ? prev.filter((p) => p !== norm) : [...prev, norm]
+    );
+  }, []);
+
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       danmakuReqIdRef.current += 1;
       transformReqIdRef.current += 1;
       if (danmuToastTimerRef.current) {
@@ -168,6 +225,7 @@ export function useDanmakuSession({
         blockBottom: danmakuSettings.blockBottom,
         blockColor: danmakuSettings.blockColor,
         blockedWords: danmakuSettings.blockedWords,
+        disabledSources: disabledDanmuSources,
         mergeDuplicates: danmakuSettings.mergeDuplicates,
       },
     }).then((res) => {
@@ -177,6 +235,7 @@ export function useDanmakuSession({
     });
   }, [
     rawComments,
+    disabledDanmuSources,
     danmakuSettings.fontSize,
     danmakuSettings.fontWeight,
     danmakuSettings.strokeWidth,
@@ -200,21 +259,29 @@ export function useDanmakuSession({
     return computeDanmakuHeatmapAndPeaks(rawComments, effectiveDuration, 100);
   }, [rawComments, effectiveDuration, danmakuSettings.showHeatmap]);
 
-  // 智能时长偏差对齐建议（综合源站时长、影片时长与 Emby 片头章节）
+  // 智能时长偏差对齐建议（综合 v2.1 服务端波峰互相关 suggestedOffset、源站时长、影片时长与 Emby 片头章节）
   const alignmentSuggestion = useMemo<DanmakuAlignmentSuggestion | null>(() => {
     const embyDurationSec =
       ticksToSeconds(item?.RunTimeTicks || 0) || effectiveDuration;
-    if (!sourceDuration || !embyDurationSec || embyDurationSec <= 0) return null;
-    const introRange = extractIntroRange(item?.Chapters, embyDurationSec);
+    const introRange =
+      embyDurationSec > 0 ? extractIntroRange(item?.Chapters, embyDurationSec) : null;
     return suggestDanmakuOffsetAlignment({
       rawComments,
       sourceDuration,
-      embyDuration: embyDurationSec,
+      embyDuration: embyDurationSec > 0 ? embyDurationSec : undefined,
       introStartSec: introRange?.start ?? null,
+      serverSuggestedOffset: suggestedOffset,
     });
-  }, [rawComments, sourceDuration, item?.RunTimeTicks, item?.Chapters, effectiveDuration]);
+  }, [
+    rawComments,
+    sourceDuration,
+    suggestedOffset,
+    item?.RunTimeTicks,
+    item?.Chapters,
+    effectiveDuration,
+  ]);
 
-  // 切换条目时立即清空上一条目的弹幕与偏差提示，防止旧集弹幕短暂残留或错位
+  // 切换条目时立即清空上一条目的弹幕、来源状态与偏差提示，防止旧集弹幕短暂残留或错位
   useEffect(() => {
     danmakuReqIdRef.current += 1;
     transformReqIdRef.current += 1;
@@ -223,6 +290,9 @@ export function useDanmakuSession({
     setFormattedComments([]);
     setMatchedTitle('');
     setSourceDuration(undefined);
+    setDanmuSources([]);
+    setSuggestedOffset(undefined);
+    setDisabledDanmuSources([]);
     setDurationAlert(null);
   }, [item?.Id]);
 
@@ -241,7 +311,22 @@ export function useDanmakuSession({
 
       const embyDurationSec =
         ticksToSeconds(item.RunTimeTicks || 0) || effectiveDurationRef.current;
-      const updateDurationAlert = (dur?: number) => {
+      const targetDuration = embyDurationSec > 0 ? embyDurationSec : undefined;
+      const seriesCacheKey = item.SeriesId
+        ? `${item.SeriesId}::S${item.ParentIndexNumber ?? 1}`
+        : undefined;
+
+      const applyAlignmentAlert = (dur?: number, serverOffset?: number) => {
+        if (
+          typeof serverOffset === 'number' &&
+          Number.isFinite(serverOffset) &&
+          Math.abs(serverOffset) >= 2 &&
+          Math.abs(serverOffset) <= 180
+        ) {
+          const sign = serverOffset > 0 ? '+' : '';
+          setDurationAlert(`检测到弹幕波峰偏移 ${sign}${Math.round(serverOffset * 2) / 2} 秒，可一键校准`);
+          return;
+        }
         if (dur && embyDurationSec > 0) {
           const diff = Math.round(Math.abs(dur - embyDurationSec));
           if (diff > 15) {
@@ -252,17 +337,36 @@ export function useDanmakuSession({
         setDurationAlert(null);
       };
 
+      const applyLoadedMetadata = (
+        sources?: DanmuCommentSourceBreakdown[],
+        serverOffset?: number
+      ) => {
+        setDanmuSources(Array.isArray(sources) ? sources : []);
+        setSuggestedOffset(
+          typeof serverOffset === 'number' && Number.isFinite(serverOffset) && serverOffset !== 0
+            ? serverOffset
+            : undefined
+        );
+        setDisabledDanmuSources([]);
+      };
+
       const currentBinding = itemId && !forceAuto ? danmakuBindings[itemId] : undefined;
       if (currentBinding) {
         setMatchedTitle(`《${currentBinding.animeTitle}》${currentBinding.episodeTitle}`);
         setSourceDuration(currentBinding.sourceDuration);
         const boundServer = resolveBindingServer(currentBinding, activeDanmuServer);
         try {
-          const res = await fetchCommentsById(boundServer, currentBinding.episodeId);
+          const caps = await probeServerCapabilities(boundServer);
+          if (isStale()) return;
+          const res = await fetchCommentsById(boundServer, currentBinding.episodeId, {
+            targetDuration,
+            capabilities: caps,
+          });
           if (isStale()) return;
           setRawComments(res.comments || []);
           if (res.videoDuration) setSourceDuration(res.videoDuration);
-          updateDurationAlert(res.videoDuration || currentBinding.sourceDuration);
+          applyLoadedMetadata(res.sources, res.suggestedOffset);
+          applyAlignmentAlert(res.videoDuration || currentBinding.sourceDuration, res.suggestedOffset);
           return;
         } catch (err: any) {
           if (isStale()) return;
@@ -277,22 +381,30 @@ export function useDanmakuSession({
       const seriesBinding =
         !forceAuto && item.SeriesId ? seriesDanmakuBindings[item.SeriesId] : undefined;
       if (seriesBinding && seriesBinding.episodes?.length > 0 && item.IndexNumber !== undefined) {
-        const epNum = item.IndexNumber;
-        const matchedEp =
-          seriesBinding.episodes.find((ep, idx) => {
-            const parsed = parseDanmuEpisodeInfo(ep, idx);
-            return parsed.episodeNumber === epNum;
-          }) || seriesBinding.episodes[epNum - 1];
+        const boundSeriesServer = resolveBindingServer(seriesBinding, activeDanmuServer);
+        const matchedEp = rankMatchingEpisodes(seriesBinding.episodes, parseDanmuEpisodeInfo, {
+          episodeNumber: item.IndexNumber,
+          preferredPlatform: boundSeriesServer.preferredPlatform,
+          itemFileName: item.Name,
+          videoDurationSec: targetDuration,
+          allowSpecial: item.ParentIndexNumber === 0,
+          limit: 1,
+        })[0];
 
         if (matchedEp) {
-          const boundSeriesServer = resolveBindingServer(seriesBinding, activeDanmuServer);
           try {
-            const res = await fetchCommentsById(boundSeriesServer, matchedEp.episodeId);
+            const caps = await probeServerCapabilities(boundSeriesServer);
+            if (isStale()) return;
+            const res = await fetchCommentsById(boundSeriesServer, matchedEp.episodeId, {
+              targetDuration,
+              capabilities: caps,
+            });
             if (isStale()) return;
             setMatchedTitle(`《${seriesBinding.animeTitle}》${matchedEp.episodeTitle}`);
             setSourceDuration(res.videoDuration);
             setRawComments(res.comments || []);
-            updateDurationAlert(res.videoDuration);
+            applyLoadedMetadata(res.sources, res.suggestedOffset);
+            applyAlignmentAlert(res.videoDuration, res.suggestedOffset);
             return;
           } catch (err: any) {
             if (isStale()) return;
@@ -307,30 +419,39 @@ export function useDanmakuSession({
         }
       }
 
-      // 会话内自动搜索同剧缓存延续（沿用同剧上次命中的健康节点，不污染持久化主节点）
+      // 会话内按 (SeriesId, Season) 缓存同剧分集表实现零搜索连播
       const cachedSeries =
-        !forceAuto && item.SeriesId ? autoSeriesCacheRef.current[item.SeriesId] : undefined;
+        !forceAuto && seriesCacheKey ? autoSeriesCacheRef.current[seriesCacheKey] : undefined;
       if (
         cachedSeries &&
         cachedSeries.primaryServerKey === serverKey &&
         cachedSeries.episodes.length > 0 &&
         item.IndexNumber !== undefined
       ) {
-        const epNum = item.IndexNumber;
-        const matchedEp =
-          cachedSeries.episodes.find((ep, idx) => {
-            const parsed = parseDanmuEpisodeInfo(ep, idx);
-            return parsed.episodeNumber === epNum;
-          }) || cachedSeries.episodes[epNum - 1];
+        const matchedEp = rankMatchingEpisodes(cachedSeries.episodes, parseDanmuEpisodeInfo, {
+          episodeNumber: item.IndexNumber,
+          preferredPlatform:
+            cachedSeries.preferredPlatform || cachedSeries.server.preferredPlatform,
+          itemFileName: item.Name,
+          videoDurationSec: targetDuration,
+          allowSpecial: item.ParentIndexNumber === 0,
+          limit: 1,
+        })[0];
 
         if (matchedEp) {
           try {
-            const res = await fetchCommentsById(cachedSeries.server, matchedEp.episodeId);
+            const caps = await probeServerCapabilities(cachedSeries.server);
+            if (isStale()) return;
+            const res = await fetchCommentsById(cachedSeries.server, matchedEp.episodeId, {
+              targetDuration,
+              capabilities: caps,
+            });
             if (isStale()) return;
             setMatchedTitle(`《${cachedSeries.animeTitle}》${matchedEp.episodeTitle}`);
             setSourceDuration(res.videoDuration);
             setRawComments(res.comments || []);
-            updateDurationAlert(res.videoDuration);
+            applyLoadedMetadata(res.sources, res.suggestedOffset);
+            applyAlignmentAlert(res.videoDuration, res.suggestedOffset);
             return;
           } catch (err: any) {
             if (isStale()) return;
@@ -345,7 +466,34 @@ export function useDanmakuSession({
         }
       }
 
-      // 两阶段时长感知自动匹配 + 多弹幕服务器故障转移
+      // 为剧集单集补齐父级 Series 的外部 ID (TMDB/IMDb/TVDB/Douban/Bangumi) 与原名（30 分钟内存缓存，最多等待 1.5s）
+      // 注意：Emby Episode 自身的 ProviderIds / OriginalTitle 为单集级而非剧集级，严禁混入剧集级匹配参数
+      const isEpisode = item.Type === 'Episode';
+      let parentSeries: EmbyItem | null = null;
+      const activeEmbyServer = currentServerRef.current;
+      if (isEpisode && item.SeriesId && activeEmbyServer) {
+        parentSeries = await fetchSeriesDetailWithBudget(activeEmbyServer, item.SeriesId, 1500);
+        if (isStale()) return;
+      }
+
+      const resolvedProviderIds = isEpisode
+        ? normalizeDanmuProviderIds(parentSeries?.ProviderIds)
+        : normalizeDanmuProviderIds(item.ProviderIds);
+      const resolvedOriginalTitle = isEpisode
+        ? parentSeries?.OriginalTitle
+        : item.OriginalTitle;
+      const resolvedProductionYear = isEpisode
+        ? parentSeries?.ProductionYear
+        : item.ProductionYear;
+      const episodeYear =
+        extractPremiereYear(item.PremiereDate) ||
+        (item.ProductionYear && item.ProductionYear !== parentSeries?.ProductionYear
+          ? item.ProductionYear
+          : undefined);
+      const resolvedSeasonYear =
+        item.ParentIndexNumber && item.ParentIndexNumber > 1 ? episodeYear : undefined;
+
+      // 两阶段结构化时长感知自动匹配 + 多弹幕服务器故障转移
       try {
         const allServers = useDanmuStore.getState().servers;
         const result = await autoMatchAndFetchDanmu(
@@ -353,12 +501,17 @@ export function useDanmakuSession({
           activeDanmuServer,
           {
             seriesName: item.SeriesName,
+            originalTitle: resolvedOriginalTitle,
             seasonNumber: item.ParentIndexNumber,
+            seasonYear: resolvedSeasonYear,
+            seasonName: item.SeasonName,
             episodeNumber: item.IndexNumber,
+            episodeEnd: item.IndexNumberEnd,
             fileName: item.Name,
             itemType: item.Type,
-            productionYear: item.ProductionYear,
-            videoDurationSec: embyDurationSec > 0 ? embyDurationSec : undefined,
+            productionYear: resolvedProductionYear,
+            videoDurationSec: targetDuration,
+            providerIds: resolvedProviderIds,
           },
           { isCancelled: isStale }
         );
@@ -367,19 +520,61 @@ export function useDanmakuSession({
         if (!result) {
           setMatchedTitle('');
           setRawComments([]);
+          applyLoadedMetadata([], undefined);
           return;
         }
 
-        const { match, comments, videoDuration: sDur, server: winningServer } = result;
+        const {
+          match,
+          comments,
+          videoDuration: sDur,
+          suggestedOffset: srvOffset,
+          sources,
+          server: winningServer,
+        } = result;
 
-        if (match.episodes?.length && item.SeriesId) {
-          autoSeriesCacheRef.current[item.SeriesId] = {
-            animeId: match.animeId,
-            animeTitle: match.animeTitle || item.SeriesName || '',
-            episodes: match.episodes,
-            primaryServerKey: serverKey,
-            server: winningServer,
-          };
+        if (seriesCacheKey) {
+          if (match.episodes?.length) {
+            autoSeriesCacheRef.current[seriesCacheKey] = {
+              animeId: match.animeId,
+              animeTitle: match.animeTitle || item.SeriesName || '',
+              episodes: match.episodes,
+              preferredPlatform: match.platform,
+              primaryServerKey: serverKey,
+              server: winningServer,
+              reqId,
+            };
+          } else if (match.animeId !== undefined && match.animeId !== null) {
+            // Stage 1 命中携带 animeId：后台异步缓存该剧分集表，实现同一季下一集零搜索连播
+            const capturedKey = seriesCacheKey;
+            const capturedAnimeId = match.animeId;
+            const capturedTitle = match.animeTitle || item.SeriesName || '';
+            const capturedPlatform = match.platform;
+            const capturedServerKey = serverKey;
+            const capturedReqId = reqId;
+            void getDanmuBangumiEpisodes(winningServer, capturedAnimeId)
+              .then((bangumiRes) => {
+                if (!isMountedRef.current) return;
+                if (activeServerKeyRef.current !== capturedServerKey) return;
+                const existing = autoSeriesCacheRef.current[capturedKey];
+                if (existing && existing.reqId > capturedReqId) return;
+                const eps = bangumiRes?.bangumi?.episodes;
+                if (eps && eps.length > 0) {
+                  autoSeriesCacheRef.current[capturedKey] = {
+                    animeId: capturedAnimeId,
+                    animeTitle: bangumiRes.bangumi.animeTitle || capturedTitle,
+                    episodes: eps,
+                    preferredPlatform: capturedPlatform,
+                    primaryServerKey: capturedServerKey,
+                    server: winningServer,
+                    reqId: capturedReqId,
+                  };
+                }
+              })
+              .catch(() => {
+                // 后台预缓存失败不影响当前播放
+              });
+          }
         }
 
         const titleText =
@@ -390,7 +585,8 @@ export function useDanmakuSession({
         setMatchedTitle(titleText);
         setRawComments(comments);
         setSourceDuration(sDur);
-        updateDurationAlert(sDur);
+        applyLoadedMetadata(sources, srvOffset);
+        applyAlignmentAlert(sDur, srvOffset);
       } catch (err) {
         if (!isStale()) {
           loadedKeyRef.current = null;
@@ -402,12 +598,17 @@ export function useDanmakuSession({
       item?.Id,
       item?.SeriesId,
       item?.SeriesName,
+      item?.OriginalTitle,
       item?.ParentIndexNumber,
+      item?.SeasonName,
       item?.IndexNumber,
+      item?.IndexNumberEnd,
       item?.Name,
       item?.Type,
       item?.ProductionYear,
+      item?.PremiereDate,
       item?.RunTimeTicks,
+      item?.ProviderIds,
       itemId,
       danmakuSettings.visible,
       danmakuBindings,
@@ -435,13 +636,28 @@ export function useDanmakuSession({
     (
       newComments: RawDanmuComment[],
       sDur?: number,
-      meta?: { animeTitle: string; episodeTitle: string; episodeId: number | string }
+      meta?: {
+        animeTitle: string;
+        episodeTitle: string;
+        episodeId: number | string;
+        sources?: DanmuCommentSourceBreakdown[];
+        suggestedOffset?: number;
+      }
     ) => {
       // 使之前仍在飞行中的自动匹配请求失效，避免覆盖手动选择的弹幕源
       danmakuReqIdRef.current += 1;
       loadedKeyRef.current = item ? `${item.Id}::${serverKey}` : null;
       setRawComments(newComments);
       if (sDur) setSourceDuration(sDur);
+      setDanmuSources(Array.isArray(meta?.sources) ? meta.sources : []);
+      setSuggestedOffset(
+        typeof meta?.suggestedOffset === 'number' &&
+          Number.isFinite(meta.suggestedOffset) &&
+          meta.suggestedOffset !== 0
+          ? meta.suggestedOffset
+          : undefined
+      );
+      setDisabledDanmuSources([]);
       if (meta) {
         setMatchedTitle(`《${meta.animeTitle}》${meta.episodeTitle}`);
         showToast(
@@ -450,13 +666,25 @@ export function useDanmakuSession({
       }
       const embyDurationSec =
         ticksToSeconds(item?.RunTimeTicks || 0) || effectiveDurationRef.current;
-      if (sDur && embyDurationSec > 0) {
+      if (
+        typeof meta?.suggestedOffset === 'number' &&
+        Number.isFinite(meta.suggestedOffset) &&
+        Math.abs(meta.suggestedOffset) >= 2 &&
+        Math.abs(meta.suggestedOffset) <= 180
+      ) {
+        const sign = meta.suggestedOffset > 0 ? '+' : '';
+        setDurationAlert(
+          `检测到弹幕波峰偏移 ${sign}${Math.round(meta.suggestedOffset * 2) / 2} 秒，可一键校准`
+        );
+      } else if (sDur && embyDurationSec > 0) {
         const diff = Math.round(Math.abs(sDur - embyDurationSec));
         if (diff > 15) {
           setDurationAlert(`弹幕与视频时长相差 ${diff} 秒，可在弹幕「校准」中一键对齐`);
         } else {
           setDurationAlert(null);
         }
+      } else {
+        setDurationAlert(null);
       }
     },
     [item?.Id, item?.RunTimeTicks, serverKey, showToast]
@@ -467,6 +695,10 @@ export function useDanmakuSession({
     rawComments,
     matchedTitle,
     sourceDuration,
+    danmuSources,
+    suggestedOffset,
+    disabledDanmuSources,
+    toggleDanmuSource,
     danmuToast,
     durationAlert,
     setDurationAlert,

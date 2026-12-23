@@ -1,5 +1,8 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
-import { AlertTriangle, Home, RefreshCw } from 'lucide-react';
+import { AlertTriangle, FolderOpen, Home, RefreshCw } from 'lucide-react';
+import { loggingCommands } from '../../bridge/tauriCommands';
+import { isTauriEnvironment } from '../../api/http';
+import { flushFrontendLogs } from '../../services/loggerService';
 
 interface Props {
   children: ReactNode;
@@ -28,6 +31,12 @@ export class ErrorBoundary extends Component<Props, State> {
   private handleReset = () => {
     this.setState({ hasError: false, error: null });
     window.location.hash = '#/';
+  };
+
+  private handleOpenLogDir = () => {
+    void flushFrontendLogs({ drainAll: true })
+      .then(() => loggingCommands.openLogDir())
+      .catch(() => {});
   };
 
   public render() {
@@ -62,6 +71,15 @@ export class ErrorBoundary extends Component<Props, State> {
                 <span>返回首页</span>
               </button>
             </div>
+            {isTauriEnvironment() && (
+              <button
+                onClick={this.handleOpenLogDir}
+                className="w-full py-2 bg-black/[0.04] hover:bg-black/[0.08] dark:bg-white/5 dark:hover:bg-white/10 text-gray-600 dark:text-gray-300 rounded-xl text-xs font-medium inline-flex items-center justify-center space-x-1.5 transition cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>打开日志目录</span>
+              </button>
+            )}
           </div>
         </div>
       );

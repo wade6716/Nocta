@@ -1,7 +1,7 @@
 import { invoke, type InvokeOptions } from '@tauri-apps/api/core';
 
 /**
- * 集中式强类型 Tauri IPC 调用桥（封装全部 35 个 Rust #[tauri::command]）。
+ * 集中式强类型 Tauri IPC 调用桥（封装全部 Rust #[tauri::command]）。
  * 本地判断避免引入 src/api/http.ts 形成循环依赖。
  */
 function isTauriEnv(): boolean {
@@ -222,8 +222,25 @@ export interface InstallUpdateResultDto {
   requiresRestart: boolean;
 }
 
+export interface LoggingStatusDto {
+  enabled: boolean;
+  level: string;
+  logDir: string;
+  activeLogFile: string | null;
+  fileCount: number;
+  totalBytes: number;
+  droppedCount: number;
+}
+
+export interface FrontendLogEntryDto {
+  timestampMs?: number;
+  level: string;
+  target?: string;
+  message: string;
+}
+
 // =============================================================================
-// Domain-grouped Typed Commands (all 35 Rust endpoints)
+// Domain-grouped Typed Commands
 // =============================================================================
 
 export const windowCommands = {
@@ -436,5 +453,28 @@ export const mediaSessionCommands = {
   }): Promise<void> {
     if (!isTauriEnv()) return;
     await invoke<void>('sync_media_session_playback', params);
+  },
+};
+
+export const loggingCommands = {
+  async getStatus(): Promise<LoggingStatusDto | null> {
+    if (!isTauriEnv()) return null;
+    return invoke<LoggingStatusDto>('get_logging_status');
+  },
+  async setConfig(enabled: boolean, level: string): Promise<LoggingStatusDto | null> {
+    if (!isTauriEnv()) return null;
+    return invoke<LoggingStatusDto>('set_logging_config', { enabled, level });
+  },
+  async writeBatch(entries: FrontendLogEntryDto[]): Promise<void> {
+    if (!isTauriEnv() || entries.length === 0) return;
+    await invoke<void>('write_frontend_logs', { entries });
+  },
+  async openLogDir(): Promise<string> {
+    assertTauriEnv('open_log_dir');
+    return invoke<string>('open_log_dir');
+  },
+  async clearLogs(): Promise<LoggingStatusDto | null> {
+    if (!isTauriEnv()) return null;
+    return invoke<LoggingStatusDto>('clear_logs');
   },
 };

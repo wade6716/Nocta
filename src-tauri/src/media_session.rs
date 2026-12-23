@@ -129,6 +129,7 @@ pub fn init_media_session(app: &AppHandle) {
     let mut controls = match MediaControls::new(config) {
         Ok(c) => c,
         Err(e) => {
+            crate::app_log_warn!("media_session", "Init system media controls failed (graceful fallback): {e:?}");
             eprintln!("[Nocta MediaSession] 初始化系统媒体控制失败（将优雅降级）: {e:?}");
             return;
         }
@@ -155,6 +156,7 @@ pub fn init_media_session(app: &AppHandle) {
             );
         }
     }) {
+        crate::app_log_warn!("media_session", "Attach media event callback failed: {e:?}");
         eprintln!("[Nocta MediaSession] 绑定媒体事件回调失败: {e:?}");
         return;
     }
@@ -195,6 +197,7 @@ pub fn sync_media_session_metadata(
     };
 
     if let Err(e) = controls.set_metadata(metadata) {
+        crate::app_log_debug!("media_session", "Update media metadata failed: {e:?}");
         eprintln!("[Nocta MediaSession] 更新媒体元数据失败: {e:?}");
     }
     Ok(())
@@ -224,6 +227,7 @@ pub fn sync_media_session_playback(
     };
 
     if let Err(e) = controls.set_playback(playback) {
+        crate::app_log_debug!("media_session", "Update playback state failed: {e:?}");
         eprintln!("[Nocta MediaSession] 更新播放状态失败: {e:?}");
     }
     Ok(())

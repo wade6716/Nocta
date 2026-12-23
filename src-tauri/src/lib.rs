@@ -1,3 +1,4 @@
+mod logger;
 mod proxy;
 mod sync;
 mod system;
@@ -410,6 +411,7 @@ pub fn run() {
                 fit_and_center_window_in_work_area(&main_win);
             }
 
+            logger::init_logger(app.handle());
             media_session::init_media_session(app.handle());
             media_session::init_audio_output_monitor(app.handle());
             proxy::init_app_handle(app.handle());
@@ -460,6 +462,11 @@ pub fn run() {
             updater::relaunch_app,
             media_session::sync_media_session_metadata,
             media_session::sync_media_session_playback,
+            logger::get_logging_status,
+            logger::set_logging_config,
+            logger::write_frontend_logs,
+            logger::open_log_dir,
+            logger::clear_logs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

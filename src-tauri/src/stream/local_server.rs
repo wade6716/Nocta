@@ -51,6 +51,7 @@ pub(super) async fn ensure_proxy_server_started() -> Result<u16, String> {
                     });
                 }
                 Err(e) => {
+                    crate::app_log_warn!("stream", "Local preload/relay accept error: {e}");
                     eprintln!("[Preload Proxy Accept Error] {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }

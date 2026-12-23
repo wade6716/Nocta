@@ -844,6 +844,13 @@ pub async fn start_stream_relay(request: StartRelayRequest) -> Result<StartedRel
 
     let port = ensure_proxy_server_started().await?;
     let local_url = format!("http://127.0.0.1:{port}/relay/{token}");
+    crate::app_log_info!(
+        "stream",
+        "Started local stream relay (sliced={}, slice_start_sec={:?}, proxy={})",
+        sliced,
+        slice_start_sec,
+        request.proxy_url.as_deref().unwrap_or("direct")
+    );
     Ok(StartedRelayDto {
         token,
         local_url,

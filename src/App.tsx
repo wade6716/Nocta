@@ -67,6 +67,7 @@ import { useUpdaterStore } from './stores/useUpdaterStore';
 import { useMusicPlayerStore } from './stores/useMusicPlayerStore';
 import { useEmbyHostsStore } from './stores/useEmbyHostsStore';
 import { useThemeStore } from './stores/useThemeStore';
+import { useLoggingStore } from './stores/useLoggingStore';
 import {
   scheduleHeroScrollProgress,
   setHeroScrollProgressImmediate,
@@ -134,6 +135,11 @@ export const App: React.FC = () => {
     const mode = isPlayerPage || !nativeGlass ? 'off' : resolvedTheme;
     windowCommands.setWindowGlassEffect(mode).catch(() => {});
   }, [isPlayerPage, nativeGlass, resolvedTheme]);
+
+  // 初始化诊断日志采集与后端状态同步（仅主窗口运行，macOS 全屏 OSD 浮层不加载 App）
+  useEffect(() => {
+    void useLoggingStore.getState().init();
+  }, []);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {

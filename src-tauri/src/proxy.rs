@@ -926,6 +926,7 @@ pub async fn ensure_socks5_http_bridge(socks_url: String) -> Result<String, Stri
                     });
                 }
                 Err(e) => {
+                    crate::app_log_warn!("proxy", "SOCKS5 bridge accept error: {e}");
                     eprintln!("[Nocta SOCKS5 Bridge Accept Error] {e}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }

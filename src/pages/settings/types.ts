@@ -8,4 +8,5 @@ export type TabKey =
   | 'playback'
   | 'network'
   | 'sync'
+  | 'logs'
   | 'about';

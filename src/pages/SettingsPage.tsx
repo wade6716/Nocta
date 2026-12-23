@@ -8,6 +8,7 @@ import {
   MessagesSquare,
   Palette,
   PlaySquare,
+  ScrollText,
   Server,
   Sliders,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import { DanmakuPrefTab } from './settings/DanmakuPrefTab';
 import { PlaybackTab } from './settings/PlaybackTab';
 import { NetworkTab } from './settings/NetworkTab';
 import { SyncTab } from './settings/SyncTab';
+import { LogsTab } from './settings/LogsTab';
 import { AboutTab } from './settings/AboutTab';
 
 const NAV_ITEMS: Array<{
@@ -35,6 +37,7 @@ const NAV_ITEMS: Array<{
   { id: 'playback', label: '播放设置', icon: PlaySquare },
   { id: 'network', label: '网络与代理', icon: Globe },
   { id: 'sync', label: '配置同步与备份', icon: FolderSync },
+  { id: 'logs', label: '日志与诊断', icon: ScrollText },
   { id: 'about', label: '关于与更新', icon: Info, isAbout: true },
 ];
 
@@ -130,6 +133,7 @@ export const SettingsPage: React.FC = () => {
           {activeTab === 'playback' && <PlaybackTab />}
           {activeTab === 'network' && <NetworkTab />}
           {activeTab === 'sync' && <SyncTab />}
+          {activeTab === 'logs' && <LogsTab />}
           {activeTab === 'about' && <AboutTab />}
         </div>
       </div>

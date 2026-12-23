@@ -318,6 +318,11 @@ pub async fn check_app_update(
         Ok(res) => res,
         Err(primary_err) if parsed_proxy.is_some() => {
             // 当代理不可达时自动降级直连重试一次，避免假死报错
+            crate::app_log_warn!(
+                "updater",
+                "Proxy update check failed, falling back to direct: {}",
+                primary_err
+            );
             eprintln!(
                 "[Nocta Updater] 代理检查更新失败，尝试直连回退: {}",
                 primary_err

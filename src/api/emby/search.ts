@@ -444,7 +444,7 @@ export function comparePlaybackRecency(a: EmbyItem, b: EmbyItem): number {
  * 跨多个 Emby 服务器并发聚合「继续观看」、「待播下一集 (NextUp)」与「最近播放记录」
  * - 严格过滤非视频（排除音乐、音频、歌单）
  * - 单服内同剧集按 Resume > NextUp > RecentlyPlayed 优先级折叠
- * - 跨服按最近活跃时间（含追更新集入库时间）与未完播断点智能排序，并注入 ServerId / ServerName / ServerUrl
+ * - 跨服按 Emby 播放时间（LastPlayedDate）由近到远混合排序，并注入 ServerId / ServerName / ServerUrl
  */
 export async function getFederatedPlaybackHistory(
   targets: FederatedServerTarget[],
@@ -460,6 +460,8 @@ export async function getFederatedPlaybackHistory(
 
   const timeoutMs = options?.timeoutMs ?? 10000;
   const nextUpLimit = Math.min(30, Math.max(24, limitPerServer));
+  // 适度拉深最近播放分集数，避免连续刷完某部多集剧时导致其他追更剧的 NextUp 丢失同剧上次播放时间
+  const recentFetchLimit = Math.max(limitPerServer, 64);
 
   const tasks = targets.map(async (target) => {
     const startTime = performance.now();
@@ -492,7 +494,7 @@ export async function getFederatedPlaybackHistory(
             target.accessToken,
             nextUpLimit
           ).catch(() => [] as EmbyItem[]),
-          getRecentlyPlayedItems(target.url, target.userId, target.accessToken, limitPerServer, {
+          getRecentlyPlayedItems(target.url, target.userId, target.accessToken, recentFetchLimit, {
             throwOnError: true,
           }),
         ]),
@@ -506,6 +508,7 @@ export async function getFederatedPlaybackHistory(
         nextUpItems: nextUpItems || [],
         recentlyPlayedItems: recentItems || [],
         filterFn: isVideoMedia,
+        maxRecentItems: limitPerServer,
       }).map((it) => ({
         ...it,
         ServerId: target.id,

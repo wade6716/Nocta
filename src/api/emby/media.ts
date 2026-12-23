@@ -2,6 +2,7 @@
 
 import { httpClient, ProxyConfig } from '../http';
 import { buildEmbyHeaders, normalizeServerUrl } from './headers';
+import { parseIsoTimestampMs } from '../../utils/continueWatchingUtils';
 import {
   type EmbyAuthResponse,
   type EmbyItem,
@@ -85,6 +86,39 @@ const PLAYBACK_MEDIA_FIELDS =
   'PrimaryImageAspectRatio,BasicSyncInfo,MediaSources,Path,Overview,UserData,SeriesPrimaryImageTag,SeriesThumbImageTag,ParentThumbImageTag,ParentBackdropImageTags,ImageTags,BackdropImageTags,SeriesInfo,ChildCount,RecursiveItemCount,Status,CommunityRating,ParentLogoItemId,ParentLogoImageTag,ProductionYear,PremiereDate,DateCreated,Genres,OfficialRating,RunTimeTicks,Taglines';
 
 /**
+ * Emby 4.8+ / 4.9 批量列表接口默认省略 UserData.LastPlayedDate / PlayCount，
+ * 必须显式请求 UserDataLastPlayedDate,UserDataPlayCount 才会返回播放时间；
+ * 若遇到严格校验 ItemFields 枚举并返回 HTTP 400 的服务端（如部分 Jellyfin 版本），自动回退到基础 Fields 并记忆。
+ */
+const PLAYBACK_MEDIA_FIELDS_WITH_USER_DATA = `${PLAYBACK_MEDIA_FIELDS},UserDataLastPlayedDate,UserDataPlayCount`;
+const serversWithoutExtendedUserDataFields = new Set<string>();
+
+async function fetchWithPlaybackFieldsFallback(
+  base: string,
+  buildUrl: (fields: string) => string,
+  headers: Record<string, string>
+): Promise<Response> {
+  if (serversWithoutExtendedUserDataFields.has(base)) {
+    return httpClient(buildUrl(PLAYBACK_MEDIA_FIELDS), {
+      method: 'GET',
+      headers,
+    });
+  }
+  const res = await httpClient(buildUrl(PLAYBACK_MEDIA_FIELDS_WITH_USER_DATA), {
+    method: 'GET',
+    headers,
+  });
+  if (res.status === 400) {
+    serversWithoutExtendedUserDataFields.add(base);
+    return httpClient(buildUrl(PLAYBACK_MEDIA_FIELDS), {
+      method: 'GET',
+      headers,
+    });
+  }
+  return res;
+}
+
+/**
  * 获取继续观看列表 (GET /emby/Users/{UserId}/Items/Resume)
  * 支持双重降级兜底，兼容所有 Emby 服务器版本，限定 MediaTypes=Video 彻底杜绝音乐
  */
@@ -96,14 +130,16 @@ export async function getResumeItems(
   options?: { throwOnError?: boolean }
 ): Promise<{ Items: EmbyItem[] }> {
   const base = normalizeServerUrl(serverUrl);
+  const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
   let lastError: unknown = null;
   // 1. 标准 Resume 接口
   try {
-    const url = `${base}/emby/Users/${userId}/Items/Resume?MediaTypes=Video&Limit=${limit}&Fields=${PLAYBACK_MEDIA_FIELDS}`;
-    const res = await httpClient(url, {
-      method: 'GET',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    });
+    const res = await fetchWithPlaybackFieldsFallback(
+      base,
+      (fields) =>
+        `${base}/emby/Users/${userId}/Items/Resume?MediaTypes=Video&Limit=${limit}&EnableUserData=true&Fields=${fields}`,
+      headers
+    );
     if (res.ok) {
       lastError = null;
       const data = await res.json();
@@ -122,11 +158,12 @@ export async function getResumeItems(
 
   // 2. 通用 IsResumable 降级查询
   try {
-    const fallbackUrl = `${base}/emby/Users/${userId}/Items?Recursive=true&MediaTypes=Video&IncludeItemTypes=Movie,Episode&IsResumable=true&SortBy=DatePlayed&SortOrder=Descending&Limit=${limit}&Fields=${PLAYBACK_MEDIA_FIELDS}`;
-    const res = await httpClient(fallbackUrl, {
-      method: 'GET',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    });
+    const res = await fetchWithPlaybackFieldsFallback(
+      base,
+      (fields) =>
+        `${base}/emby/Users/${userId}/Items?Recursive=true&MediaTypes=Video&IncludeItemTypes=Movie,Episode&IsResumable=true&SortBy=DatePlayed&SortOrder=Descending&Limit=${limit}&EnableUserData=true&Fields=${fields}`,
+      headers
+    );
     if (res.ok) {
       lastError = null;
       const data = await res.json();
@@ -162,11 +199,12 @@ export async function getRecentlyPlayedItems(
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   try {
-    const url = `${base}/emby/Users/${userId}/Items?Recursive=true&MediaTypes=Video&IncludeItemTypes=Movie,Episode&SortBy=DatePlayed&SortOrder=Descending&Limit=${limit}&Fields=${PLAYBACK_MEDIA_FIELDS}`;
-    const res = await httpClient(url, {
-      method: 'GET',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    });
+    const res = await fetchWithPlaybackFieldsFallback(
+      base,
+      (fields) =>
+        `${base}/emby/Users/${userId}/Items?Recursive=true&MediaTypes=Video&IncludeItemTypes=Movie,Episode&SortBy=DatePlayed&SortOrder=Descending&Limit=${limit}&EnableUserData=true&Fields=${fields}`,
+      buildEmbyHeaders(userId, accessToken, { serverUrl: base })
+    );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -178,7 +216,7 @@ export async function getRecentlyPlayedItems(
       const ud = item.UserData;
       if (!ud) return false;
       return (
-        !!ud.LastPlayedDate ||
+        parseIsoTimestampMs(ud.LastPlayedDate) > 0 ||
         !!ud.Played ||
         (ud.PlayCount !== undefined && ud.PlayCount > 0) ||
         (ud.PlaybackPositionTicks !== undefined && ud.PlaybackPositionTicks > 0)
@@ -205,11 +243,12 @@ export async function getNextUpEpisodes(
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   try {
-    const url = `${base}/emby/Shows/NextUp?UserId=${userId}&Limit=${limit}&Fields=${PLAYBACK_MEDIA_FIELDS}`;
-    const res = await httpClient(url, {
-      method: 'GET',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    });
+    const res = await fetchWithPlaybackFieldsFallback(
+      base,
+      (fields) =>
+        `${base}/emby/Shows/NextUp?UserId=${userId}&Limit=${limit}&EnableUserData=true&Fields=${fields}`,
+      buildEmbyHeaders(userId, accessToken, { serverUrl: base })
+    );
     if (res.ok) {
       const data = await res.json();
       const items: EmbyItem[] = data.Items || [];
@@ -525,20 +564,23 @@ export async function getFavoriteVideoItems(
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   try {
-    const params = new URLSearchParams({
-      Recursive: 'true',
-      Filters: 'IsFavorite',
-      IncludeItemTypes: 'Series,Movie',
-      SortBy: 'DateLastContentAdded,DatePlayed,DateCreated,SortName',
-      SortOrder: 'Descending',
-      Limit: String(limit),
-      Fields: PLAYBACK_MEDIA_FIELDS,
-    });
-    const url = `${base}/emby/Users/${encodeURIComponent(userId)}/Items?${params.toString()}`;
-    const res = await httpClient(url, {
-      method: 'GET',
-      headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    });
+    const res = await fetchWithPlaybackFieldsFallback(
+      base,
+      (fields) => {
+        const params = new URLSearchParams({
+          Recursive: 'true',
+          Filters: 'IsFavorite',
+          IncludeItemTypes: 'Series,Movie',
+          SortBy: 'DateLastContentAdded,DatePlayed,DateCreated,SortName',
+          SortOrder: 'Descending',
+          Limit: String(limit),
+          EnableUserData: 'true',
+          Fields: fields,
+        });
+        return `${base}/emby/Users/${encodeURIComponent(userId)}/Items?${params.toString()}`;
+      },
+      buildEmbyHeaders(userId, accessToken, { serverUrl: base })
+    );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }

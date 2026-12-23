@@ -36,7 +36,7 @@ function normalizeTitleKey(name?: string): string {
 export function parseIsoTimestampMs(dateStr?: string): number {
   if (!dateStr) return 0;
   const ms = Date.parse(dateStr);
-  return Number.isFinite(ms) ? ms : 0;
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
 export function isItemInProgress(item: Pick<ContinueWatchingItemLike, 'UserData'>): boolean {
@@ -69,13 +69,15 @@ export function isNewlyAddedNextUp(
   return true;
 }
 
+/**
+ * 获取条目的有效播放时间戳（毫秒）：
+ * 严格基于 Emby 播放时间 UserData.LastPlayedDate（NextUp 已在聚合阶段继承同剧上次播放时间），
+ * 不混入入库时间 DateCreated，避免单服旧观看记录因重新入库/刷新或缺失时间而排到列表最前。
+ */
 export function getItemActivityTimestampMs(
   item: Pick<ContinueWatchingItemLike, 'ActivityDate' | 'DateCreated' | 'IsNextUp' | 'UserData'>
 ): number {
-  const explicitActivityMs = parseIsoTimestampMs(item.ActivityDate);
-  const lastPlayedMs = parseIsoTimestampMs(item.UserData?.LastPlayedDate);
-  const createdMs = isItemNextUp(item) ? parseIsoTimestampMs(item.DateCreated) : 0;
-  return Math.max(explicitActivityMs, lastPlayedMs, createdMs);
+  return parseIsoTimestampMs(item.UserData?.LastPlayedDate);
 }
 
 export function comparePlaybackActivity(
@@ -84,17 +86,18 @@ export function comparePlaybackActivity(
 ): number {
   const aMs = getItemActivityTimestampMs(a);
   const bMs = getItemActivityTimestampMs(b);
+
+  // 跨服混合排序：严格按播放时间由近到远，有播放时间的记录始终排在缺失时间的记录之前
+  if (aMs !== bMs) return bMs - aMs;
+
   const aHasPos = isItemInProgress(a);
   const bHasPos = isItemInProgress(b);
-  const aNoTimeResume = aMs === 0 && aHasPos;
-  const bNoTimeResume = bMs === 0 && bHasPos;
-
-  if (aNoTimeResume !== bNoTimeResume) return aNoTimeResume ? -1 : 1;
-  if (aMs !== bMs) return bMs - aMs;
   if (aHasPos !== bHasPos) return aHasPos ? -1 : 1;
+
   const aNext = isItemNextUp(a);
   const bNext = isItemNextUp(b);
   if (aNext !== bNext) return aNext ? -1 : 1;
+
   return 0;
 }
 
@@ -122,7 +125,7 @@ function resolveActivityDateIso(
   const candMs = parseIsoTimestampMs(candidateDate);
   if (candMs > baseMs) return candidateDate;
   if (baseMs > 0) return baseDate;
-  return candidateDate || baseDate;
+  return undefined;
 }
 
 function buildSeriesLastPlayedMap<T extends ContinueWatchingItemLike>(
@@ -194,25 +197,28 @@ function enrichNextUpItem<T extends ContinueWatchingItemLike>(
     (idKey ? seriesLastPlayed.byId.get(idKey) : undefined) ||
     (nameKey ? seriesLastPlayed.byName.get(nameKey) : undefined);
 
+  const effectiveLastPlayed = resolveActivityDateIso(
+    item.UserData?.LastPlayedDate,
+    seriesPlayedDate
+  );
+
   // 如果该 NextUp 条目本身已有未完播断点，视作断点续播，不打 NextUp 标记
   if (isItemInProgress(item)) {
     return {
       ...item,
       IsNextUp: false,
-      ActivityDate: resolveActivityDateIso(item.UserData?.LastPlayedDate, seriesPlayedDate),
+      ...(effectiveLastPlayed ? { ActivityDate: effectiveLastPlayed } : {}),
+      UserData: {
+        ...(item.UserData || {}),
+        ...(effectiveLastPlayed ? { LastPlayedDate: effectiveLastPlayed } : {}),
+      },
     };
   }
-
-  const effectiveLastPlayed = resolveActivityDateIso(
-    item.UserData?.LastPlayedDate,
-    seriesPlayedDate
-  );
-  const activityDate = resolveActivityDateIso(effectiveLastPlayed, item.DateCreated);
 
   return {
     ...item,
     IsNextUp: true,
-    ...(activityDate ? { ActivityDate: activityDate } : {}),
+    ...(effectiveLastPlayed ? { ActivityDate: effectiveLastPlayed } : {}),
     UserData: {
       ...(item.UserData || {}),
       ...(effectiveLastPlayed ? { LastPlayedDate: effectiveLastPlayed } : {}),
@@ -220,18 +226,65 @@ function enrichNextUpItem<T extends ContinueWatchingItemLike>(
   };
 }
 
+function normalizeResumeItems<T extends ContinueWatchingItemLike>(
+  validResume: T[],
+  validRecent: T[]
+): T[] {
+  // 在同一 Item.Id 内合并 Resume 与 Recent 的元数据（保留最大断点与最新播放时间）
+  const recentById = new Map<string, T>();
+  for (const it of validRecent) {
+    recentById.set(it.Id, it);
+  }
+
+  const normalizedResume: T[] = [];
+  for (const it of validResume) {
+    const rec = recentById.get(it.Id);
+    const mergedLastPlayed = resolveActivityDateIso(
+      it.UserData?.LastPlayedDate,
+      rec?.UserData?.LastPlayedDate
+    );
+    const mergedItem: T = rec
+      ? {
+          ...it,
+          IsNextUp: false,
+          Overview: it.Overview || rec.Overview,
+          RunTimeTicks: it.RunTimeTicks || rec.RunTimeTicks,
+          MediaSources: it.MediaSources || rec.MediaSources,
+          DateCreated: it.DateCreated || rec.DateCreated,
+          ...(mergedLastPlayed ? { ActivityDate: mergedLastPlayed } : {}),
+          UserData: {
+            ...(rec.UserData || {}),
+            ...(it.UserData || {}),
+            PlaybackPositionTicks: Math.max(
+              it.UserData?.PlaybackPositionTicks || 0,
+              rec.UserData?.PlaybackPositionTicks || 0
+            ),
+            ...(mergedLastPlayed ? { LastPlayedDate: mergedLastPlayed } : {}),
+          },
+        }
+      : {
+          ...it,
+          IsNextUp: false,
+          ...(mergedLastPlayed ? { ActivityDate: mergedLastPlayed } : {}),
+        };
+    normalizedResume.push(mergedItem);
+  }
+  return normalizedResume;
+}
+
 /**
  * 合并单服务器的播放记录（Resume + NextUp + RecentlyPlayed）：
  * - 同一部剧严格按优先级保留：未播完断点 (Resume) > 待播下一集 (NextUp) > 已看完旧集 (RecentlyPlayed)
- * - NextUp 结合同剧上次观看时间与新集入库时间 DateCreated，确保新集入库后自动浮顶
+ * - NextUp 继承同剧上次观看时间 LastPlayedDate，全局按最近观看时间由近到远排序
  */
 export function mergeServerPlaybackHistory<T extends ContinueWatchingItemLike>(params: {
   resumeItems: T[];
   nextUpItems: T[];
   recentlyPlayedItems: T[];
   filterFn?: (item: T) => boolean;
+  maxRecentItems?: number;
 }): T[] {
-  const { resumeItems, nextUpItems, recentlyPlayedItems, filterFn } = params;
+  const { resumeItems, nextUpItems, recentlyPlayedItems, filterFn, maxRecentItems } = params;
   const allow = (item: T | undefined | null): item is T =>
     Boolean(item && item.Id && (!filterFn || filterFn(item)));
 
@@ -241,52 +294,23 @@ export function mergeServerPlaybackHistory<T extends ContinueWatchingItemLike>(p
 
   const seriesLastPlayed = buildSeriesLastPlayedMap([...validResume, ...validRecent]);
 
-  // 先在同一 Item.Id 内合并 Resume 与 Recent 的元数据（保留最大断点与最新播放时间）
-  const recentById = new Map<string, T>();
-  for (const it of validRecent) {
-    recentById.set(it.Id, it);
-  }
-
-  const normalizedResume: T[] = [];
-  for (const it of validResume) {
-    const rec = recentById.get(it.Id);
-    const mergedItem: T = rec
-      ? {
-          ...it,
-          IsNextUp: false,
-          Overview: it.Overview || rec.Overview,
-          RunTimeTicks: it.RunTimeTicks || rec.RunTimeTicks,
-          MediaSources: it.MediaSources || rec.MediaSources,
-          DateCreated: it.DateCreated || rec.DateCreated,
-          UserData: {
-            ...(rec.UserData || {}),
-            ...(it.UserData || {}),
-            PlaybackPositionTicks: Math.max(
-              it.UserData?.PlaybackPositionTicks || 0,
-              rec.UserData?.PlaybackPositionTicks || 0
-            ),
-            LastPlayedDate: resolveActivityDateIso(
-              it.UserData?.LastPlayedDate,
-              rec.UserData?.LastPlayedDate
-            ),
-          },
-        }
-      : { ...it, IsNextUp: false };
-    normalizedResume.push(mergedItem);
-  }
-
+  const normalizedResume = normalizeResumeItems(validResume, validRecent);
   const normalizedNextUp = validNextUp.map((it) => enrichNextUpItem(it, seriesLastPlayed));
   const normalizedRecent = validRecent.map((it) => ({ ...it, IsNextUp: false }));
 
-  // 各分组内先按活跃度排序，再按优先级 Resume > NextUp > Recent 折叠同剧集，最后全局按活跃时间排序
+  // 各分组内先按播放时间排序，再按优先级 Resume > NextUp > Recent 折叠同剧集，最后全局按播放时间排序
   normalizedResume.sort(comparePlaybackActivity);
   normalizedNextUp.sort(comparePlaybackActivity);
   normalizedRecent.sort(comparePlaybackActivity);
 
+  const dedupedRecent = dedupeBySeriesOrder(normalizedRecent);
+  const cappedRecent =
+    maxRecentItems && maxRecentItems > 0 ? dedupedRecent.slice(0, maxRecentItems) : dedupedRecent;
+
   const prioritized = dedupeBySeriesOrder([
     ...normalizedResume,
     ...normalizedNextUp,
-    ...normalizedRecent,
+    ...cappedRecent,
   ]);
 
   return prioritized.sort(comparePlaybackActivity);
@@ -295,8 +319,7 @@ export function mergeServerPlaybackHistory<T extends ContinueWatchingItemLike>(p
 /**
  * 首页「继续观看」列表合并：
  * - 正常情况仅聚合 Resume（断点）与 NextUp（待播下一集），同剧集按 Resume > NextUp 去重
- * - 利用 recentlyPlayedItems 提供同剧上次观看时间锚点，并结合新集入库时间 DateCreated 排序，
- *   让刚更新新一集的追更剧自动浮到首页前排
+ * - 利用 recentlyPlayedItems 为同剧 Resume 与 NextUp 补齐上次观看时间，严格按最近播放时间由近到远排序
  * - 仅当 Resume 与 NextUp 均为空时，兜底展示最近播放记录
  */
 export function mergeContinueWatchingForHome<T extends ContinueWatchingItemLike>(params: {
@@ -314,12 +337,19 @@ export function mergeContinueWatchingForHome<T extends ContinueWatchingItemLike>
   const validRecent = recentlyPlayedItems.filter(allow);
 
   if (validResume.length === 0 && validNextUp.length === 0) {
-    return dedupeBySeriesOrder(validRecent.map((it) => ({ ...it, IsNextUp: false })));
+    const normalizedRecent = validRecent
+      .map((it) => ({ ...it, IsNextUp: false }))
+      .sort(comparePlaybackActivity);
+    return dedupeBySeriesOrder(normalizedRecent);
   }
 
   const seriesLastPlayed = buildSeriesLastPlayedMap([...validResume, ...validRecent]);
-  const normalizedResume = validResume.map((it) => ({ ...it, IsNextUp: false }));
-  const normalizedNextUp = validNextUp.map((it) => enrichNextUpItem(it, seriesLastPlayed));
+  const normalizedResume = normalizeResumeItems(validResume, validRecent).sort(
+    comparePlaybackActivity
+  );
+  const normalizedNextUp = validNextUp
+    .map((it) => enrichNextUpItem(it, seriesLastPlayed))
+    .sort(comparePlaybackActivity);
 
   const merged = dedupeBySeriesOrder([...normalizedResume, ...normalizedNextUp]);
   return merged.sort(comparePlaybackActivity);

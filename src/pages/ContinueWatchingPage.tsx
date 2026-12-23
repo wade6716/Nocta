@@ -67,7 +67,7 @@ function formatRelativePlayedTime(dateStr?: string): string {
   try {
     const d = new Date(dateStr);
     const ms = d.getTime();
-    if (!Number.isFinite(ms)) return '';
+    if (!Number.isFinite(ms) || ms <= 0) return '';
     const diffSec = Math.floor((Date.now() - ms) / 1000);
     if (diffSec < 60) return '刚刚';
     const diffMin = Math.floor(diffSec / 60);
@@ -77,6 +77,10 @@ function formatRelativePlayedTime(dateStr?: string): string {
     const diffDay = Math.floor(diffHour / 24);
     if (diffDay === 1) return '昨天';
     if (diffDay < 7) return `${diffDay} 天前`;
+    const nowYear = new Date().getFullYear();
+    if (d.getFullYear() !== nowYear) {
+      return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+    }
     return `${d.getMonth() + 1}月${d.getDate()}日`;
   } catch {
     return '';
@@ -87,7 +91,8 @@ function formatFullDateTime(dateStr?: string): string {
   if (!dateStr) return '';
   try {
     const d = new Date(dateStr);
-    if (!Number.isFinite(d.getTime())) return '';
+    const ms = d.getTime();
+    if (!Number.isFinite(ms) || ms <= 0) return '';
     return d.toLocaleString('zh-CN', { hour12: false });
   } catch {
     return '';
@@ -133,7 +138,8 @@ interface ResolvedSnapshot {
 function resolveCachedFederatedSnapshot(
   cache: ContinueWatchingCacheData | null,
   servers: SavedServer[],
-  serverKey: string
+  serverKey: string,
+  sortFn?: (a: EmbyItem, b: EmbyItem) => number
 ): ResolvedSnapshot | null {
   if (!cache || servers.length === 0) return null;
 
@@ -167,6 +173,9 @@ function resolveCachedFederatedSnapshot(
   });
   const exactMatch = cache.serverKey === serverKey;
   if (exactMatch || validItems.length > 0) {
+    if (sortFn) {
+      validItems.sort(sortFn);
+    }
     return {
       items: validItems,
       stats: validStats,
@@ -187,7 +196,12 @@ function resolveInitialHistorySnapshot(
     return { items: [], stats: [], serverUsers: {}, fetchedAt: 0, isFreshInSession: true };
   }
 
-  const fromCache = resolveCachedFederatedSnapshot(cache, servers, serverKey);
+  const fromCache = resolveCachedFederatedSnapshot(
+    cache,
+    servers,
+    serverKey,
+    comparePlaybackRecency
+  );
   if (fromCache) return fromCache;
 
   // 首次尚无本地历史缓存时，若首页已拉取当前服的续播/待播/最近播放数据，先作为瞬时首屏展示
@@ -230,7 +244,12 @@ function resolveInitialFavoritesSnapshot(
     return { items: [], stats: [], serverUsers: {}, fetchedAt: 0, isFreshInSession: true };
   }
   return (
-    resolveCachedFederatedSnapshot(cache, servers, serverKey) || {
+    resolveCachedFederatedSnapshot(
+      cache,
+      servers,
+      serverKey,
+      compareFavoriteWatchlistItems
+    ) || {
       items: [],
       stats: [],
       serverUsers: {},

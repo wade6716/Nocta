@@ -879,7 +879,7 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
   };
 
   return (
-    <div className="w-full py-6 px-8 max-w-6xl mx-auto select-none space-y-6 pb-20">
+    <div className="w-full py-6 px-8 max-w-6xl mx-auto space-y-6 pb-20">
       {/* 顶部标题、视图切换与刷新 */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="space-y-1">

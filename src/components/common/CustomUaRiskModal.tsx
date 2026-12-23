@@ -97,7 +97,7 @@ export const CustomUaRiskModal: React.FC<CustomUaRiskModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/75 select-none"
+      className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/75"
       onClick={onCancel}
       role="dialog"
       aria-modal="true"

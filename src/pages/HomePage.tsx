@@ -529,7 +529,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
   }, [continueWatchingItems, views, latestMap]);
 
   return (
-    <div className="w-full select-none">
+    <div className="w-full">
       {/* 当前服务器上次连接失败：明确提示，避免媒体库空白被误认为无内容 */}
       {currentServer && currentServer.lastTestOk === false && (
         <div

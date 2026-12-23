@@ -387,7 +387,7 @@ export const LibraryPage: React.FC = () => {
   );
 
   return (
-    <div ref={rootRef} className="w-full min-h-full select-none pb-12">
+    <div ref={rootRef} className="w-full min-h-full pb-12">
       {/* 顶部吸顶筛选与排序工具栏 */}
       <div className="sticky top-0 z-20 bg-[#0B0E17]/90 backdrop-blur-xl border-b border-white/[0.06] px-6 lg:px-10 py-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">

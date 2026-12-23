@@ -89,7 +89,7 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-full w-full flex flex-col justify-center items-center py-10 px-6 select-none">
+    <div className="min-h-full w-full flex flex-col justify-center items-center py-10 px-6">
       <div className="w-full max-w-md space-y-8">
         {/* Logo and Title */}
         <div className="text-center space-y-2">

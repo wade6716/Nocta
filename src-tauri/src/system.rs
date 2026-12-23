@@ -112,6 +112,60 @@ pub async fn save_backup_file(
     })
 }
 
+/// 校验外部链接仅允许合法的 http / https URL，防止命令行参数注入或打开非网页协议
+fn validate_external_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("外部链接不能为空".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("外部链接包含非法控制字符".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("无效的外部链接: {}", e))?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err("仅支持打开 http 或 https 外部链接".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+/// 跨平台使用系统默认浏览器打开外部 http/https 链接（解决 Tauri WKWebView 忽略 target="_blank" 问题）
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = validate_external_http_url(&url)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("打开系统浏览器失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &safe_url])
+            .spawn()
+            .map_err(|e| format!("打开系统浏览器失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("打开系统浏览器失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Err("当前操作系统不支持打开外部浏览器".to_string())
+    }
+}
+
 /// 直接打开目标路径所在目录（自动提取父目录）
 #[tauri::command]
 pub fn show_in_file_manager(path: String) -> Result<(), String> {
@@ -239,7 +293,24 @@ pub async fn save_temp_subtitle(request: tauri::ipc::Request<'_>) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_temp_subtitle_filename;
+    use super::{sanitize_temp_subtitle_filename, validate_external_http_url};
+
+    #[test]
+    fn validates_external_http_urls_strictly() {
+        assert_eq!(
+            validate_external_http_url("https://github.com/wade6716/Nocta").unwrap(),
+            "https://github.com/wade6716/Nocta"
+        );
+        assert_eq!(
+            validate_external_http_url("  http://example.com/a?x=1&y=2  ").unwrap(),
+            "http://example.com/a?x=1&y=2"
+        );
+        assert!(validate_external_http_url("file:///etc/passwd").is_err());
+        assert!(validate_external_http_url("javascript:alert(1)").is_err());
+        assert!(validate_external_http_url("-a Calculator").is_err());
+        assert!(validate_external_http_url("https://example.com/\nfoo").is_err());
+        assert!(validate_external_http_url("   ").is_err());
+    }
 
     #[test]
     fn preserves_extension_and_blocks_traversal() {

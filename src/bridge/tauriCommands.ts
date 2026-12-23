@@ -310,6 +310,15 @@ export const systemCommands = {
     if (!isTauriEnv()) return;
     await invoke<void>('show_in_file_manager', { path });
   },
+  async openExternalUrl(url: string): Promise<void> {
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return;
+    if (isTauriEnv()) {
+      await invoke<void>('open_external_url', { url: trimmed });
+      return;
+    }
+    window.open(trimmed, '_blank', 'noopener,noreferrer');
+  },
   async getScreenshotDir(): Promise<string> {
     if (!isTauriEnv()) return '';
     return invoke<string>('get_screenshot_dir');

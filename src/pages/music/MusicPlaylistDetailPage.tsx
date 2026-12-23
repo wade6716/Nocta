@@ -121,7 +121,7 @@ export const MusicPlaylistDetailPage: React.FC = () => {
   });
 
   return (
-    <div className="w-full pb-20 px-8 pt-6 select-none relative min-h-full">
+    <div className="w-full pb-20 px-8 pt-6 relative min-h-full">
       {coverUrl && (
         <img
           src={coverUrl}

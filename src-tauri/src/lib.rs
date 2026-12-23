@@ -438,6 +438,7 @@ pub fn run() {
             sync::sync_smb_write,
             system::save_backup_file,
             system::show_in_file_manager,
+            system::open_external_url,
             system::get_screenshot_dir,
             system::save_temp_subtitle,
             stream::start_next_episode_preload,

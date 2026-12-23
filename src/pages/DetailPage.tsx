@@ -1152,7 +1152,7 @@ export const DetailPage: React.FC = () => {
       : item.People || [];
 
   return (
-    <div className="w-full text-[#1D1D1F] dark:text-[#F5F5F7] select-none relative min-h-full flex flex-col">
+    <div className="w-full text-[#1D1D1F] dark:text-[#F5F5F7] relative min-h-full flex flex-col">
       {/* 1. 全出血 Apple TV+ / Infuse 一体化沉浸 Hero */}
       <div className="relative w-full">
         {/* 动态剧照环境色柔光过渡带（160px 低清采样图减少模糊渲染开销） */}

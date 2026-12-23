@@ -179,7 +179,7 @@ export const MusicSearchPage: React.FC = () => {
   };
 
   return (
-    <div className="w-full py-6 px-8 select-none space-y-6 max-w-6xl mx-auto">
+    <div className="w-full py-6 px-8 space-y-6 max-w-6xl mx-auto">
       <div className="flex items-center gap-3">
         <button
           onClick={() => navigate('/music')}

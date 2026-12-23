@@ -63,7 +63,7 @@ export const SettingsPage: React.FC = () => {
   };
 
   return (
-    <div className="w-full min-h-full py-6 px-8 select-none">
+    <div className="w-full min-h-full py-6 px-8">
       {/* 顶部标题栏 */}
       <div className="flex items-center space-x-4 mb-8">
         <button

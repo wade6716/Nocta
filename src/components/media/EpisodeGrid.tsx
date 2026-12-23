@@ -204,7 +204,7 @@ const EpisodeGridComponent: React.FC<EpisodeGridProps> = ({
   const hasMultipleSeasons = Boolean(seasons && seasons.length > 1 && onSeasonChange);
 
   return (
-    <div className="space-y-4 select-none">
+    <div className="space-y-4">
       {/* 单行合一选集工具栏：季切换 / 选集标题 + 区间分页 + 定位当前集 + 正序倒序 */}
       {(episodes.length > 0 || hasMultipleSeasons) && (
         <div

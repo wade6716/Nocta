@@ -368,7 +368,7 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
   const failedServers = stats.filter((s) => !s.ok);
 
   return (
-    <div className="w-full min-h-full py-6 px-8 select-none">
+    <div className="w-full min-h-full py-6 px-8">
       {/* 顶部搜索操作栏与服务器范围选择 */}
       <div className="flex items-center space-x-4 mb-6">
         <button

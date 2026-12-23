@@ -203,7 +203,7 @@ export const UpdateBannerModal: React.FC = () => {
     <>
       {/* 右下角无打扰更新浮窗（观影路由自动隐藏） */}
       {showFloatingToast && updateInfo && (
-        <div className="fixed bottom-5 right-5 z-50 w-[370px] max-w-[calc(100vw-2.5rem)] rounded-2xl bg-[#121622]/95 backdrop-blur-2xl border border-white/15 shadow-[0_14px_36px_rgba(15,23,42,0.14)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.75)] p-4 text-xs text-slate-200 select-none animate-in fade-in slide-in-from-bottom-4 duration-200">
+        <div className="fixed bottom-5 right-5 z-50 w-[370px] max-w-[calc(100vw-2.5rem)] rounded-2xl bg-[#121622]/95 backdrop-blur-2xl border border-white/15 shadow-[0_14px_36px_rgba(15,23,42,0.14)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.75)] p-4 text-xs text-slate-200 animate-in fade-in slide-in-from-bottom-4 duration-200">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <div
@@ -348,7 +348,7 @@ export const UpdateBannerModal: React.FC = () => {
       {/* 完整更新日志与安装详情模态框 */}
       {detailsModalOpen && updateInfo && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 select-none"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => setDetailsModalOpen(false)}
         >
           <div

@@ -74,7 +74,7 @@ import {
 import { isTauriEnvironment, registerHttpResponseObserver } from './api/http';
 import { type EmbyHostCategory } from './services/embyHostCollector';
 import { listen } from '@tauri-apps/api/event';
-import { windowCommands } from './bridge/tauriCommands';
+import { systemCommands, windowCommands } from './bridge/tauriCommands';
 
 const KeepAliveTabPane: React.FC<{
   id?: string;
@@ -233,6 +233,31 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isPlayerPage, isLoginPage, serversCount, location.pathname, activeSpace, navigate]);
+
+  // 在 Tauri 桌面环境中统一接管外部 http/https 链接，避免 macOS WKWebView 静默忽略 target="_blank"
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    const handleExternalLinkClick = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const rawHref = (anchor.getAttribute('href') || '').trim();
+      if (!/^https?:\/\//i.test(rawHref)) return;
+      const isBlank = anchor.target === '_blank';
+      if (!isBlank && anchor.origin === window.location.origin) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.anchorNode && anchor.contains(sel.anchorNode)) {
+        return;
+      }
+      e.preventDefault();
+      systemCommands.openExternalUrl(rawHref).catch((err) => {
+        console.warn('[Nocta] 打开外部链接失败:', rawHref, err);
+      });
+    };
+    document.addEventListener('click', handleExternalLinkClick);
+    return () => document.removeEventListener('click', handleExternalLinkClick);
+  }, []);
 
   // 离开播放页后标记播放进度脏状态，供首页与继续观看静默刷新最新进度
   const prevPathRef = useRef(location.pathname);
@@ -456,7 +481,7 @@ export const App: React.FC = () => {
       <div
         className={`relative h-screen w-screen ${
           isPlayerPage ? 'bg-transparent' : 'nocta-theme-scope bg-canvas'
-        } select-none overflow-hidden flex flex-col`}
+        } overflow-hidden flex flex-col`}
       >
         {/* 全局音乐音频后台控制器 */}
         <MusicAudioController />

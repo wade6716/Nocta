@@ -232,7 +232,7 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
   };
 
   return (
-    <div className="w-full py-6 px-8 select-none space-y-10">
+    <div className="w-full py-6 px-8 space-y-10">
       {/* 顶部栏 */}
       <div className="flex items-center justify-between">
         <div>

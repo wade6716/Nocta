@@ -1136,3 +1136,23 @@ test('useAuthStore：静默刷新令牌不抬高 credentialsUpdatedAt，且按�
     }
   }
 });
+
+test('rebaseMediaSourceForServerUrl 将绝对 DirectStreamUrl 重写至备用线路 origin', async () => {
+  const { rebaseMediaSourceForServerUrl } = await import('../src/api/emby/streams');
+  const absSource = {
+    Id: 'ms1',
+    DirectStreamUrl:
+      'https://primary.example.com:8920/emby/Videos/42/stream.mkv?static=true&MediaSourceId=ms1',
+  };
+  const rebased = rebaseMediaSourceForServerUrl(absSource, 'https://backup.example.com:9443');
+  assert.equal(
+    rebased.DirectStreamUrl,
+    'https://backup.example.com:9443/emby/Videos/42/stream.mkv?static=true&MediaSourceId=ms1'
+  );
+
+  const relSource = {
+    Id: 'ms2',
+    DirectStreamUrl: '/emby/Videos/42/stream.mkv?static=true',
+  };
+  assert.equal(rebaseMediaSourceForServerUrl(relSource, 'https://backup.example.com'), relSource);
+});

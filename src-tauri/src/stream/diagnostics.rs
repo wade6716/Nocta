@@ -143,7 +143,7 @@ pub async fn diagnose_stream_url(
                     cf_ray: None,
                     cf_mitigated: None,
                     body_snippet: None,
-                    error: Some(e.to_string()),
+                    error: Some(e.without_url().to_string()),
                 });
                 break;
             }

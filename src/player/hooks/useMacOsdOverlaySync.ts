@@ -88,6 +88,7 @@ export function useMacOsdOverlaySync({
 
   const lastSyncedKeyRef = useRef<string | null>(null);
   const lastSyncedStoreRevisionRef = useRef<number>(-1);
+  const shouldOpenOverlay = Boolean(canUseMacOsdOverlay && isFullscreen && !videoError);
 
   const buildOutgoingSyncPayload = (
     payload: OsdSyncPayload,
@@ -104,6 +105,24 @@ export function useMacOsdOverlaySync({
       storeSnapshot: includeStore ? payload.storeSnapshot : undefined,
     };
   };
+
+  // 先注册 osd:ready 监听再打开浮层窗口，消除 open() 早于监听注册导致的握手丢包竞态
+  useEffect(() => {
+    if (!shouldOpenOverlay) return;
+    let disposed = false;
+    const unlistenReady = listen(OSD_OVERLAY_READY_EVENT, () => {
+      if (disposed) return;
+      const payload = osdSyncPayloadRef.current;
+      if (payload) {
+        void emit(OSD_OVERLAY_SYNC_EVENT, buildOutgoingSyncPayload(payload, true));
+      }
+      void emit(OSD_OVERLAY_RAW_COMMENTS_EVENT, osdRawCommentsRef.current);
+    });
+    return () => {
+      disposed = true;
+      unlistenReady.then((unlisten) => unlisten());
+    };
+  }, [shouldOpenOverlay, liveTimeRef]);
 
   useEffect(() => {
     if (!osdOverlayActive) {
@@ -155,14 +174,9 @@ export function useMacOsdOverlaySync({
     pushFullSync(true);
     lastSyncedKeyRef.current = instantSyncKey;
     const timer = window.setInterval(pushTick, 200);
-    const unlistenReady = listen(OSD_OVERLAY_READY_EVENT, () => {
-      pushFullSync(true);
-      void emit(OSD_OVERLAY_RAW_COMMENTS_EVENT, osdRawCommentsRef.current);
-    });
 
     return () => {
       window.clearInterval(timer);
-      unlistenReady.then((unlisten) => unlisten());
     };
   }, [osdOverlayActive, liveTimeRef]);
 

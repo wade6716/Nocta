@@ -134,6 +134,36 @@ export function buildNativeDirectStreamUrl(
 }
 
 /**
+ * 将绝对地址形式的 DirectStreamUrl 重写到目标备用线路 origin（切线热切时避免静默连回旧线路）
+ */
+export function rebaseMediaSourceForServerUrl(
+  mediaSource: EmbyMediaSource,
+  targetServerUrl: string
+): EmbyMediaSource {
+  const raw = mediaSource.DirectStreamUrl?.trim();
+  if (!raw || !/^https?:\/\//i.test(raw)) {
+    return mediaSource;
+  }
+  try {
+    const srcUrl = new URL(raw);
+    const targetBase = new URL(normalizeServerUrl(targetServerUrl));
+    const targetPathPrefix = targetBase.pathname.replace(/\/+$/, '');
+    let nextPath = srcUrl.pathname;
+    if (
+      targetPathPrefix &&
+      targetPathPrefix !== '/' &&
+      !nextPath.toLowerCase().startsWith(`${targetPathPrefix.toLowerCase()}/`)
+    ) {
+      nextPath = `${targetPathPrefix}${nextPath.startsWith('/') ? '' : '/'}${nextPath}`;
+    }
+    const rebased = `${targetBase.origin}${nextPath}${srcUrl.search}${srcUrl.hash}`;
+    return { ...mediaSource, DirectStreamUrl: rebased };
+  } catch {
+    return { ...mediaSource, DirectStreamUrl: undefined };
+  }
+}
+
+/**
  * 解析服务端 PlaybackInfo 返回的 DirectStreamUrl 作为无转码直连地址
  * 严格排除含 VideoCodec/AudioCodec/TranscodingProtocol 的转码流，防止触发服务端转码
  */
@@ -319,7 +349,3 @@ export function mapStreamTracks(
   return { audioTracks, subtitleTracks };
 }
 
-/**
- * 毫秒/秒转换为 Emby 严格整数 Ticks (1 秒 = 10,000,000 Ticks)
- * 关键避坑点 7：严禁传入浮点数
- */

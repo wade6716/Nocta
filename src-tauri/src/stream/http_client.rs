@@ -61,11 +61,17 @@ pub(super) fn redact_url_secrets(raw: &str) -> String {
     let Ok(parsed) = Url::parse(raw) else {
         return raw.to_string();
     };
-    if !parsed.query_pairs().any(|(k, _)| is_secret_query_key(&k)) {
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    let has_secret_query = parsed.query_pairs().any(|(k, _)| is_secret_query_key(&k));
+    if !has_userinfo && !has_secret_query {
         return raw.to_string();
     }
 
     let mut base = parsed.clone();
+    if has_userinfo {
+        let _ = base.set_username("");
+        let _ = base.set_password(None);
+    }
     base.set_query(None);
     base.set_fragment(None);
 
@@ -239,7 +245,7 @@ pub(crate) async fn send_with_safe_redirects_from_origin(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("请求媒体流失败: {e}"))?;
+            .map_err(|e| format!("请求媒体流失败: {}", e.without_url()))?;
 
         if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp

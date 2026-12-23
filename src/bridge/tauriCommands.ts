@@ -1,7 +1,7 @@
 import { invoke, type InvokeOptions } from '@tauri-apps/api/core';
 
 /**
- * 集中式强类型 Tauri IPC 调用桥（封装全部 34 个 Rust #[tauri::command]）。
+ * 集中式强类型 Tauri IPC 调用桥（封装全部 35 个 Rust #[tauri::command]）。
  * 本地判断避免引入 src/api/http.ts 形成循环依赖。
  */
 function isTauriEnv(): boolean {
@@ -223,7 +223,7 @@ export interface InstallUpdateResultDto {
 }
 
 // =============================================================================
-// Domain-grouped Typed Commands (all 34 Rust endpoints)
+// Domain-grouped Typed Commands (all 35 Rust endpoints)
 // =============================================================================
 
 export const windowCommands = {

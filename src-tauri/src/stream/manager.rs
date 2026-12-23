@@ -162,7 +162,7 @@ impl PreloadSession {
     }
 
     pub(super) fn to_dto(&self) -> PreloadStatusDto {
-        let rt = self.runtime.read().unwrap();
+        let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
         let cached_bytes = rt.extents.total_cached_bytes();
 
         let cached_duration_sec = if rt.memory_released {
@@ -281,6 +281,9 @@ pub(super) fn find_session_by_token(token: &str) -> Option<Arc<PreloadSession>> 
 }
 
 async fn run_preload_worker(session: Arc<PreloadSession>) {
+    if session.cancelled.load(Ordering::Acquire) {
+        return;
+    }
     let probe_res = send_with_cached_redirects(
         &session.client,
         &session.upstream_url,
@@ -368,6 +371,9 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
                     let take = ((budget - written) as usize).min(chunk.len());
                     if take > 0 {
                         if let Ok(mut rt) = session.runtime.write() {
+                            if session.cancelled.load(Ordering::Acquire) || rt.memory_released {
+                                return;
+                            }
                             rt.extents.write_at(written, &chunk[..take]);
                         }
                         written += take as u64;
@@ -377,7 +383,7 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
                 Err(e) => {
                     if let Ok(mut rt) = session.runtime.write() {
                         rt.status = "error".to_string();
-                        rt.error = Some(format!("拉取预加载数据中断: {e}"));
+                        rt.error = Some(format!("拉取预加载数据中断: {}", e.without_url()));
                     }
                     return;
                 }
@@ -410,6 +416,9 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
     if let Ok(Some(first_bytes)) = probe_resp.chunk().await {
         if !first_bytes.is_empty() {
             if let Ok(mut rt) = session.runtime.write() {
+                if session.cancelled.load(Ordering::Acquire) || rt.memory_released {
+                    return;
+                }
                 rt.extents.write_at(0, &first_bytes);
             }
         }
@@ -429,6 +438,9 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
         let Ok(mut rt) = session.runtime.write() else {
             return;
         };
+        if session.cancelled.load(Ordering::Acquire) || rt.memory_released {
+            return;
+        }
         rt.total_size = total_size;
         rt.target_bytes = plan.target_bytes;
         rt.target_body_bytes = plan.target_body_bytes;
@@ -489,11 +501,18 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
             }
         };
 
-        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            if !session.cancelled.load(Ordering::Relaxed) {
+        let status = resp.status();
+        let valid_range_status = status == reqwest::StatusCode::PARTIAL_CONTENT
+            || (fetch_start == 0 && status == reqwest::StatusCode::OK);
+        if !valid_range_status {
+            if !session.cancelled.load(Ordering::Acquire) {
                 if let Ok(mut rt) = session.runtime.write() {
-                    rt.status = "error".to_string();
-                    rt.error = Some(format!("分片返回状态码: {}", resp.status()));
+                    if !rt.memory_released {
+                        rt.status = "error".to_string();
+                        rt.error = Some(format!(
+                            "分片不支持指定偏移 Range (offset={fetch_start}, status={status})"
+                        ));
+                    }
                 }
             }
             return;
@@ -501,12 +520,12 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
 
         let mut cursor = fetch_start;
         while cursor < range_end_excl {
-            if session.cancelled.load(Ordering::Relaxed) {
+            if session.cancelled.load(Ordering::Acquire) {
                 return;
             }
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    if session.cancelled.load(Ordering::Relaxed) {
+                    if session.cancelled.load(Ordering::Acquire) {
                         return;
                     }
                     let max_need = (range_end_excl - cursor) as usize;
@@ -517,6 +536,9 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
                     };
                     if !slice.is_empty() {
                         if let Ok(mut rt) = session.runtime.write() {
+                            if session.cancelled.load(Ordering::Acquire) || rt.memory_released {
+                                return;
+                            }
                             if rt.extents.total_cached_bytes() + (slice.len() as u64)
                                 > session.max_memory_bytes
                             {
@@ -533,7 +555,7 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
                     if !session.cancelled.load(Ordering::Relaxed) {
                         if let Ok(mut rt) = session.runtime.write() {
                             rt.status = "error".to_string();
-                            rt.error = Some(format!("流式写入内存失败: {e}"));
+                            rt.error = Some(format!("流式写入内存失败: {}", e.without_url()));
                         }
                     }
                     return;
@@ -607,7 +629,12 @@ pub async fn start_next_episode_preload(
         run_preload_worker(worker_session).await;
     });
     if let Ok(mut guard) = session.abort_handle.lock() {
-        *guard = Some(join_handle.abort_handle());
+        let abort_handle = join_handle.abort_handle();
+        if session.cancelled.load(Ordering::SeqCst) {
+            abort_handle.abort();
+        } else {
+            *guard = Some(abort_handle);
+        }
     }
 
     Ok(session.to_dto())

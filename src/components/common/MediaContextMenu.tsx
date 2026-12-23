@@ -48,6 +48,24 @@ interface OpenEventDetail {
 }
 
 const CONTEXT_MENU_EVENT = 'nocta:open-media-context-menu';
+export const MEDIA_USER_DATA_CHANGED_EVENT = 'nocta:media-user-data-changed';
+
+export interface MediaUserDataChangedDetail {
+  itemId: string;
+  secondaryItemId?: string;
+  serverId?: string;
+  patch: Partial<{
+    Played: boolean;
+    IsFavorite: boolean;
+    PlaybackPositionTicks: number;
+    PlayedPercentage: number;
+  }>;
+}
+
+function emitMediaUserDataChanged(detail: MediaUserDataChangedDetail): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent<MediaUserDataChangedDetail>(MEDIA_USER_DATA_CHANGED_EVENT, { detail }));
+}
 
 /**
  * 零 props drilling 触发全局浏览态毛玻璃右键菜单
@@ -135,19 +153,22 @@ export const MediaContextMenuHost: React.FC = () => {
   const renderVideoMenu = (target: Extract<MediaContextMenuTarget, { kind: 'video' }>) => {
     const { item, onQuickPlay } = target;
     const auth = useAuthStore.getState();
-    const srv =
-      (item.ServerId ? auth.servers.find((s) => s.id === item.ServerId) : null) ||
-      auth.getCurrentServer();
+    const srv = item.ServerId
+      ? auth.servers.find((s) => s.id === item.ServerId) || null
+      : auth.getCurrentServer();
 
     const isPlayed = Boolean(item.UserData?.Played);
     const isFav = Boolean(item.UserData?.IsFavorite);
+    const isEpisodeWithSeries = item.Type === 'Episode' && Boolean(item.SeriesId);
+    const favTargetId = isEpisodeWithSeries ? item.SeriesId! : item.Id;
     const hasProgress = (item.UserData?.PlaybackPositionTicks || 0) > 0;
     const tmdbId = item.ProviderIds?.Tmdb || item.ProviderIds?.tmdb;
     const canDirectPlay = item.Type !== 'Series' && item.Type !== 'BoxSet';
 
     const ensureServerContext = () => {
-      if (item.ServerId && item.ServerId !== auth.currentServerId) {
-        auth.setCurrentServer(item.ServerId);
+      const latestAuth = useAuthStore.getState();
+      if (item.ServerId && srv && item.ServerId !== latestAuth.currentServerId) {
+        latestAuth.setCurrentServer(item.ServerId);
         useMediaStore.getState().clearMediaCache();
         clearAllPageCaches();
       }
@@ -159,14 +180,17 @@ export const MediaContextMenuHost: React.FC = () => {
         onQuickPlay(item);
         return;
       }
-      if (!srv) return;
-      ensureServerContext();
+      if (!srv) {
+        showToast('所属服务器不存在或已被移除');
+        return;
+      }
       try {
         const prepared = await fetchAndPreparePlaybackSession(
           srv,
           item.Id,
           usePlayerStore.getState().engineType
         );
+        ensureServerContext();
         usePlayerStore.getState().setPlaybackContext({
           item: prepared.item,
           mediaSource: prepared.mediaSource,
@@ -179,18 +203,29 @@ export const MediaContextMenuHost: React.FC = () => {
         });
         navigate(`/player/${item.Id}`);
       } catch {
+        showToast('直连起播失败，已跳转至详情页');
+        ensureServerContext();
         navigate(`/detail/${item.Id}`, { state: { previewItem: item } });
       }
     };
 
     const handleTogglePlayed = async () => {
       setMenu(null);
-      if (!srv) return;
+      if (!srv) {
+        showToast('所属服务器不存在或已被移除');
+        return;
+      }
+      const nextPlayed = !isPlayed;
       try {
-        await setItemPlayedStatus(srv.url, srv.userId, item.Id, !isPlayed, srv.accessToken);
+        await setItemPlayedStatus(srv.url, srv.userId, item.Id, nextPlayed, srv.accessToken);
+        emitMediaUserDataChanged({
+          itemId: item.Id,
+          serverId: srv.id,
+          patch: { Played: nextPlayed },
+        });
         useMediaStore.getState().markPlaybackDirty();
         clearAllPageCaches();
-        showToast(!isPlayed ? '已标记为已看' : '已标记为未看');
+        showToast(nextPlayed ? '已标记为已看' : '已标记为未看');
       } catch {
         showToast('更新观看状态失败');
       }
@@ -198,13 +233,31 @@ export const MediaContextMenuHost: React.FC = () => {
 
     const handleToggleFav = async () => {
       setMenu(null);
-      if (!srv) return;
+      if (!srv) {
+        showToast('所属服务器不存在或已被移除');
+        return;
+      }
+      const nextFav = !isFav;
       try {
-        await setItemFavoriteStatus(srv.url, srv.userId, item.Id, !isFav, srv.accessToken);
+        await setItemFavoriteStatus(srv.url, srv.userId, favTargetId, nextFav, srv.accessToken);
+        emitMediaUserDataChanged({
+          itemId: favTargetId,
+          secondaryItemId: isEpisodeWithSeries ? item.Id : undefined,
+          serverId: srv.id,
+          patch: { IsFavorite: nextFav },
+        });
         useMediaStore.getState().markPlaybackDirty();
         useMediaStore.getState().markFavoritesDirty();
         clearAllPageCaches();
-        showToast(!isFav ? '已加入收藏' : '已取消收藏');
+        showToast(
+          isEpisodeWithSeries
+            ? nextFav
+              ? '已将整部剧集加入追剧收藏'
+              : '已取消剧集追剧收藏'
+            : nextFav
+            ? '已加入收藏'
+            : '已取消收藏'
+        );
       } catch {
         showToast('更新收藏状态失败');
       }
@@ -212,9 +265,17 @@ export const MediaContextMenuHost: React.FC = () => {
 
     const handleClearResume = async () => {
       setMenu(null);
-      if (!srv) return;
+      if (!srv) {
+        showToast('所属服务器不存在或已被移除');
+        return;
+      }
       try {
         await clearItemResumeProgress(srv.url, srv.userId, item.Id, srv.accessToken);
+        emitMediaUserDataChanged({
+          itemId: item.Id,
+          serverId: srv.id,
+          patch: { PlaybackPositionTicks: 0, PlayedPercentage: 0 },
+        });
         useMediaStore.getState().markPlaybackDirty();
         clearAllPageCaches();
         showToast('已清除继续观看进度');
@@ -236,6 +297,10 @@ export const MediaContextMenuHost: React.FC = () => {
           label="查看详情"
           onClick={() => {
             setMenu(null);
+            if (!srv) {
+              showToast('所属服务器不存在或已被移除');
+              return;
+            }
             ensureServerContext();
             navigate(`/detail/${item.Id}`, { state: { previewItem: item } });
           }}
@@ -248,7 +313,15 @@ export const MediaContextMenuHost: React.FC = () => {
         />
         <MenuItem
           icon={<Heart className={`w-3.5 h-3.5 ${isFav ? 'fill-current text-rose-500' : ''}`} />}
-          label={isFav ? '取消收藏' : '加入收藏'}
+          label={
+            isEpisodeWithSeries
+              ? isFav
+                ? '取消追剧收藏'
+                : '追剧收藏整部剧'
+              : isFav
+              ? '取消收藏'
+              : '加入收藏'
+          }
           onClick={() => void handleToggleFav()}
         />
         {hasProgress && (

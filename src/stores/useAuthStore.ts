@@ -38,6 +38,7 @@ import {
 import {
   clearDeletedTombstone,
   isApplyingSyncedConfig,
+  isOsdOverlayWindow,
   notifyLocalConfigMutated,
   recordDeletedTombstone,
   touchConfigSection,
@@ -301,6 +302,8 @@ function buildAndSyncRuntimeProxy(
   servers: SavedServer[],
   currentServerId: string | null
 ) {
+  // macOS 全屏透明 OSD 浮层严禁直接下发全局代理到 Rust，统一由主窗口同步
+  if (isOsdOverlayWindow()) return;
   const serverUserAgents: Record<string, string> = {};
   const serverProxies: Record<string, RuntimeServerProxyEntry> = {};
 

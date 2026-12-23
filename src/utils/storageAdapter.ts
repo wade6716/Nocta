@@ -89,7 +89,8 @@ export interface DebouncedStorageWriter<T> {
 export function createDebouncedStorageWriter<T>(
   key: string,
   delayMs: number,
-  serialize: (value: T) => string = (value) => JSON.stringify(value)
+  serialize: (value: T) => string = (value) => JSON.stringify(value),
+  options?: { flushOnUnload?: boolean }
 ): DebouncedStorageWriter<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let hasPending = false;
@@ -135,6 +136,18 @@ export function createDebouncedStorageWriter<T>(
       flush();
     }, delayMs);
   };
+
+  if (
+    options?.flushOnUnload !== false &&
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+  ) {
+    const handleUnload = () => {
+      flush();
+    };
+    window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('pagehide', handleUnload);
+  }
 
   return { schedule, flush, cancel };
 }

@@ -348,8 +348,12 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
       />
 
       {/* 弹幕加载或绑定提示 Toast */}
-      {danmuToast && (
-        <div className="fixed top-20 right-6 z-40 max-w-md bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-black/[0.12] dark:border-white/[0.14] text-[#1D1D1F] dark:text-white text-xs px-4 py-2.5 rounded-xl flex items-center space-x-2.5 animate-in fade-in slide-in-from-top-2">
+      {!osdOverlayActive && danmuToast && (
+        <div
+          className={`fixed ${
+            stallSwitchHint?.visible ? 'top-36' : 'top-20'
+          } right-6 z-40 max-w-md bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-black/[0.12] dark:border-white/[0.14] text-[#1D1D1F] dark:text-white text-xs px-4 py-2.5 rounded-xl flex items-center space-x-2.5 animate-in fade-in slide-in-from-top-2`}
+        >
           <span className="w-2 h-2 rounded-full bg-[#1D1D1F] dark:bg-white animate-ping flex-shrink-0" />
           <span className="font-medium truncate">{danmuToast}</span>
         </div>

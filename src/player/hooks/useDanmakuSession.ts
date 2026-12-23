@@ -197,21 +197,30 @@ export function useDanmakuSession({
       ? seriesOffsets[item.SeriesId]
       : 0) || 0;
 
-  // Danmaku bridge offset lifecycle
+  // Danmaku bridge offset lifecycle（拆分 offset 赋值与卸载 reset，避免调偏移将倍速重置回 1.0x）
   useEffect(() => {
     bridge.offset = savedOffset;
+  }, [bridge, savedOffset]);
+
+  useEffect(() => {
     return () => {
       bridge.reset();
     };
-  }, [bridge, savedOffset]);
+  }, [bridge]);
 
   // 精确拆分依赖并在 Web Worker 中异步格式化弹幕：严禁依赖 visible/opacity/speed/area/maxLines/bottomMargin/showHeatmap
+  const blockedWordsKey = danmakuSettings.blockedWords.join('\u0000');
+  const disabledDanmuSourcesKey = disabledDanmuSources.join('\u0000');
   useEffect(() => {
     if (rawComments.length === 0) {
       transformReqIdRef.current += 1;
       setFormattedComments([]);
       return;
     }
+    const blockedWords = blockedWordsKey ? blockedWordsKey.split('\u0000') : [];
+    const disabledSources = disabledDanmuSourcesKey
+      ? disabledDanmuSourcesKey.split('\u0000')
+      : [];
     const seq = ++transformReqIdRef.current;
     void runDanmakuTransformAsync({
       rawComments,
@@ -224,8 +233,8 @@ export function useDanmakuSession({
         blockTop: danmakuSettings.blockTop,
         blockBottom: danmakuSettings.blockBottom,
         blockColor: danmakuSettings.blockColor,
-        blockedWords: danmakuSettings.blockedWords,
-        disabledSources: disabledDanmuSources,
+        blockedWords,
+        disabledSources,
         mergeDuplicates: danmakuSettings.mergeDuplicates,
       },
     }).then((res) => {
@@ -235,7 +244,8 @@ export function useDanmakuSession({
     });
   }, [
     rawComments,
-    disabledDanmuSources,
+    disabledDanmuSourcesKey,
+    blockedWordsKey,
     danmakuSettings.fontSize,
     danmakuSettings.fontWeight,
     danmakuSettings.strokeWidth,
@@ -244,7 +254,6 @@ export function useDanmakuSession({
     danmakuSettings.blockTop,
     danmakuSettings.blockBottom,
     danmakuSettings.blockColor,
-    danmakuSettings.blockedWords,
     danmakuSettings.mergeDuplicates,
   ]);
 

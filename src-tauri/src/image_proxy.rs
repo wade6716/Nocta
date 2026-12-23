@@ -734,7 +734,7 @@ async fn fetch_image_upstream(
         }
     }
 
-    let mut upstream = resp_result.map_err(|err| (502, format!("拉取图片失败: {err}")))?;
+    let mut upstream = resp_result.map_err(|err| (502, format!("拉取图片失败: {}", err.without_url())))?;
 
     let final_url = upstream.url().to_string();
     crate::proxy::emit_observed_emby_host(target_url, &final_url, "image");
@@ -758,7 +758,7 @@ async fn fetch_image_upstream(
             }
             Ok(None) => break,
             Err(err) => {
-                return Err((502, format!("图片流传输中断: {err}")));
+                return Err((502, format!("图片流传输中断: {}", err.without_url())));
             }
         }
     }
@@ -766,6 +766,13 @@ async fn fetch_image_upstream(
     if !(200..300).contains(&status_code) {
         let snippet = String::from_utf8_lossy(&body[..body.len().min(256)]).to_string();
         return Err((status_code, snippet));
+    }
+
+    if body.is_empty() || !is_cacheable_image_content_type(&content_type) {
+        return Err((
+            502,
+            format!("上游返回非图片或空响应 ({content_type}, {} bytes)", body.len()),
+        ));
     }
 
     Ok(CachedImage {

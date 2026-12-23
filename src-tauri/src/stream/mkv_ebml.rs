@@ -127,39 +127,47 @@ pub(super) fn parse_seekhead_entries(
     let mut cues_seek_without_pos = false;
     let mut secondary_seekhead_offset: Option<u64> = None;
 
+    let sh_slice = &bytes[..sh_end.min(bytes.len())];
     let mut sp = sh_data;
-    while sp < sh_end {
-        let Some((sid, sil)) = read_ebml_id(bytes, sp) else {
+    while sp < sh_slice.len() {
+        let Some((sid, sil)) = read_ebml_id(sh_slice, sp) else {
             break;
         };
-        let Some((ssz_opt, ssl)) = read_ebml_size(bytes, sp + sil) else {
+        let Some((ssz_opt, ssl)) = read_ebml_size(sh_slice, sp + sil) else {
             break;
         };
         let sdata = sp + sil + ssl;
+        if sdata > sh_slice.len() {
+            break;
+        }
         let Some(ssz) = ssz_opt.and_then(|s| usize::try_from(s).ok()) else {
             break;
         };
-        let send = sdata.saturating_add(ssz).min(sh_end);
+        let send = sdata.saturating_add(ssz).min(sh_slice.len());
         if sid == 0x4DBB {
+            let entry_slice = &sh_slice[..send];
             let mut kp = sdata;
             let mut seek_id_bytes: Option<&[u8]> = None;
             let mut seek_pos: Option<u64> = None;
-            while kp < send {
-                let Some((kid, kil)) = read_ebml_id(bytes, kp) else {
+            while kp < entry_slice.len() {
+                let Some((kid, kil)) = read_ebml_id(entry_slice, kp) else {
                     break;
                 };
-                let Some((ksz_opt, ksl)) = read_ebml_size(bytes, kp + kil) else {
+                let Some((ksz_opt, ksl)) = read_ebml_size(entry_slice, kp + kil) else {
                     break;
                 };
                 let kdata = kp + kil + ksl;
+                if kdata > entry_slice.len() {
+                    break;
+                }
                 let Some(ksz) = ksz_opt.and_then(|s| usize::try_from(s).ok()) else {
                     break;
                 };
-                let kend = kdata.saturating_add(ksz).min(send);
-                if kid == 0x53AB && kdata + ksz <= send {
-                    seek_id_bytes = Some(&bytes[kdata..kend]);
-                } else if kid == 0x53AC && kdata + ksz <= send {
-                    seek_pos = read_ebml_uint_be(&bytes[kdata..kend]);
+                let kend = kdata.saturating_add(ksz).min(entry_slice.len());
+                if kid == 0x53AB && kdata.checked_add(ksz).is_some_and(|end| end <= entry_slice.len()) {
+                    seek_id_bytes = entry_slice.get(kdata..kend);
+                } else if kid == 0x53AC && kdata.checked_add(ksz).is_some_and(|end| end <= entry_slice.len()) {
+                    seek_pos = entry_slice.get(kdata..kend).and_then(read_ebml_uint_be);
                 }
                 kp = kend;
             }
@@ -240,25 +248,37 @@ pub(super) fn inspect_mkv_head_cues(bytes: &[u8]) -> Option<MkvHeadCueInspection
         let elem_end = raw_end.min(seg_end);
 
         if id == 0x1549_A966 {
+            let info_slice = &bytes[..elem_end];
             let mut ip = data_start;
-            while ip < elem_end {
-                let Some((iid, iil)) = read_ebml_id(bytes, ip) else {
+            while ip < info_slice.len() {
+                let Some((iid, iil)) = read_ebml_id(info_slice, ip) else {
                     break;
                 };
-                let Some((isz_opt, isl)) = read_ebml_size(bytes, ip + iil) else {
+                let Some((isz_opt, isl)) = read_ebml_size(info_slice, ip + iil) else {
                     break;
                 };
                 let idata = ip + iil + isl;
+                if idata > info_slice.len() {
+                    break;
+                }
                 let Some(isz) = isz_opt.and_then(|s| usize::try_from(s).ok()) else {
                     break;
                 };
-                let iend = idata.saturating_add(isz).min(elem_end);
+                let iend = idata.saturating_add(isz).min(info_slice.len());
                 if iid == 0x2AD7_B1 {
-                    if let Some(v) = read_ebml_uint_be(&bytes[idata..iend]).filter(|&v| v > 0) {
+                    if let Some(v) = info_slice
+                        .get(idata..iend)
+                        .and_then(read_ebml_uint_be)
+                        .filter(|&v| v > 0)
+                    {
                         ts_scale_ns = v;
                     }
                 } else if iid == 0x4489 {
-                    if let Some(d) = read_ebml_float_be(&bytes[idata..iend]).filter(|d| d.is_finite() && *d > 0.0) {
+                    if let Some(d) = info_slice
+                        .get(idata..iend)
+                        .and_then(read_ebml_float_be)
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                    {
                         duration_ticks = Some(d);
                     }
                 }
@@ -661,25 +681,37 @@ pub(super) fn parse_mkv_slice_head(bytes: &[u8]) -> Option<MkvSliceHead> {
             void_ranges.push((pos, elem_end));
         } else if id == 0x1549_A966 {
             // Info: 读取 TimestampScale (0x2AD7B1) 与 Duration (0x4489)
+            let info_slice = &bytes[..elem_end];
             let mut ip = data_start;
-            while ip < elem_end {
-                let Some((iid, iil)) = read_ebml_id(bytes, ip) else {
+            while ip < info_slice.len() {
+                let Some((iid, iil)) = read_ebml_id(info_slice, ip) else {
                     break;
                 };
-                let Some((isz_opt, isl)) = read_ebml_size(bytes, ip + iil) else {
+                let Some((isz_opt, isl)) = read_ebml_size(info_slice, ip + iil) else {
                     break;
                 };
                 let idata = ip + iil + isl;
+                if idata > info_slice.len() {
+                    break;
+                }
                 let Some(isz) = isz_opt.and_then(|s| usize::try_from(s).ok()) else {
                     break;
                 };
-                let iend = idata.saturating_add(isz).min(elem_end);
+                let iend = idata.saturating_add(isz).min(info_slice.len());
                 if iid == 0x2AD7_B1 {
-                    if let Some(v) = read_ebml_uint_be(&bytes[idata..iend]).filter(|&v| v > 0) {
+                    if let Some(v) = info_slice
+                        .get(idata..iend)
+                        .and_then(read_ebml_uint_be)
+                        .filter(|&v| v > 0)
+                    {
                         ts_scale_ns = v;
                     }
                 } else if iid == 0x4489 {
-                    if let Some(d) = read_ebml_float_be(&bytes[idata..iend]).filter(|d| d.is_finite() && *d > 0.0) {
+                    if let Some(d) = info_slice
+                        .get(idata..iend)
+                        .and_then(read_ebml_float_be)
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                    {
                         duration_ticks = Some(d);
                     }
                 }

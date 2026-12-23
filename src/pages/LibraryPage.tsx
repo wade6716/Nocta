@@ -22,6 +22,10 @@ import {
 } from '../api/embyClient';
 import { MediaCard } from '../components/media/MediaCard';
 import { PosterGridSkeleton } from '../components/common/Skeletons';
+import {
+  MEDIA_USER_DATA_CHANGED_EVENT,
+  type MediaUserDataChangedDetail,
+} from '../components/common/MediaContextMenu';
 import { buildServerScopedKey, getPageCacheClearEpoch, libraryPageCache } from '../services/pageCache';
 import { findNearestScrollParent, useVirtualPosterGrid } from '../hooks/useVirtualWindow';
 
@@ -326,11 +330,39 @@ export const LibraryPage: React.FC = () => {
     fetchPage(0, false);
   }, [currentServer, fetchPage, navigate]);
 
+  // 响应全局右键菜单的已看/收藏/清除进度操作，原地同步当前列表状态
+  useEffect(() => {
+    const onUserDataChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<MediaUserDataChangedDetail>).detail;
+      if (!detail || (detail.serverId && currentServer && detail.serverId !== currentServer.id)) {
+        return;
+      }
+      setItems((prev) =>
+        prev.map((it) => {
+          const matched =
+            it.Id === detail.itemId ||
+            (detail.secondaryItemId && it.Id === detail.secondaryItemId) ||
+            (it.SeriesId && it.SeriesId === detail.itemId);
+          if (!matched) return it;
+          return {
+            ...it,
+            UserData: {
+              ...(it.UserData || {}),
+              ...detail.patch,
+            },
+          };
+        })
+      );
+    };
+    window.addEventListener(MEDIA_USER_DATA_CHANGED_EVENT, onUserDataChanged);
+    return () => window.removeEventListener(MEDIA_USER_DATA_CHANGED_EVENT, onUserDataChanged);
+  }, [currentServer]);
+
   const hasMore = items.length < totalCount;
   const shouldVirtualize = items.length > 60;
   const virtualGrid = useVirtualPosterGrid({
     itemCount: items.length,
-    enabled: shouldVirtualize,
+    enabled: shouldVirtualize && !loading && !errorMsg,
     gapPx: 20,
     metaHeightPx: 54,
     overscanRows: 3,

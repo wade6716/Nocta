@@ -30,6 +30,7 @@ import {
   resolveItemBackdropUrl,
   buildEmbyStreamHeaders,
   resolveEmbyUserAgent,
+  rebaseMediaSourceForServerUrl,
   testServerConnection,
 } from '../api/embyClient';
 import { resolveMpvProxyDetailed } from '../player/MpvPlayerEngine';
@@ -885,7 +886,6 @@ export const PlayerPage: React.FC = () => {
         relayFallbackAttemptedRef.current = false;
         altCandidateFallbackAttemptedRef.current = false;
         sliceAttemptedRef.current = false;
-        preserveInitialTimeOnceRef.current = false;
         stopActiveRelay();
         setProbedMkvCues(null);
         setProbedMkvCuesDetail(null);
@@ -1044,10 +1044,7 @@ export const PlayerPage: React.FC = () => {
       if (!active || isSwitchingEpisodeRef.current) return;
       switch (st) {
         case 'loading':
-          setFirstFrameState(false);
-          setLoadingState(true);
-          updateBuffering(false);
-          setVideoErrorState(null);
+          beginLoadState();
           syncBridgePlaybackState();
           break;
         case 'playing': {
@@ -1115,7 +1112,7 @@ export const PlayerPage: React.FC = () => {
     });
 
     const unlistenError = engine.onError((errMsg) => {
-      if (!active) return;
+      if (!active || isSwitchingEpisodeRef.current) return;
       console.warn('[Engine Playback Error]', errMsg);
       handleVideoErrorRef.current(errMsg);
     });
@@ -1210,6 +1207,7 @@ export const PlayerPage: React.FC = () => {
     };
   }, [
     engineType,
+    beginLoadState,
     resetDeltaSeekSession,
     setFirstFrameState,
     setLoadingState,
@@ -1286,7 +1284,7 @@ export const PlayerPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [currentStreamUrl, reloadToken, resetDeltaSeekSession, resolveInitialPlaybackTime]);
+  }, [engineType, currentStreamUrl, reloadToken, resetDeltaSeekSession, resolveInitialPlaybackTime]);
 
   // 收集当前播放涉及的视频直链、.strm 路径、外挂字幕（静态 URL 立即记录，302 并发探测延后至首帧就绪后避免干扰起播）
   useEffect(() => {
@@ -1535,7 +1533,7 @@ export const PlayerPage: React.FC = () => {
       let cancelled = false;
       (async () => {
         try {
-          setLoadingState(true);
+          beginLoadState();
           const session = await fetchAndPreparePlaybackSession(
             currentServer,
             itemId,
@@ -1553,7 +1551,7 @@ export const PlayerPage: React.FC = () => {
         cancelled = true;
       };
     }
-  }, [item, currentServer, itemId, engineType, setPlaybackContext]);
+  }, [item, currentServer, itemId, engineType, setPlaybackContext, beginLoadState]);
 
   // 补充拉取 Emby Chapters 与完整多版本列表（从首页继续观看直达或部分反代 PlaybackInfo 可能缺少全部版本）
   useEffect(() => {
@@ -1638,6 +1636,7 @@ export const PlayerPage: React.FC = () => {
     engineRef,
     upstreamStreamUrlRef,
     hasInitialSeekedRef,
+    preserveInitialTimeOnceRef,
     initialTimeRef,
     lastValidTimeRef,
     lastStoreTimeUpdateRef,
@@ -1787,13 +1786,10 @@ export const PlayerPage: React.FC = () => {
     hasInitialSeekedRef.current = false;
     lastValidTimeRef.current = targetSeconds;
     updateTime(targetSeconds);
-    setFirstFrameState(false);
-    setLoadingState(true);
-    updateBuffering(false);
+    beginLoadState();
     setStallNotice(null);
     setStallReport(null);
-    setVideoErrorState(null);
-        syncBridgePlaybackState();
+    syncBridgePlaybackState();
     if (upstreamStreamUrlRef.current && upstreamStreamUrlRef.current !== currentStreamUrl) {
       setCurrentStreamUrl(upstreamStreamUrlRef.current);
     } else {
@@ -2420,6 +2416,7 @@ export const PlayerPage: React.FC = () => {
         lastValidTimeRef.current ||
         engineRef.current.currentTime ||
         usePlaybackTimeStore.getState().currentTime;
+      preserveInitialTimeOnceRef.current = true;
       initialTimeRef.current = liveSec;
       hasInitialSeekedRef.current = liveSec <= 0;
       beginLoadState();
@@ -2630,10 +2627,11 @@ export const PlayerPage: React.FC = () => {
         usePlaybackTimeStore.getState().currentTime ||
         0;
 
+      const rebasedMediaSource = rebaseMediaSourceForServerUrl(mediaSource, best.line.url);
       const nextUrl = buildStreamUrlForEngine(
         best.line.url,
         item.Id,
-        mediaSource,
+        rebasedMediaSource,
         playSessionId || '',
         server.accessToken,
         engineType
@@ -2944,6 +2942,9 @@ export const PlayerPage: React.FC = () => {
         selectedAudioId,
         selectedSubtitleId,
         selectedSecondarySubtitleId,
+        audioTracks.map((t) => `${t.id}:${t.title}`).join(','),
+        subtitleTracks.map((t) => `${t.id}:${t.title}`).join(','),
+        videoDimensions ? `${videoDimensions.width}x${videoDimensions.height}` : '',
         isLoadingVideo,
         isBuffering,
         hasFirstFrame,
@@ -2965,7 +2966,9 @@ export const PlayerPage: React.FC = () => {
         suggestedOffset ?? '',
         danmuSources.map((s) => `${s.platform}:${s.count}:${s.included ? 1 : 0}`).join(','),
         disabledDanmuSources.join(','),
-        stallSwitchHint?.visible ? (stallSwitchHint.switching ? 'sw' : 'vis') : '',
+        stallSwitchHint?.visible
+          ? `${stallSwitchHint.switching ? 'sw' : 'vis'}:${stallSwitchHint.reason}`
+          : '',
         autoNextCountdown ?? '',
         showSkipIntro,
         abLoopA ?? '',
@@ -2998,7 +3001,7 @@ export const PlayerPage: React.FC = () => {
       ].join('|')
     : '';
 
-  const { handleOsdCommand } = useOsdCommandRouter({
+  const { handleOsdCommand, resetOverlayTempRate } = useOsdCommandRouter({
     volume,
     playbackRate,
     playerPreferences,
@@ -3072,10 +3075,14 @@ export const PlayerPage: React.FC = () => {
     onCommand: handleOsdCommand,
   });
 
+  const resetOverlayTempRateRef = useRef(resetOverlayTempRate);
+  resetOverlayTempRateRef.current = resetOverlayTempRate;
+
   useEffect(() => {
     if (!osdOverlayActive) {
       setOverlayOsdVisible(false);
       setIsSubPosPreviewing(false);
+      resetOverlayTempRateRef.current();
     }
   }, [osdOverlayActive]);
 

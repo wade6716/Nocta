@@ -281,7 +281,7 @@ export function useSkipSegmentsController({
         secondsOverride ??
           lastValidTimeRef.current ??
           engineRef.current?.currentTime ??
-          state.currentTime ??
+          usePlaybackTimeStore.getState().currentTime ??
           0
       );
       const total = effectiveDurationRef.current || ticksToSeconds(item.RunTimeTicks || 0);
@@ -323,7 +323,7 @@ export function useSkipSegmentsController({
         secondsOverride ??
           lastValidTimeRef.current ??
           engineRef.current?.currentTime ??
-          state.currentTime ??
+          usePlaybackTimeStore.getState().currentTime ??
           0
       );
       const total = effectiveDurationRef.current || ticksToSeconds(item.RunTimeTicks || 0);

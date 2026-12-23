@@ -324,6 +324,13 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
   const [searchQuery, setSearchQuery] = useState('');
   const [playingItemKey, setPlayingItemKey] = useState<string | null>(null);
 
+  // 若所选服务器已被删除，自动回退到“全部服务器”视图
+  useEffect(() => {
+    if (selectedServerId !== 'ALL' && !servers.some((s) => s.id === selectedServerId)) {
+      setSelectedServerId('ALL');
+    }
+  }, [selectedServerId, servers]);
+
   const reqIdRef = useRef(0);
   const itemsRef = useRef(items);
   itemsRef.current = items;
@@ -702,8 +709,9 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
     const key = `${item.ServerId || ''}_${item.Id}`;
     if (playingItemKey !== null) return;
 
-    const targetServer =
-      (item.ServerId && servers.find((s) => s.id === item.ServerId)) || currentServer;
+    const targetServer = item.ServerId
+      ? servers.find((s) => s.id === item.ServerId) || null
+      : currentServer;
     if (!targetServer) return;
 
     try {
@@ -728,8 +736,9 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
   const handleRemoveFavorite = async (item: EmbyItem) => {
     const key = `${item.ServerId || ''}_${item.Id}`;
     if (removingFavKey !== null) return;
-    const targetServer =
-      (item.ServerId && servers.find((s) => s.id === item.ServerId)) || currentServer;
+    const targetServer = item.ServerId
+      ? servers.find((s) => s.id === item.ServerId) || null
+      : currentServer;
     if (!targetServer) return;
 
     const prevItems = favoriteItems;
@@ -1648,7 +1657,7 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
                   <button
                     onClick={() => handleRemoveFavorite(item)}
                     disabled={removingFavKey !== null}
-                    className="flex-1 md:flex-none px-4 py-2 rounded-xl bg-white/[0.06] hover:bg-rose-500/20 text-slate-200 hover:text-rose-200 border border-white/[0.08] hover:border-rose-400/35 font-medium text-xs transition flex items-center justify-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                    className="flex-1 md:flex-none px-4 py-2 rounded-xl bg-white/[0.06] hover:bg-rose-500/20 text-slate-200 hover:text-rose-400 border border-white/[0.08] hover:border-rose-400/35 font-medium text-xs transition flex items-center justify-center space-x-1.5 cursor-pointer disabled:opacity-50"
                     title={isSeries ? '从 Emby 取消追剧收藏' : '从 Emby 取消收藏'}
                   >
                     {isRemoving ? (

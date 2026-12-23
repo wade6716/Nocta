@@ -116,11 +116,20 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
             onContextMenu={(e) =>
               openMediaContextMenu(e, {
                 kind: 'music',
-                track,
+                track: {
+                  ...track,
+                  UserData: {
+                    ...(track.UserData || {}),
+                    IsFavorite: isFav,
+                  },
+                },
                 allTracks: tracks,
                 trackIndex: idx,
                 server,
-                onFavoriteChanged,
+                onFavoriteChanged: (itemId, nextFav) => {
+                  setLocalFavorites((prev) => ({ ...prev, [itemId]: nextFav }));
+                  onFavoriteChanged?.(itemId, nextFav);
+                },
               })
             }
             className={`group flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-150 cursor-pointer border ${

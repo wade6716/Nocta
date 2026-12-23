@@ -38,10 +38,15 @@ const NAV_ITEMS: Array<{
   { id: 'about', label: '关于与更新', icon: Info, isAbout: true },
 ];
 
+const VALID_TABS = new Set<TabKey>(NAV_ITEMS.map((n) => n.id));
+function resolveTabParam(raw: string | null): TabKey {
+  return raw && VALID_TABS.has(raw as TabKey) ? (raw as TabKey) : 'appearance';
+}
+
 export const SettingsPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialTab = (searchParams.get('tab') as TabKey) || 'appearance';
+  const initialTab = resolveTabParam(searchParams.get('tab'));
   const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
   const hasPendingUpdateBadge = useUpdaterStore(hasUnignoredUpdate);
 
@@ -51,9 +56,10 @@ export const SettingsPage: React.FC = () => {
       setActiveTab('servers');
       return;
     }
-    const tabParam = searchParams.get('tab') as TabKey;
-    if (tabParam && tabParam !== activeTab) {
-      setActiveTab(tabParam);
+    const rawTab = searchParams.get('tab');
+    if (rawTab) {
+      const nextTab = resolveTabParam(rawTab);
+      setActiveTab((prev) => (prev === nextTab ? prev : nextTab));
     }
   }, [searchParams]);
 

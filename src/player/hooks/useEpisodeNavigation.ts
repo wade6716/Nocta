@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type React from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 import {
@@ -64,6 +64,7 @@ export interface UseEpisodeNavigationOptions {
   engineRef: React.MutableRefObject<IPlayerEngine | null>;
   upstreamStreamUrlRef: React.MutableRefObject<string | null>;
   hasInitialSeekedRef: React.MutableRefObject<boolean>;
+  preserveInitialTimeOnceRef: React.MutableRefObject<boolean>;
   initialTimeRef: React.MutableRefObject<number>;
   lastValidTimeRef: React.MutableRefObject<number>;
   lastStoreTimeUpdateRef: React.MutableRefObject<{ at: number; time: number; dur: number }>;
@@ -134,6 +135,7 @@ export function useEpisodeNavigation(
     engineRef,
     upstreamStreamUrlRef,
     hasInitialSeekedRef,
+    preserveInitialTimeOnceRef,
     initialTimeRef,
     lastValidTimeRef,
     lastStoreTimeUpdateRef,
@@ -208,11 +210,13 @@ export function useEpisodeNavigation(
     };
   }, [item?.Id, item?.Type, item?.SeriesId, item?.SeasonId, currentServer?.id]);
 
+  const seasonReqIdRef = useRef(0);
   const handleSelectSeasonInDrawer = useCallback(
     async (seasonId: string) => {
       setSelectedSeasonId(seasonId);
       const targetSeriesId = item?.Type === 'Series' ? item.Id : item?.SeriesId;
       if (!currentServer || !targetSeriesId) return;
+      const reqId = ++seasonReqIdRef.current;
       try {
         setEpisodesLoading(true);
         const epRes = await getSeriesEpisodes(
@@ -222,14 +226,18 @@ export function useEpisodeNavigation(
           seasonId,
           currentServer.accessToken
         );
+        if (!isMountedRef.current || reqId !== seasonReqIdRef.current) return;
         setEpisodes(epRes.Items || []);
       } catch (e) {
+        if (!isMountedRef.current || reqId !== seasonReqIdRef.current) return;
         console.warn(e);
       } finally {
-        setEpisodesLoading(false);
+        if (isMountedRef.current && reqId === seasonReqIdRef.current) {
+          setEpisodesLoading(false);
+        }
       }
     },
-    [currentServer, item]
+    [currentServer, item, isMountedRef]
   );
 
   // 当同季分集加载完毕后，同步合并当前集的多版本源（兼容 Emby 已合并 MediaSources 与未合并的同集多条目）
@@ -290,6 +298,7 @@ export function useEpisodeNavigation(
       }
 
       resetDeltaSeekSession();
+      preserveInitialTimeOnceRef.current = false;
       isSwitchingEpisodeRef.current = true;
       switchingTargetIdRef.current = targetEp.Id;
       autoSwitchedItemIdRef.current = targetEp.Id;
@@ -511,6 +520,7 @@ export function useEpisodeNavigation(
         currentServer.accessToken
       );
 
+      preserveInitialTimeOnceRef.current = true;
       setPlaybackContext({
         item: targetItem,
         mediaSource: resolvedMs,
@@ -521,13 +531,16 @@ export function useEpisodeNavigation(
         subtitleTracks: sTracks,
         initialTime: liveSec,
       });
-      setReloadToken((t) => t + 1);
+      if (sUrl === currentStreamUrl) {
+        setReloadToken((t) => t + 1);
+      }
       if (targetItem.Id !== item.Id) {
         navigate(`/player/${targetItem.Id}`, { replace: true });
       }
     },
     [
       currentServer,
+      currentStreamUrl,
       item,
       mediaSource?.Id,
       playSessionId,
@@ -535,6 +548,7 @@ export function useEpisodeNavigation(
       episodes,
       engineType,
       navigate,
+      preserveInitialTimeOnceRef,
       releaseActivePreloadRef,
       reportStoppedNow,
       resetDeltaSeekSession,

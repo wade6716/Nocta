@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { streamCommands } from '../../bridge/tauriCommands';
 import {
@@ -14,6 +14,7 @@ import {
 import { isTauriEnvironment } from '../../api/http';
 import { extractHostFromUrl } from '../../services/embyHostCollector';
 import { useAuthStore, type SavedServer } from '../../stores/useAuthStore';
+import { usePlayerStore } from '../../stores/usePlayerStore';
 import { resolveServerPlaybackProxyOptions } from '../../utils/serverLines';
 import { resolveMpvProxyDetailed } from '../MpvPlayerEngine';
 import { buildStreamUrlForEngine, fetchAndPreparePlaybackSession } from '../playbackSessionService';
@@ -1171,12 +1172,15 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
     setReloadToken((t) => t + 1);
   };
 
+  const renegotiateReqIdRef = useRef(0);
   const renegotiateAndRetryPlayback = async () => {
     const liveServer = useAuthStore.getState().getCurrentServer();
     if (!liveServer || !item) {
       handleRetryDirect();
       return;
     }
+    const targetItemId = item.Id;
+    const reqId = ++renegotiateReqIdRef.current;
     diagReqIdRef.current += 1;
     relayFallbackAttemptedRef.current = false;
     altCandidateFallbackAttemptedRef.current = false;
@@ -1197,15 +1201,22 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
     try {
       const session = await fetchAndPreparePlaybackSession(
         liveServer,
-        item.Id,
+        targetItemId,
         engineType,
         item
       );
+      if (
+        reqId !== renegotiateReqIdRef.current ||
+        usePlayerStore.getState().item?.Id !== targetItemId
+      ) {
+        return;
+      }
       const preserveSec = Math.max(
         0,
         lastValidTimeRef.current || initialTimeRef.current || session.initialTime || 0
       );
       upstreamStreamUrlRef.current = session.streamUrl;
+      preserveInitialTimeOnceRef.current = true;
       initialTimeRef.current = preserveSec;
       hasInitialSeekedRef.current = preserveSec <= 0;
       setChapters(session.item.Chapters || []);
@@ -1216,6 +1227,12 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
       setCurrentStreamUrl(session.streamUrl);
       setReloadToken((t) => t + 1);
     } catch (err) {
+      if (
+        reqId !== renegotiateReqIdRef.current ||
+        usePlayerStore.getState().item?.Id !== targetItemId
+      ) {
+        return;
+      }
       console.warn('[Renegotiate PlaybackInfo Failed, falling back to retry]', err);
       handleRetryDirect();
     }

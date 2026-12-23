@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 export interface VirtualRange {
   startIndex: number;
@@ -238,7 +238,10 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
     resolveColumns = resolvePosterGridColumns,
   } = options;
 
-  const gridRef = useRef<HTMLDivElement | null>(null);
+  const [gridNode, setGridNode] = useState<HTMLDivElement | null>(null);
+  const gridRef = useCallback((node: HTMLDivElement | null) => {
+    setGridNode(node);
+  }, []);
   const resolveColumnsRef = useRef(resolveColumns);
   resolveColumnsRef.current = resolveColumns;
   const [layout, setLayout] = useState(() => ({
@@ -248,10 +251,9 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
     viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 800,
   }));
 
-  useEffect(() => {
-    if (!enabled || !active) return;
-    const gridEl = gridRef.current;
-    if (!gridEl) return;
+  useLayoutEffect(() => {
+    if (!enabled || !active || !gridNode) return;
+    const gridEl = gridNode;
     const scrollParent = findNearestScrollParent(gridEl);
     if (!scrollParent) return;
 
@@ -301,7 +303,7 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
       window.removeEventListener('resize', schedule);
       ro?.disconnect();
     };
-  }, [enabled, active, itemCount]);
+  }, [enabled, active, itemCount, gridNode]);
 
   const cardWidth = Math.max(
     80,

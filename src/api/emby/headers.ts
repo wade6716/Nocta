@@ -85,6 +85,3 @@ export function normalizeServerUrl(url: string): string {
   return clean;
 }
 
-/**
- * 测试 Emby 服务器连通性 (GET /emby/System/Info/Public)
- */

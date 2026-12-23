@@ -57,6 +57,7 @@ export const MusicAudioController: React.FC = () => {
   const muted = useMusicPlayerStore((s) => s.muted);
   const playMode = useMusicPlayerStore((s) => s.playMode);
   const seekRequest = useMusicPlayerStore((s) => s.seekRequest);
+  const trackPlayNonce = useMusicPlayerStore((s) => s.trackPlayNonce);
   const duration = useMusicPlayerStore((s) => s.duration);
   const hydratePersistedQueue = useMusicPlayerStore((s) => s.hydratePersistedQueue);
 
@@ -64,6 +65,9 @@ export const MusicAudioController: React.FC = () => {
   const candidateIndexRef = useRef(0);
   const playSessionIdRef = useRef<string>('');
   const preloadedTrackIdRef = useRef<string | null>(null);
+  const preloadedEntryRef = useRef<{ trackId: string; rawUrl: string; localUrl: string } | null>(
+    null
+  );
   const activeReportRef = useRef<{
     serverUrl: string;
     userId: string;
@@ -204,6 +208,11 @@ export const MusicAudioController: React.FC = () => {
     if (!audio) return;
     try {
       audio.currentTime = seekRequest.time;
+      if (useMusicPlayerStore.getState().isPlaying && audio.paused && audio.src) {
+        audio.play().catch((err) => {
+          console.warn('[MusicAudioController] seek resume play error:', err);
+        });
+      }
       const rep = activeReportRef.current;
       if (rep) {
         reportPlaybackProgress(
@@ -253,6 +262,12 @@ export const MusicAudioController: React.FC = () => {
 
     if (!currentTrack || !sourceServer) {
       isTrackSwitchingRef.current = false;
+      preloadedTrackIdRef.current = null;
+      preloadedEntryRef.current = null;
+      if (preloadRef.current) {
+        preloadRef.current.removeAttribute('src');
+        preloadRef.current.load();
+      }
       for (const slot of ['A', 'B'] as const) {
         const el = getSlotAudio(slot);
         if (!el) continue;
@@ -302,7 +317,14 @@ export const MusicAudioController: React.FC = () => {
     );
     candidatesRef.current = candidates;
     candidateIndexRef.current = 0;
+    const reusablePreload =
+      preloadedEntryRef.current &&
+      preloadedEntryRef.current.trackId === currentTrack.Id &&
+      preloadedEntryRef.current.rawUrl === (candidates[0] || '')
+        ? preloadedEntryRef.current.localUrl
+        : null;
     preloadedTrackIdRef.current = null;
+    preloadedEntryRef.current = null;
 
     const sessionId = `nocta-music-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     playSessionIdRef.current = sessionId;
@@ -361,7 +383,8 @@ export const MusicAudioController: React.FC = () => {
 
     void (async () => {
       const firstRaw = candidates[0] || '';
-      const playableUrl = await resolvePlayableAudioUrl(firstRaw, sourceServer);
+      const playableUrl =
+        reusablePreload || (await resolvePlayableAudioUrl(firstRaw, sourceServer));
       if (seq !== loadSeqRef.current) return;
 
       nextAudio.src = playableUrl;
@@ -420,7 +443,7 @@ export const MusicAudioController: React.FC = () => {
         }
       }
     })();
-  }, [currentTrack?.Id, sourceServer?.id]);
+  }, [currentTrack?.Id, sourceServer?.id, trackPlayNonce]);
 
   // 5. 同步播放 / 暂停控制
   useEffect(() => {
@@ -618,13 +641,15 @@ export const MusicAudioController: React.FC = () => {
           store.persistQueueSnapshot(t);
         }
 
-        // 剩余不到 20s 时预加载下一首（同样经 Rust 音频代理）
+        // 剩余不到 20s 时预加载下一首（仅确定性下一曲模式，复用同一 Rust 音频代理 token）
+        const hasDeterministicNext =
+          playMode === 'loop' || (playMode === 'sequence' && currentIndex < queue.length - 1);
         if (
           d > 0 &&
           d - t < 20 &&
           queue.length > 1 &&
           sourceServer &&
-          playMode !== 'single' &&
+          hasDeterministicNext &&
           preloadRef.current
         ) {
           const nextIdx = (currentIndex + 1) % queue.length;
@@ -637,9 +662,15 @@ export const MusicAudioController: React.FC = () => {
               nextTrack,
               sourceServer.accessToken
             );
-            if (nextCandidates[0]) {
-              void resolvePlayableAudioUrl(nextCandidates[0], sourceServer).then((url) => {
+            const firstNextRaw = nextCandidates[0];
+            if (firstNextRaw) {
+              void resolvePlayableAudioUrl(firstNextRaw, sourceServer).then((url) => {
                 if (preloadRef.current && preloadedTrackIdRef.current === nextTrack.Id) {
+                  preloadedEntryRef.current = {
+                    trackId: nextTrack.Id,
+                    rawUrl: firstNextRaw,
+                    localUrl: url,
+                  };
                   preloadRef.current.src = url;
                   preloadRef.current.load();
                 }

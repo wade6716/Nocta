@@ -162,9 +162,12 @@ export const OsdOverlayPage: React.FC = () => {
 
   // 接收主窗口推送的播放状态、格式化弹幕与原始弹幕列表
   useEffect(() => {
+    let disposed = false;
+    let lastReadyRetryAt = 0;
     // 确保独立浮层窗口初始化即同步当前主题
     applyThemeToDom(useThemeStore.getState().resolvedTheme);
     const unlistenSync = listen<OsdSyncPayload>(OSD_OVERLAY_SYNC_EVENT, (event) => {
+      if (disposed) return;
       const payload = event.payload;
       if (payload.resolvedTheme) {
         applyThemeToDom(payload.resolvedTheme);
@@ -210,7 +213,16 @@ export const OsdOverlayPage: React.FC = () => {
     });
 
     const unlistenTick = listen<OsdTickPayload>(OSD_OVERLAY_TICK_EVENT, (event) => {
+      if (disposed) return;
       const tick = event.payload;
+      if (!syncRef.current) {
+        const now = Date.now();
+        if (now - lastReadyRetryAt >= 500) {
+          lastReadyRetryAt = now;
+          void emit(OSD_OVERLAY_READY_EVENT);
+        }
+        return;
+      }
       setSync((prev) => {
         if (!prev) return prev;
         return {
@@ -250,13 +262,19 @@ export const OsdOverlayPage: React.FC = () => {
     const unlistenRawComments = listen<OsdRawCommentsPayload>(
       OSD_OVERLAY_RAW_COMMENTS_EVENT,
       (event) => {
+        if (disposed) return;
         setRawComments(event.payload);
       }
     );
 
-    void emit(OSD_OVERLAY_READY_EVENT);
+    void Promise.all([unlistenSync, unlistenTick, unlistenRawComments]).then(() => {
+      if (!disposed) {
+        void emit(OSD_OVERLAY_READY_EVENT);
+      }
+    });
 
     return () => {
+      disposed = true;
       unlistenSync.then((unlisten) => unlisten());
       unlistenTick.then((unlisten) => unlisten());
       unlistenRawComments.then((unlisten) => unlisten());
@@ -265,6 +283,7 @@ export const OsdOverlayPage: React.FC = () => {
 
   // 浮层侧本地 Web Worker 格式化原始弹幕（严格不依赖 visible/opacity/speed/area/maxLines/bottomMargin/showHeatmap）
   const disabledDanmuSourcesKey = (sync?.disabledDanmuSources || []).join(',');
+  const blockedWordsKey = danmakuSettings.blockedWords.join('\u0000');
   const overlayTransformSeqRef = useRef(0);
   useEffect(() => {
     if (rawComments.length === 0) {
@@ -275,6 +294,7 @@ export const OsdOverlayPage: React.FC = () => {
     const disabledSources = disabledDanmuSourcesKey
       ? disabledDanmuSourcesKey.split(',').filter(Boolean)
       : [];
+    const blockedWords = blockedWordsKey ? blockedWordsKey.split('\u0000') : [];
     const seq = ++overlayTransformSeqRef.current;
     void runDanmakuTransformAsync({
       rawComments,
@@ -287,7 +307,7 @@ export const OsdOverlayPage: React.FC = () => {
         blockTop: danmakuSettings.blockTop,
         blockBottom: danmakuSettings.blockBottom,
         blockColor: danmakuSettings.blockColor,
-        blockedWords: danmakuSettings.blockedWords,
+        blockedWords,
         disabledSources,
         mergeDuplicates: danmakuSettings.mergeDuplicates,
       },
@@ -302,6 +322,7 @@ export const OsdOverlayPage: React.FC = () => {
   }, [
     rawComments,
     disabledDanmuSourcesKey,
+    blockedWordsKey,
     danmakuSettings.fontSize,
     danmakuSettings.fontWeight,
     danmakuSettings.strokeWidth,
@@ -310,7 +331,6 @@ export const OsdOverlayPage: React.FC = () => {
     danmakuSettings.blockTop,
     danmakuSettings.blockBottom,
     danmakuSettings.blockColor,
-    danmakuSettings.blockedWords,
     danmakuSettings.mergeDuplicates,
   ]);
 
@@ -419,6 +439,13 @@ export const OsdOverlayPage: React.FC = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const state = syncRef.current;
       if (!state) return;
+      if (isProxyModalOpen) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          setIsProxyModalOpen(false);
+        }
+        return;
+      }
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
       // 放行系统组合键（如 macOS Ctrl+←/→ 切换桌面、Cmd+H/Q/M 等），避免误触发快进或静音
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -565,6 +592,7 @@ export const OsdOverlayPage: React.FC = () => {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
+      if (isProxyModalOpen) return;
       if (e.code === 'ArrowRight') {
         if (longPressTimerRef.current) {
           window.clearTimeout(longPressTimerRef.current);

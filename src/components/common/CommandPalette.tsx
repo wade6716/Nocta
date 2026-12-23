@@ -24,6 +24,7 @@ import {
   resolveItemPosterUrl,
   searchFederatedMediaItems,
   sortFederatedSearchItems,
+  stripImageFormatWebp,
 } from '../../api/embyClient';
 import {
   formatTrackArtists,
@@ -91,14 +92,25 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const reqIdRef = useRef(0);
+  const sessionSeqRef = useRef(0);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  const closeMusicOverlays = useCallback(() => {
+    const musicState = useMusicPlayerStore.getState();
+    if (musicState.isNowPlayingOpen) musicState.setNowPlayingOpen(false);
+    if (musicState.isQueueOpen) musicState.setQueueOpen(false);
+  }, []);
 
   useEffect(() => {
     if (!isOpen) {
+      reqIdRef.current += 1;
+      sessionSeqRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
+      setActionBusy(false);
       return;
     }
+    sessionSeqRef.current += 1;
     setQuery('');
     setVideoResults([]);
     setMusicResults([]);
@@ -118,6 +130,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
     if (!isOpen) return;
     const raw = query.trim();
     if (!raw || raw.startsWith('>') || servers.length === 0) {
+      reqIdRef.current += 1;
       abortRef.current?.abort();
       setVideoResults([]);
       setMusicResults([]);
@@ -130,6 +143,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
       const controller = new AbortController();
       abortRef.current = controller;
       const reqId = ++reqIdRef.current;
+      const serverVideoBuckets = new Map<string, EmbyItem[]>();
       setSearching(true);
 
       const targets: FederatedServerTarget[] = servers.map((s) => ({
@@ -147,11 +161,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
           timeoutMs: 8000,
           signal: controller.signal,
           onServerResult: ({ stat, items }) => {
-            if (reqId !== reqIdRef.current || items.length === 0) return;
-            setVideoResults((prev) => {
-              const filtered = prev.filter((it) => it.ServerId !== stat.serverId);
-              return sortFederatedSearchItems([...filtered, ...items], raw).slice(0, 10);
-            });
+            if (reqId !== reqIdRef.current) return;
+            serverVideoBuckets.set(stat.serverId, items);
+            const merged = Array.from(serverVideoBuckets.values()).flat();
+            setVideoResults(sortFederatedSearchItems(merged, raw).slice(0, 10));
           },
         }),
         searchFederatedMusicItems(targets, {
@@ -190,6 +203,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
         keywords: 'home 首页 发现 影视',
         icon: <Compass className="w-4 h-4" />,
         run: () => {
+          closeMusicOverlays();
           onClose();
           navigate('/');
         },
@@ -202,6 +216,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
         keywords: 'continue 续播 最近 继续观看 history',
         icon: <Clock className="w-4 h-4" />,
         run: () => {
+          closeMusicOverlays();
           onClose();
           navigate('/continue-watching');
         },
@@ -214,6 +229,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
         keywords: 'music 音乐 歌曲 专辑',
         icon: <Music className="w-4 h-4" />,
         run: () => {
+          closeMusicOverlays();
           onClose();
           navigate('/music');
         },
@@ -238,6 +254,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
         keywords: 'settings 设置 偏好 配置',
         icon: <Settings className="w-4 h-4" />,
         run: () => {
+          closeMusicOverlays();
           onClose();
           navigate('/settings');
         },
@@ -378,18 +395,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
     setSelectedIndex((prev) => (entries.length === 0 ? 0 : Math.min(prev, entries.length - 1)));
   }, [entries.length]);
 
+  const resolveServerForItem = useCallback(
+    (item: EmbyItem) => {
+      if (item.ServerId) {
+        return servers.find((s) => s.id === item.ServerId) || null;
+      }
+      return currentServer;
+    },
+    [servers, currentServer]
+  );
+
   const ensureServerForItem = useCallback(
     (item: EmbyItem) => {
-      if (item.ServerId && item.ServerId !== currentServer?.id) {
+      const target = resolveServerForItem(item);
+      if (target && item.ServerId && item.ServerId !== currentServer?.id) {
         setCurrentServer(item.ServerId);
         clearMediaCache();
         clearAllPageCaches();
       }
-      return (
-        servers.find((s) => s.id === (item.ServerId || currentServer?.id)) || currentServer
-      );
+      return target;
     },
-    [servers, currentServer, setCurrentServer, clearMediaCache]
+    [resolveServerForItem, currentServer, setCurrentServer, clearMediaCache]
   );
 
   const executeEntry = useCallback(
@@ -401,8 +427,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
       }
 
       if (entry.kind === 'video') {
-        const srv = ensureServerForItem(entry.item);
-        if (directPlay && srv && entry.item.Type !== 'Series' && entry.item.Type !== 'BoxSet') {
+        const srv = resolveServerForItem(entry.item);
+        if (!srv) {
+          onClose();
+          return;
+        }
+        if (directPlay && entry.item.Type !== 'Series' && entry.item.Type !== 'BoxSet') {
+          const runSeq = sessionSeqRef.current;
           setActionBusy(true);
           try {
             const prepared = await fetchAndPreparePlaybackSession(
@@ -410,6 +441,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
               entry.item.Id,
               usePlayerStore.getState().engineType
             );
+            if (runSeq !== sessionSeqRef.current) return;
+            ensureServerForItem(entry.item);
+            closeMusicOverlays();
             setPlaybackContext({
               item: prepared.item,
               mediaSource: prepared.mediaSource,
@@ -424,29 +458,42 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
             navigate(`/player/${entry.item.Id}`);
             return;
           } catch {
+            if (runSeq !== sessionSeqRef.current) return;
             // fallback to detail page
           } finally {
-            setActionBusy(false);
+            if (runSeq === sessionSeqRef.current) {
+              setActionBusy(false);
+            }
           }
         }
+        ensureServerForItem(entry.item);
+        closeMusicOverlays();
         onClose();
         navigate(`/detail/${entry.item.Id}`, { state: { previewItem: entry.item } });
         return;
       }
 
       if (entry.kind === 'music') {
-        const srv = ensureServerForItem(entry.item);
-        if (entry.item.Type === 'Audio' && srv) {
-          playTracks([entry.item], 0, {
-            id: srv.id,
-            name: srv.name,
-            url: srv.url,
-            userId: srv.userId,
-            accessToken: srv.accessToken,
-          });
+        if (entry.item.Type === 'Audio') {
+          const srv = resolveServerForItem(entry.item);
+          if (srv) {
+            playTracks([entry.item], 0, {
+              id: srv.id,
+              name: srv.name,
+              url: srv.url,
+              userId: srv.userId,
+              accessToken: srv.accessToken,
+            });
+          }
           onClose();
           return;
         }
+        const srv = ensureServerForItem(entry.item);
+        if (!srv) {
+          onClose();
+          return;
+        }
+        closeMusicOverlays();
         onClose();
         if (entry.item.Type === 'MusicAlbum') {
           navigate(`/music/album/${entry.item.Id}`);
@@ -459,7 +506,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
         }
       }
     },
-    [actionBusy, ensureServerForItem, setPlaybackContext, playTracks, navigate, onClose]
+    [
+      actionBusy,
+      resolveServerForItem,
+      ensureServerForItem,
+      closeMusicOverlays,
+      setPlaybackContext,
+      playTracks,
+      navigate,
+      onClose,
+    ]
   );
 
   useEffect(() => {
@@ -632,7 +688,24 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
                     } rounded-lg overflow-hidden bg-black/[0.06] dark:bg-white/[0.08] shrink-0 flex items-center justify-center`}
                   >
                     {thumb ? (
-                      <img src={thumb} alt={item.Name} className="w-full h-full object-cover" />
+                      <img
+                        src={thumb}
+                        alt={item.Name}
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          const target = e.currentTarget;
+                          const step = target.dataset.errStep || '0';
+                          if (step === '0') {
+                            const stripped = stripImageFormatWebp(target.src);
+                            if (stripped) {
+                              target.dataset.errStep = '1';
+                              target.src = stripped;
+                              return;
+                            }
+                          }
+                          target.style.display = 'none';
+                        }}
+                      />
                     ) : isVideo ? (
                       item.Type === 'Series' ? (
                         <Tv className="w-4 h-4 text-[#86868B]" />

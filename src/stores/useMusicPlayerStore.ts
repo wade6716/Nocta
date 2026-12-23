@@ -169,6 +169,7 @@ interface MusicPlayerState {
   isQueueOpen: boolean;
   nowPlayingVisualMode: NowPlayingVisualMode;
   seekRequest: { time: number; seq: number } | null;
+  trackPlayNonce: number;
   pendingResumeTime: number | null;
   hydratedFromStorage: boolean;
 
@@ -271,6 +272,7 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
   isQueueOpen: false,
   nowPlayingVisualMode: initialPrefs.nowPlayingVisualMode,
   seekRequest: null,
+  trackPlayNonce: 0,
   pendingResumeTime: null,
   hydratedFromStorage: false,
 
@@ -329,7 +331,7 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
     if (validTracks.length === 0) return;
     const clampedIdx = Math.max(0, Math.min(startIndex, validTracks.length - 1));
     useMusicTimeStore.getState().resetTime(0);
-    set({
+    set((s) => ({
       queue: validTracks,
       currentIndex: clampedIdx,
       currentTrack: validTracks[clampedIdx],
@@ -340,9 +342,10 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
         ? validTracks[clampedIdx].RunTimeTicks / 10_000_000
         : 0,
       error: null,
+      trackPlayNonce: s.trackPlayNonce + 1,
       pendingResumeTime: null,
       hydratedFromStorage: true,
-    });
+    }));
     scheduleQueueSnapshot(validTracks, clampedIdx, server, 0);
   },
 
@@ -490,15 +493,16 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
 
     const nextTrack = queue[nextIndex];
     useMusicTimeStore.getState().resetTime(0);
-    set({
+    set((s) => ({
       currentIndex: nextIndex,
       currentTrack: nextTrack,
       isPlaying: true,
       isLoading: true,
       duration: nextTrack.RunTimeTicks ? nextTrack.RunTimeTicks / 10_000_000 : 0,
       error: null,
+      trackPlayNonce: s.trackPlayNonce + 1,
       pendingResumeTime: null,
-    });
+    }));
     scheduleQueueSnapshot(queue, nextIndex, state.sourceServer, 0);
   },
 
@@ -529,15 +533,16 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
 
     const prevTrack = queue[prevIndex];
     useMusicTimeStore.getState().resetTime(0);
-    set({
+    set((s) => ({
       currentIndex: prevIndex,
       currentTrack: prevTrack,
       isPlaying: true,
       isLoading: true,
       duration: prevTrack.RunTimeTicks ? prevTrack.RunTimeTicks / 10_000_000 : 0,
       error: null,
+      trackPlayNonce: s.trackPlayNonce + 1,
       pendingResumeTime: null,
-    });
+    }));
     scheduleQueueSnapshot(queue, prevIndex, state.sourceServer, 0);
   },
 

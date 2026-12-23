@@ -35,13 +35,24 @@ function createMockEnv(search = '') {
     },
   };
 
+  const listeners = new Map();
   const prevWindow = globalThis.window;
   const prevStorage = globalThis.localStorage;
-  globalThis.window = { location: { search } };
+  globalThis.window = {
+    location: { search },
+    addEventListener: (event, cb) => {
+      const list = listeners.get(event) || [];
+      list.push(cb);
+      listeners.set(event, list);
+    },
+  };
   globalThis.localStorage = mockStorage;
 
   return {
     store,
+    dispatch(event) {
+      for (const cb of listeners.get(event) || []) cb();
+    },
     get setCalls() {
       return setCalls;
     },
@@ -145,4 +156,27 @@ test('pruneRecordMaxEntries keeps tail entries in insertion order without mutati
   assert.equal(PLAYER_DICTIONARY_CAPS.videoLayouts, 2000);
   assert.equal(PLAYER_DICTIONARY_CAPS.itemOffsets, 2000);
   assert.equal(PLAYER_DICTIONARY_CAPS.seriesOffsets, 1000);
+});
+
+test('createDebouncedStorageWriter flushes pending writes on beforeunload and stays blocked in ?osd=1', () => {
+  const normalEnv = createMockEnv('');
+  try {
+    const writer = createDebouncedStorageWriter('music_queue', 1200);
+    writer.schedule({ tracks: ['a', 'b'] });
+    assert.equal(normalEnv.store.has('music_queue'), false);
+    normalEnv.dispatch('beforeunload');
+    assert.equal(normalEnv.store.get('music_queue'), JSON.stringify({ tracks: ['a', 'b'] }));
+  } finally {
+    normalEnv.restore();
+  }
+
+  const osdEnv = createMockEnv('?osd=1');
+  try {
+    const writer = createDebouncedStorageWriter('music_queue', 1200);
+    writer.schedule({ tracks: ['x'] });
+    osdEnv.dispatch('beforeunload');
+    assert.equal(osdEnv.setCalls, 0);
+  } finally {
+    osdEnv.restore();
+  }
 });

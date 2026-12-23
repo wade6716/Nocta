@@ -402,6 +402,3 @@ export function resolveItemLogoUrl(
   return '';
 }
 
-/**
- * 从真实 MediaStreams 中提取核心视频画质徽章（无流数据时返回空数组，绝不硬编码）
- */

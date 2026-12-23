@@ -290,5 +290,14 @@ export function useOsdCommandRouter(opts: UseOsdCommandRouterOptions) {
     }
   };
 
-  return { handleOsdCommand };
+  const resetOverlayTempRate = () => {
+    if (preOverlayTempRateRef.current !== null) {
+      const restore = preOverlayTempRateRef.current;
+      preOverlayTempRateRef.current = null;
+      opts.setFastForwardRate(null);
+      opts.handleRateChange(restore, false);
+    }
+  };
+
+  return { handleOsdCommand, resetOverlayTempRate };
 }

@@ -1,124 +1,13 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useShallow } from 'zustand/react/shallow';
+import React from 'react';
 import {
-  ArrowLeft,
-  Server,
-  MessagesSquare,
-  Sliders,
-  PlaySquare,
-  Globe,
-  Info,
-  Plus,
-  Trash2,
-  Edit2,
   Check,
-  CheckCircle2,
-  AlertCircle,
-  Eye,
-  EyeOff,
-  Activity,
-  Zap,
-  RefreshCw,
-  ExternalLink,
-  Shield,
   Palette,
-  Volume2,
-  Cpu,
-  FolderSync,
-  Download,
-  Upload,
-  Copy,
-  Lock,
-  Unlock,
-  FileText,
-  CheckCheck,
-  HardDrive,
-  Cloud,
-  Network,
-  ShieldCheck,
-  ArrowUpDown,
-  FolderOpen,
-  X,
-  SkipForward,
-  Clock,
-  RotateCcw,
   Sparkles,
-  Headphones,
   Sun,
   Moon,
   Monitor,
 } from 'lucide-react';
-import { useAuthStore, SavedServer, getServerLibraryProxyConfig } from '../../stores/useAuthStore';
-import { useDanmuStore, DanmuServerEntry } from '../../stores/useDanmuStore';
-import { usePlayerStore, DanmakuColorMode } from '../../stores/usePlayerStore';
-import { useEmbyHostsStore } from '../../stores/useEmbyHostsStore';
 import { useThemeStore, ThemeMode } from '../../stores/useThemeStore';
-import { EmbyHostsModal } from '../../components/settings/EmbyHostsModal';
-import { BackupLinesEditor } from '../../components/settings/BackupLinesEditor';
-import {
-  ActiveServersSpeedBanner,
-  BatchServersSpeedTestButton,
-  ServerRowSpeedBadge,
-  ServerRowSpeedButton,
-  StreamSpeedTestSettingsBar,
-} from '../../components/settings/StreamSpeedTestControls';
-import { CrossServerSyncPanel } from '../../components/settings/CrossServerSyncPanel';
-import { InfoHint } from '../../components/common/InfoHint';
-import {
-  RouteProxyMode,
-  ServerBackupLine,
-  getActiveServerLine,
-  getServerAllLines,
-  getServerPrimaryUrl,
-  hasBackupLines,
-  normalizeRouteProxyMode,
-  resolveLineProxyPolicy,
-  sanitizeBackupLines,
-} from '../../utils/serverLines';
-import {
-  BUFFER_DURATION_PRESETS_SEC,
-  MEMORY_CAP_PRESETS_MB,
-  PRELOAD_TRIGGER_MODE_OPTIONS,
-  TRIGGER_BUFFER_PRESETS_SEC,
-  TRIGGER_PROGRESS_PRESETS_PCT,
-  TRIGGER_REMAINING_PRESETS_SEC,
-  formatMemoryCapLabel,
-  formatMinutesLabel,
-  formatShortMinutesLabel,
-} from '../../player/preloadUtils';
-import { useMediaStore } from '../../stores/useMediaStore';
-import { useSyncStore, SyncProviderType } from '../../stores/useSyncStore';
-import {
-  formatUpdateBytes,
-  formatUpdateSpeed,
-  hasUnignoredUpdate,
-  useUpdaterStore,
-} from '../../stores/useUpdaterStore';
-import { getEmbyServerSemanticKey } from '../../services/configMerge';
-import {
-  exportLocalConfig,
-  parseBackupPayload,
-  applyConfigToStores,
-  downloadBackupFile,
-  revealBackupInFileManager,
-  copyBackupToClipboard,
-  NoctaBackupPayload,
-  BackupFileDownloadResult,
-  ConfigStats,
-} from '../../services/configBackupService';
-import {
-  testServerConnection,
-  authenticateByName,
-  normalizeServerUrl,
-  DEFAULT_EMBY_USER_AGENT,
-  EMBY_USER_AGENT_PRESETS,
-  isCustomClientUserAgent,
-  resolveEmbyClientName,
-} from '../../api/embyClient';
-import { CustomUaRiskModal } from '../../components/common/CustomUaRiskModal';
-import { ProxyConfig, ProxyType, formatHttpErrorMessage } from '../../api/http';
-import { ReleaseNotesContent } from '../../components/common/UpdateBannerModal';
 
 export const AppearanceTab: React.FC = () => {
   const themeMode = useThemeStore((s) => s.mode);

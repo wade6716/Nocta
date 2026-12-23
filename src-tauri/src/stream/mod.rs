@@ -472,18 +472,50 @@ mod tests {
             "http://127.0.0.1:7890"
         );
 
-        let before = no_redirect_clients_pool().read().unwrap().len();
-        let c1 = build_no_redirect_http_client(Some("SOCKS5://127.0.0.1:10808"), "Nocta-Pool-Test");
-        let c2 = build_no_redirect_http_client(Some("socks://127.0.0.1:10808"), "Nocta-Pool-Test");
-        let c3 = build_no_redirect_http_client(Some("SOCKS://127.0.0.1:10808"), "Nocta-Pool-Test");
+        let test_ua = "Nocta-Pool-Test-Unique";
+        let before_for_ua = no_redirect_clients_pool()
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|(_, ua)| ua == test_ua)
+            .count();
+        let c1 = build_no_redirect_http_client(Some("SOCKS5://127.0.0.1:10808"), test_ua);
+        let c2 = build_no_redirect_http_client(Some("socks://127.0.0.1:10808"), test_ua);
+        let c3 = build_no_redirect_http_client(Some("SOCKS://127.0.0.1:10808"), test_ua);
         assert!(c1.is_ok());
         assert!(c2.is_ok());
         assert!(c3.is_ok());
         let cache = no_redirect_clients_pool().read().unwrap();
-        assert_eq!(cache.len(), before + 1);
+        let after_for_ua = cache.keys().filter(|(_, ua)| ua == test_ua).count();
+        assert_eq!(after_for_ua, before_for_ua + 1);
         assert!(cache.contains_key(&(
             "socks5h://127.0.0.1:10808".to_string(),
-            "Nocta-Pool-Test".to_string()
+            test_ua.to_string()
         )));
+    }
+
+    #[test]
+    fn test_truncated_mkv_info_element_does_not_panic() {
+        // 畸形/截断 MKV：Info 声明 size=2，内部 0x4489 (Duration) 跨越 Info 边界读取后续字节，不得 panic
+        let malformed: Vec<u8> = vec![
+            0x1A, 0x45, 0xDF, 0xA3, 0x80, // EBML header (size=0)
+            0x18, 0x53, 0x80, 0x67, 0xFF, // Segment (unknown size)
+            0x15, 0x49, 0xA9, 0x66, 0x82, // Info (size=2, elem_end=17)
+            0x44, 0x89, // Duration ID right before elem_end
+            0x84, 0x44, 0x7A, 0x00, 0x00, 0x00, 0x00, // bytes beyond elem_end
+        ];
+        let _ = inspect_mkv_head_cues(&malformed);
+        let _ = parse_mkv_slice_head(&malformed);
+    }
+
+    #[test]
+    fn test_redact_url_secrets_strips_userinfo_and_tokens() {
+        let redacted = redact_url_secrets(
+            "https://alice:secret123@media.example.com/emby/Videos/1/stream.mkv?api_key=abc123&static=true",
+        );
+        assert!(!redacted.contains("alice"));
+        assert!(!redacted.contains("secret123"));
+        assert!(!redacted.contains("abc123"));
+        assert!(redacted.contains("static=true"));
     }
 }

@@ -212,10 +212,10 @@ export function useEmbyPlaybackReporter({
         return;
       }
       reportedStoppedSessionRef.current = sessionKey;
-      const liveUrl = serverUrlRef.current;
-      const liveUserId = userIdRef.current;
-      const liveToken = tokenRef.current;
-      const liveMediaSourceId = mediaSourceIdRef.current;
+      const liveUrl = activeUrl || serverUrlRef.current;
+      const liveUserId = activeUserId || userIdRef.current;
+      const liveToken = activeToken || tokenRef.current;
+      const liveMediaSourceId = activeMediaSourceId || mediaSourceIdRef.current;
       if (!liveUrl || !liveToken || !liveMediaSourceId) return;
 
       const stopSeconds =

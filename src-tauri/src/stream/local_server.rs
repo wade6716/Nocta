@@ -291,8 +291,10 @@ async fn handle_stream_request(
                 else {
                     return Ok(false);
                 };
-                if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                {
+                let upstream_status = resp.status();
+                let valid_gap_status = upstream_status == reqwest::StatusCode::PARTIAL_CONTENT
+                    || (cursor == 0 && upstream_status == reqwest::StatusCode::OK);
+                if !valid_gap_status {
                     return Ok(false);
                 }
 

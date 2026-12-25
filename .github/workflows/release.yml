@@ -777,6 +777,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.build-frontend.outputs.release_id }}
           TAG_NAME: ${{ needs.build-frontend.outputs.tag_name }}
           RUST_TARGET: ${{ matrix.rust_targets }}
           MPV_ARCH: ${{ matrix.mpv_arch }}
@@ -805,20 +807,39 @@ jobs:
           codesign --force --sign - "$APP_BUNDLE"
           codesign --verify --deep --strict "$APP_BUNDLE"
 
+          upload_release_asset() {
+            local file_path="$1"
+            local asset_name="$2"
+            local existing_id
+            existing_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" --jq ".[] | select(.name == \"${asset_name}\") | .id" | head -n 1 || true)"
+            if [ -n "$existing_id" ]; then
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${existing_id}" >/dev/null
+            fi
+            local encoded_name
+            encoded_name="$(node -e "process.stdout.write(encodeURIComponent(process.argv[1]))" "$asset_name")"
+            curl -fsSL --retry 3 --retry-delay 2 -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${file_path}" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${encoded_name}" >/dev/null
+          }
+
           ARCH_SUFFIX="aarch64"
           if [ "$MPV_ARCH" = "x86_64" ]; then
             ARCH_SUFFIX="x64"
           fi
 
-          ASSETS_LIST="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')"
+          # 草稿 Release 尚无公开 Git Tag，必须通过 release_id REST API 查询与覆盖上传资产
+          ASSETS_LIST="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" --jq '.[].name')"
           DMG_NAME="$(printf '%s\n' "$ASSETS_LIST" | grep -E "_macos_${ARCH_SUFFIX}\.dmg$" | head -n 1 || true)"
           TAR_NAME="$(printf '%s\n' "$ASSETS_LIST" | grep -E "_macos_${ARCH_SUFFIX}\.app\.tar\.gz$" | head -n 1 || true)"
           if [ -z "$DMG_NAME" ]; then
-            echo "::error::Expected macOS DMG asset (_macos_${ARCH_SUFFIX}.dmg) not found on release $TAG_NAME"
+            echo "::error::Expected macOS DMG asset (_macos_${ARCH_SUFFIX}.dmg) not found on release id ${RELEASE_ID} (${TAG_NAME})"
             exit 1
           fi
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -z "$TAR_NAME" ]; then
-            echo "::error::Expected macOS updater archive (_macos_${ARCH_SUFFIX}.app.tar.gz) not found on release $TAG_NAME"
+            echo "::error::Expected macOS updater archive (_macos_${ARCH_SUFFIX}.app.tar.gz) not found on release id ${RELEASE_ID} (${TAG_NAME})"
             exit 1
           fi
 
@@ -831,13 +852,13 @@ jobs:
             ditto "$APP_BUNDLE" "$DMG_STAGE/Nocta.app"
             ln -s /Applications "$DMG_STAGE/Applications"
             hdiutil create -volname "Nocta" -srcfolder "$DMG_STAGE" -ov -format UDZO "$REPACK_DIR/$DMG_NAME"
-            gh release upload "$TAG_NAME" "$REPACK_DIR/$DMG_NAME" --clobber
+            upload_release_asset "$REPACK_DIR/$DMG_NAME" "$DMG_NAME"
             echo "Re-uploaded macOS DMG with relative libmpv symlink: $DMG_NAME"
           fi
 
           if [ -n "$TAR_NAME" ]; then
             COPYFILE_DISABLE=1 tar -czf "$REPACK_DIR/$TAR_NAME" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
-            gh release upload "$TAG_NAME" "$REPACK_DIR/$TAR_NAME" --clobber
+            upload_release_asset "$REPACK_DIR/$TAR_NAME" "$TAR_NAME"
             echo "Re-uploaded macOS updater archive with relative libmpv symlink: $TAR_NAME"
 
             if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
@@ -846,7 +867,7 @@ jobs:
                 echo "::error::Failed to generate signature for repacked $TAR_NAME"
                 exit 1
               fi
-              gh release upload "$TAG_NAME" "$REPACK_DIR/${TAR_NAME}.sig" --clobber
+              upload_release_asset "$REPACK_DIR/${TAR_NAME}.sig" "${TAR_NAME}.sig"
               echo "Re-uploaded macOS updater signature: ${TAR_NAME}.sig"
             fi
           fi
@@ -888,6 +909,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.build-frontend.outputs.release_id }}
           TAG_NAME: ${{ needs.build-frontend.outputs.tag_name }}
           IS_PRERELEASE: ${{ needs.build-frontend.outputs.is_prerelease }}
           RELEASE_DRAFT: ${{ needs.build-frontend.outputs.release_draft }}
@@ -904,31 +926,68 @@ jobs:
             --out-release release_notes.md \
             --out-updater updater_notes.md
 
-          # 2. 强制覆盖更新已有的 Release 正文与标题 (避免因 Release 已存在而漏更)
-          gh release edit "$TAG_NAME" -F release_notes.md --title "Nocta · 诺塔 $TAG_NAME"
+          # 2. 通过 release_id REST API 更新 Release 标题与正文（兼容 Draft 与 Published Release）
+          node -e '
+            const fs = require("fs");
+            const { execFileSync } = require("child_process");
+            const repo = process.env.GITHUB_REPOSITORY;
+            const releaseId = process.env.RELEASE_ID;
+            const tagName = process.env.TAG_NAME;
+            const body = fs.readFileSync("release_notes.md", "utf8");
+            execFileSync(
+              "gh",
+              ["api", "--method", "PATCH", `repos/${repo}/releases/${releaseId}`, "--input", "-"],
+              {
+                stdio: ["pipe", "inherit", "inherit"],
+                input: JSON.stringify({
+                  name: `Nocta · 诺塔 ${tagName}`,
+                  body,
+                }),
+              }
+            );
+          '
 
           # 3. 自动清理旧格式遗留资产文件 (保留跨端安装包、.sig 签名、.tar.gz 与 latest.json)
-          OLD_ASSETS=$(gh release view "$TAG_NAME" --json assets --jq '.assets[] | select(.name | test("(windows|macos|linux|^latest\\.json$|\\.sig$|\\.tar\\.gz$)") | not) | .name' 2>/dev/null || true)
-          while IFS= read -r asset; do
-            [ -n "$asset" ] || continue
-            echo "Deleting legacy unbranded asset: $asset"
-            gh release delete-asset "$TAG_NAME" "$asset" -y || true
-          done <<< "$OLD_ASSETS"
+          OLD_ASSET_ROWS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" --jq '.[] | select(.name | test("(windows|macos|linux|^latest\\.json$|\\.sig$|\\.tar\\.gz$)") | not) | "\(.id)\t\(.name)"' 2>/dev/null || true)"
+          while IFS=$'\t' read -r asset_id asset_name; do
+            [ -n "${asset_id:-}" ] || continue
+            echo "Deleting legacy unbranded asset: ${asset_name} (id=${asset_id})"
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null || true
+          done <<< "$OLD_ASSET_ROWS"
 
-          # 4. 汇总 4 端 .sig 签名并生成无并发竞态的统一 latest.json
+          # 4. 通过 release_id 汇总 4 端 .sig 签名并生成无并发竞态的统一 latest.json
           SIG_DIR=$(mktemp -d)
           ASSETS_JSON=$(mktemp)
           trap 'rm -rf "$SIG_DIR" "$ASSETS_JSON"' EXIT
 
-          gh release view "$TAG_NAME" --json assets > "$ASSETS_JSON"
-          if [ "$HAS_SIGNING_KEY" = "true" ]; then
-            gh release download "$TAG_NAME" -p "*.sig" -D "$SIG_DIR"
-          else
-            gh release download "$TAG_NAME" -p "*.sig" -D "$SIG_DIR" || true
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" > "$ASSETS_JSON"
+          SIG_ROWS="$(node -e '
+            const fs = require("fs");
+            const list = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            for (const a of list) {
+              if (a && a.id && typeof a.name === "string" && a.name.endsWith(".sig")) {
+                console.log(`${a.id}\t${a.name}`);
+              }
+            }
+          ' "$ASSETS_JSON")"
+          SIG_COUNT=0
+          while IFS=$'\t' read -r sig_id sig_name; do
+            [ -n "${sig_id:-}" ] || continue
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${sig_id}" \
+              -o "${SIG_DIR}/${sig_name}"
+            SIG_COUNT=$((SIG_COUNT + 1))
+          done <<< "$SIG_ROWS"
+          echo "Downloaded ${SIG_COUNT} .sig files from release id ${RELEASE_ID}."
+          if [ "$HAS_SIGNING_KEY" = "true" ] && [ "$SIG_COUNT" -eq 0 ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is configured, but 0 .sig assets were found on release id ${RELEASE_ID}."
+            exit 1
           fi
 
           # 草稿 Release 的资产 URL 含有临时的 untagged-<hash> 路径；正式发布前将其规范化为永久 Tag 下载地址，
-          # 这样在 --draft=false 公开瞬间 latest.json 即已就绪且零 404 窗口。
+          # 这样在 draft=false 公开瞬间 latest.json 即已就绪且零 404 窗口。
           if [ "$RELEASE_DRAFT" != "true" ]; then
             node -e '
               const fs = require("fs");
@@ -984,14 +1043,25 @@ jobs:
 
           PLATFORM_COUNT=$(node -e "const m = JSON.parse(require('fs').readFileSync('latest.json', 'utf8')); console.log(Object.keys(m.platforms || {}).length);")
           if [ "$PLATFORM_COUNT" -gt 0 ]; then
-            gh release upload "$TAG_NAME" latest.json --clobber
+            EXISTING_LATEST_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" --jq '.[] | select(.name == "latest.json") | .id' | head -n 1 || true)"
+            if [ -n "$EXISTING_LATEST_ID" ]; then
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${EXISTING_LATEST_ID}" >/dev/null
+            fi
+            curl -fsSL --retry 3 --retry-delay 2 -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              --data-binary "@latest.json" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=latest.json" >/dev/null
+            echo "Uploaded latest.json to release id ${RELEASE_ID}."
           else
             echo "::warning::No signed updater platforms found in release assets (ensure TAURI_SIGNING_PRIVATE_KEY secret is configured). Skipping updater manifest upload."
           fi
 
           # 6. 所有平台构建与签名清单验证就绪后，非草稿发布统一将 Draft Release 转为正式发布
           if [ "$RELEASE_DRAFT" != "true" ]; then
-            gh release edit "$TAG_NAME" --draft=false
+            printf '%s\n' '{"draft":false}' | gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --input - >/dev/null
+            echo "Published release ${TAG_NAME} (id=${RELEASE_ID})."
           fi
 
           # 7. 非草稿发布且含有效签名清单时，同步推送至独立 updater-manifests 孤儿分支（附 SemVer 防降级保护）

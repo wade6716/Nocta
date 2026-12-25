@@ -56,7 +56,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          MACOS_X64_MPV_KEY: mpv-bundle-v2-macos-x86_64-${{ hashFiles('scripts/setup-mpv.mjs') }}
+          MACOS_X64_MPV_PREFIX: mpv-bundle-v2-macos-x86_64-
           INPUT_TAG_NAME: ${{ inputs.tag_name }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_RELEASE_DRAFT: ${{ inputs.release_draft }}
@@ -93,27 +93,27 @@ jobs:
             if (shouldRelease === "true") {
               macosX64MpvCached = "false";
               const repo = process.env.GITHUB_REPOSITORY || "";
-              const cacheKey = process.env.MACOS_X64_MPV_KEY || "";
-              if (repo && cacheKey) {
+              const cachePrefix = process.env.MACOS_X64_MPV_PREFIX || "";
+              if (repo && cachePrefix) {
                 try {
                   const apiOut = execFileSync(
                     "gh",
                     [
                       "api",
-                      `repos/${repo}/actions/caches?ref=${encodeURIComponent("refs/heads/main")}&key=${encodeURIComponent(cacheKey)}`,
+                      `repos/${repo}/actions/caches?ref=${encodeURIComponent("refs/heads/main")}&key=${encodeURIComponent(cachePrefix)}`,
                     ],
                     { encoding: "utf8" }
                   );
                   const parsed = JSON.parse(apiOut);
                   const caches = Array.isArray(parsed.actions_caches) ? parsed.actions_caches : [];
-                  if (caches.some((c) => c && c.key === cacheKey)) {
+                  if (caches.some((c) => c && typeof c.key === "string" && c.key.startsWith(cachePrefix))) {
                     macosX64MpvCached = "true";
                   }
                 } catch (err) {
                   console.log(`macOS Intel mpv cache lookup skipped: ${err.message || err}`);
                 }
               }
-              console.log(`macOS Intel mpv cache (${cacheKey}) on main: ${macosX64MpvCached}`);
+              console.log(`macOS Intel mpv cache (${cachePrefix}*) on main: ${macosX64MpvCached}`);
             }
 
             const releaseName = "Nocta · 诺塔 " + tagName;
@@ -213,6 +213,17 @@ jobs:
                   release = list.find((r) => r && r.tag_name === tagName) || null;
                   if (release) {
                     console.log(`Reusing existing release for ${tagName}: id=${release.id}`);
+                    if (release.draft && targetSha && release.target_commitish !== targetSha) {
+                      release = ghJson(
+                        ["api", `repos/${repo}/releases/${release.id}`, "--method", "PATCH", "--input", "-"],
+                        {
+                          target_commitish: targetSha,
+                          name: releaseName,
+                          prerelease: isPrerelease,
+                        }
+                      );
+                      console.log(`Updated draft release ${release.id} target_commitish -> ${targetSha}`);
+                    }
                   }
                 }
               } catch (err) {
@@ -244,78 +255,84 @@ jobs:
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${release.id}\n`);
           '
 
-  # 阶段 1.5（仅当 main 上缺少 x86_64 macOS libmpv 缓存时触发）：借 macos-15-intel 预装 Intel brew 生成纯 x86_64 动态库缓存
+  # 阶段 1.5（仅当 main 上完全缺少 mpv-bundle-v2-macos-x86_64-* 缓存时触发）：
+  # Homebrew 已正式停止构建 macOS Intel x86_64 预编译 bottle（Tier 3，源码编译 2h+ 且极易失败），
+  # 因此直接在高速 macos-15 Runner 上从最近已发布的 *_macos_x64.app.tar.gz 资产提取自包含 x86_64 libmpv/MoltenVK，并刷新 libmpv-wrapper.dylib。
   prepare-macos-x64-mpv:
     name: Prepare macOS Intel libmpv Bundle (Cache Miss Only)
     needs: build-frontend
     if: needs.build-frontend.outputs.should_release == 'true' && needs.build-frontend.outputs.macos_x64_mpv_cached != 'true'
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Install Intel macOS libmpv Dependencies
+      - name: Bootstrap Self-Contained x86_64 libmpv & MoltenVK from Latest Published Release
         env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
-          HOMEBREW_NO_ENV_HINTS: '1'
-        run: brew install mpv molten-vk dylibbundler
-
-      - name: Download Intel libmpv-wrapper
-        run: node scripts/setup-mpv.mjs --platform macos --arch x86_64 --wrapper-only
-
-      - name: Bundle Self-Contained x86_64 libmpv & MoltenVK
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          BREW_PREFIX="$(brew --prefix)"
-          MPV_LIB="$BREW_PREFIX/opt/mpv/lib/libmpv.2.dylib"
-          if [ ! -f "$MPV_LIB" ]; then
-            MPV_LIB="$BREW_PREFIX/lib/libmpv.dylib"
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          ASSET_INFO="$(node -e '
+            const { execFileSync } = require("child_process");
+            const repo = process.env.GITHUB_REPOSITORY || "";
+            const out = execFileSync("gh", ["api", `repos/${repo}/releases?per_page=20`], { encoding: "utf8" });
+            const releases = JSON.parse(out);
+            for (const rel of releases) {
+              if (!rel || rel.draft || !Array.isArray(rel.assets)) continue;
+              const asset = rel.assets.find((a) => a && typeof a.name === "string" && /_macos_x64\.app\.tar\.gz$/.test(a.name));
+              if (asset && rel.tag_name) {
+                console.log(`${rel.tag_name}\t${asset.name}`);
+                process.exit(0);
+              }
+            }
+            console.error("No published release with *_macos_x64.app.tar.gz found to bootstrap x86_64 libmpv.");
+            process.exit(1);
+          ')"
+
+          SRC_TAG="$(printf '%s' "$ASSET_INFO" | cut -f1)"
+          SRC_ASSET="$(printf '%s' "$ASSET_INFO" | cut -f2)"
+          echo "Bootstrapping x86_64 libmpv bundle from release ${SRC_TAG} (${SRC_ASSET})..."
+
+          gh release download "$SRC_TAG" -p "$SRC_ASSET" -D "$WORK_DIR"
+          tar -xzf "$WORK_DIR/$SRC_ASSET" -C "$WORK_DIR"
+
+          LIB_SRC="$(find "$WORK_DIR" -maxdepth 4 -type d -path '*/Contents/Resources/lib' | head -n 1 || true)"
+          if [ -z "$LIB_SRC" ] || [ ! -f "$LIB_SRC/libmpv.dylib" ]; then
+            echo "::error::Extracted archive $SRC_ASSET missing Contents/Resources/lib/libmpv.dylib"
+            exit 1
           fi
 
           chmod -R u+w src-tauri/lib/ 2>/dev/null || true
-          rm -f src-tauri/lib/libmpv.dylib src-tauri/lib/libmpv.2.dylib
-          cp -fL "$MPV_LIB" src-tauri/lib/libmpv.dylib
-          chmod 755 src-tauri/lib/libmpv.dylib
-
-          dylibbundler -of -b \
-            -x src-tauri/lib/libmpv.dylib \
-            -d src-tauri/lib/ \
-            -p "@loader_path/"
-
-          rm -f src-tauri/lib/libmpv.2.dylib
-          cp -fL src-tauri/lib/libmpv.dylib src-tauri/lib/libmpv.2.dylib
-          chmod 755 src-tauri/lib/libmpv.2.dylib
-
-          MOLTENVK_LIB="$BREW_PREFIX/opt/molten-vk/lib/libMoltenVK.dylib"
-          if [ ! -f "$MOLTENVK_LIB" ]; then
-            MOLTENVK_LIB="$BREW_PREFIX/lib/libMoltenVK.dylib"
-          fi
-          if [ -f "$MOLTENVK_LIB" ]; then
-            rm -f src-tauri/lib/libMoltenVK.dylib
-            cp -fL "$MOLTENVK_LIB" src-tauri/lib/libMoltenVK.dylib
-            chmod 755 src-tauri/lib/libMoltenVK.dylib
-            cat > src-tauri/lib/MoltenVK_icd.json << 'EOF'
-          {
-            "file_format_version": "1.0.0",
-            "ICD": {
-              "library_path": "./libMoltenVK.dylib",
-              "api_version": "1.2.0"
-            }
-          }
-          EOF
+          find src-tauri/lib -maxdepth 1 -type f ! -name '.gitkeep' -delete
+          cp -fL "$LIB_SRC"/*.dylib src-tauri/lib/
+          if [ -f "$LIB_SRC/MoltenVK_icd.json" ]; then
+            cp -fL "$LIB_SRC/MoltenVK_icd.json" src-tauri/lib/
           fi
 
+      - name: Refresh Intel libmpv-wrapper (SHA-256 Verified)
+        run: node scripts/setup-mpv.mjs --platform macos --arch x86_64 --wrapper-only
+
+      - name: Sign & Verify x86_64 libmpv Bundle
+        run: |
+          set -euo pipefail
           chmod -R u+w src-tauri/lib/
           find src-tauri/lib -maxdepth 1 -name '*.dylib' -exec chmod 755 {} +
           find src-tauri/lib -maxdepth 1 -name '*.dylib' -print0 | xargs -0 -P "$(sysctl -n hw.ncpu)" -I {} codesign --force --sign - "{}"
-          for lib in src-tauri/lib/libmpv-wrapper.dylib src-tauri/lib/libmpv.dylib src-tauri/lib/libMoltenVK.dylib; do
-            if ! lipo -archs "$lib" 2>/dev/null | grep -qw "x86_64"; then
+          for lib in src-tauri/lib/libmpv-wrapper.dylib src-tauri/lib/libmpv.dylib src-tauri/lib/libmpv.2.dylib src-tauri/lib/libMoltenVK.dylib; do
+            if [ ! -s "$lib" ] || ! lipo -archs "$lib" 2>/dev/null | grep -qw "x86_64"; then
               echo "Architecture check failed for $lib (expected x86_64):"
               lipo -info "$lib" || true
               exit 1
             fi
           done
+          if [ ! -s "src-tauri/lib/MoltenVK_icd.json" ]; then
+            echo "::error::Missing src-tauri/lib/MoltenVK_icd.json"
+            exit 1
+          fi
           ls -lh src-tauri/lib/
 
       - name: Save macOS Intel libmpv Bundle Cache
@@ -563,6 +580,8 @@ jobs:
         with:
           path: src-tauri/lib
           key: mpv-bundle-${{ matrix.mpv_cache_version }}-${{ matrix.mpv_platform }}-${{ matrix.mpv_arch }}-${{ hashFiles('scripts/setup-mpv.mjs') }}
+          restore-keys: |
+            mpv-bundle-${{ matrix.mpv_cache_version }}-${{ matrix.mpv_platform }}-${{ matrix.mpv_arch }}-
 
       - name: Download Prepared macOS Intel libmpv Artifact
         if: matrix.mpv_platform == 'macos' && matrix.mpv_arch == 'x86_64' && steps.mpv-cache.outputs.cache-hit != 'true' && needs.prepare-macos-x64-mpv.result == 'success'
@@ -706,7 +725,7 @@ jobs:
           ls -lh src-tauri/lib/
 
       - name: Save Self-Contained libmpv Bundle Cache
-        if: github.ref == 'refs/heads/main' && steps.mpv-cache.outputs.cache-hit != 'true' && (steps.verify-mpv.outputs.ready != 'true' || (matrix.mpv_platform == 'macos' && matrix.mpv_arch == 'x86_64'))
+        if: github.ref == 'refs/heads/main' && steps.mpv-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: src-tauri/lib
@@ -822,7 +841,7 @@ jobs:
             echo "Re-uploaded macOS updater archive with relative libmpv symlink: $TAR_NAME"
 
             if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-              cargo tauri signer sign "$REPACK_DIR/$TAR_NAME"
+              cargo tauri signer sign --app-version "${TAG_NAME#v}" "$REPACK_DIR/$TAR_NAME"
               if [ ! -s "$REPACK_DIR/${TAR_NAME}.sig" ]; then
                 echo "::error::Failed to generate signature for repacked $TAR_NAME"
                 exit 1

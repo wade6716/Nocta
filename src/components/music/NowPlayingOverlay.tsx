@@ -28,8 +28,9 @@ import {
   resolveMusicCoverUrl,
   setItemFavorite,
 } from '../../api/embyMusicClient';
-import { findActiveLyricIndex, LyricLine } from '../../music/lyricsUtils';
+import { findActiveLyricIndex, ParsedLyrics } from '../../music/lyricsUtils';
 import { InfoHint } from '../common/InfoHint';
+import { MusicCoverImage } from './MusicCoverImage';
 
 const NowPlayingProgressSlider: React.FC<{
   duration: number;
@@ -71,11 +72,14 @@ const NowPlayingBottomBeam: React.FC<{ duration: number }> = React.memo(({ durat
 
 /** 仅订阅离散歌词行索引，歌词未换行时零重渲染 */
 const NowPlayingLyricsPanel: React.FC<{
-  lyrics: LyricLine[];
+  parsedLyrics: ParsedLyrics;
   lyricsLoading: boolean;
   onSeek: (sec: number) => void;
-}> = React.memo(({ lyrics, lyricsLoading, onSeek }) => {
-  const activeLyricIdx = useMusicTimeStore((s) => findActiveLyricIndex(lyrics, s.currentTime));
+}> = React.memo(({ parsedLyrics, lyricsLoading, onSeek }) => {
+  const { synced, lines: lyrics } = parsedLyrics;
+  const activeLyricIdx = useMusicTimeStore((s) =>
+    findActiveLyricIndex(lyrics, s.currentTime, synced)
+  );
   const [manualScrolling, setManualScrolling] = useState(false);
   const lyricsContainerRef = useRef<HTMLDivElement | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
@@ -90,7 +94,7 @@ const NowPlayingLyricsPanel: React.FC<{
   }, []);
 
   useEffect(() => {
-    if (manualScrolling || activeLyricIdx < 0) return;
+    if (!synced || manualScrolling || activeLyricIdx < 0) return;
     const container = lyricsContainerRef.current;
     const lineEl = activeLineRef.current;
     if (!container || !lineEl) return;
@@ -100,9 +104,10 @@ const NowPlayingLyricsPanel: React.FC<{
       top: Math.max(0, targetTop),
       behavior: 'smooth',
     });
-  }, [activeLyricIdx, manualScrolling]);
+  }, [synced, activeLyricIdx, manualScrolling]);
 
   const handleManualWheel = () => {
+    if (!synced) return;
     setManualScrolling(true);
     if (manualScrollTimerRef.current) {
       window.clearTimeout(manualScrollTimerRef.current);
@@ -121,26 +126,62 @@ const NowPlayingLyricsPanel: React.FC<{
       {lyricsLoading ? (
         <div className="m-auto text-sm text-slate-400 animate-pulse">加载歌词中...</div>
       ) : lyrics.length > 0 ? (
-        <div className="py-[24vh] space-y-5">
-          {lyrics.map((line, idx) => {
-            const isActive = idx === activeLyricIdx;
-            return (
-              <button
-                key={`${line.time}-${idx}`}
-                ref={isActive ? activeLineRef : undefined}
-                type="button"
-                onClick={() => onSeek(line.time)}
-                className={`block w-full text-left transition-all duration-300 ease-out cursor-pointer rounded-xl px-3 py-1.5 hover:bg-white/[0.04] ${
-                  isActive
-                    ? 'text-2xl sm:text-3xl font-bold text-white scale-[1.02] origin-left drop-shadow-md'
-                    : 'text-lg sm:text-xl font-medium text-slate-400/65 hover:text-slate-200'
-                }`}
+        synced ? (
+          <div className="py-[24vh] space-y-5">
+            {lyrics.map((line, idx) => {
+              if (line.isInterlude || !line.text) {
+                return (
+                  <div
+                    key={`interlude-${line.time}-${idx}`}
+                    aria-hidden="true"
+                    className="px-3 py-1 text-slate-500/40 tracking-[0.4em] text-sm select-none"
+                  >
+                    ···
+                  </div>
+                );
+              }
+              const isActive = idx === activeLyricIdx;
+              return (
+                <button
+                  key={`${line.time}-${idx}`}
+                  ref={isActive ? activeLineRef : undefined}
+                  type="button"
+                  onClick={() => onSeek(line.time)}
+                  className={`block w-full text-left transition-all duration-300 ease-out cursor-pointer rounded-xl px-3 py-1.5 hover:bg-white/[0.04] ${
+                    isActive
+                      ? 'text-2xl sm:text-3xl font-bold text-white scale-[1.02] origin-left drop-shadow-md'
+                      : 'text-lg sm:text-xl font-medium text-slate-400/65 hover:text-slate-200'
+                  }`}
+                >
+                  <span className="block">{line.text}</span>
+                  {line.subText && (
+                    <span
+                      className={`block mt-1 font-normal whitespace-pre-line ${
+                        isActive ? 'text-base sm:text-lg text-slate-200/90' : 'text-sm sm:text-base text-slate-400/55'
+                      }`}
+                    >
+                      {line.subText}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="py-10 space-y-3.5">
+            <div className="px-3 pb-2 text-[11px] font-medium text-slate-400/75 uppercase tracking-wider">
+              纯文本歌词（不支持逐行滚动定位）
+            </div>
+            {lyrics.map((line, idx) => (
+              <p
+                key={`plain-${idx}`}
+                className="px-3 py-0.5 text-base sm:text-lg font-medium text-slate-200/85 leading-relaxed select-text"
               >
                 {line.text}
-              </button>
-            );
-          })}
-        </div>
+              </p>
+            ))}
+          </div>
+        )
       ) : (
         <div className="m-auto text-center space-y-3 max-w-md">
           <div className="w-14 h-14 rounded-2xl bg-white/[0.06] border border-white/[0.1] mx-auto flex items-center justify-center text-slate-400">
@@ -179,15 +220,17 @@ export const NowPlayingOverlay: React.FC = () => {
   const toggleMute = useMusicPlayerStore((s) => s.toggleMute);
   const updateTrackFavorite = useMusicPlayerStore((s) => s.updateTrackFavorite);
 
-  const [lyrics, setLyrics] = useState<LyricLine[]>([]);
+  const [parsedLyrics, setParsedLyrics] = useState<ParsedLyrics>({ synced: false, lines: [] });
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [popHeart, setPopHeart] = useState(false);
+  const isMac = typeof navigator !== 'undefined' && /macintosh|mac os x/i.test(navigator.userAgent);
 
-  // Escape 关闭沉浸播放页
+  // Escape 关闭沉浸播放页（若播放队列抽屉位于顶层，优先由队列抽屉消费 Escape）
   useEffect(() => {
     if (!isNowPlayingOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (useMusicPlayerStore.getState().isQueueOpen) return;
         setNowPlayingOpen(false);
       }
     };
@@ -195,17 +238,17 @@ export const NowPlayingOverlay: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isNowPlayingOpen, setNowPlayingOpen]);
 
-  // 加载当前歌曲 LRC 歌词
+  // 加载当前歌曲 LRC / 纯文本歌词
   useEffect(() => {
     if (!isNowPlayingOpen || !currentTrack || !sourceServer) return;
     let cancelled = false;
     setLyricsLoading(true);
     getAudioLyrics(sourceServer.url, sourceServer.userId, currentTrack.Id, sourceServer.accessToken)
-      .then((lines) => {
-        if (!cancelled) setLyrics(lines);
+      .then((res) => {
+        if (!cancelled) setParsedLyrics(res);
       })
       .catch(() => {
-        if (!cancelled) setLyrics([]);
+        if (!cancelled) setParsedLyrics({ synced: false, lines: [] });
       })
       .finally(() => {
         if (!cancelled) setLyricsLoading(false);
@@ -213,7 +256,7 @@ export const NowPlayingOverlay: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [isNowPlayingOpen, currentTrack?.Id, sourceServer?.id]);
+  }, [isNowPlayingOpen, currentTrack?.Id, sourceServer?.id, sourceServer?.url]);
 
   if (!isNowPlayingOpen || !currentTrack) return null;
 
@@ -261,22 +304,23 @@ export const NowPlayingOverlay: React.FC = () => {
       {/* 动态流光氛围背景（128px 低清采样图 + 硬件模糊） */}
       {ambientCoverUrl && (
         <div className="absolute inset-0 overflow-hidden pointer-events-none">
-          <img
+          <MusicCoverImage
             key={ambientCoverUrl}
             src={ambientCoverUrl}
             alt=""
-            aria-hidden="true"
-            decoding="async"
+            decorative
             className="w-full h-full object-cover opacity-35 blur-3xl saturate-150 scale-110 animate-ambient-drift"
           />
-          <div className="absolute inset-0 bg-gradient-to-b from-[#080B13]/60 via-[#080B13]/55 to-[#080B13]/92" />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#080B13]/60 via-[#080B13]/55 to-[#080B13]/[0.92]" />
         </div>
       )}
 
-      {/* 顶部栏 */}
+      {/* 顶部栏（macOS 左上角预留红绿灯交通灯净空） */}
       <header
         data-tauri-drag-region
-        className="relative z-10 h-16 px-6 flex items-center justify-between"
+        className={`relative z-10 h-16 flex items-center justify-between ${
+          isMac ? 'pl-20 pr-6' : 'px-6'
+        }`}
       >
         <button
           type="button"
@@ -351,13 +395,12 @@ export const NowPlayingOverlay: React.FC = () => {
                   isPlaying ? 'scale-100' : 'scale-[0.92] brightness-90'
                 }`}
               >
-                {coverUrl ? (
-                  <img src={coverUrl} alt={currentTrack.Name} className="w-full h-full object-cover" />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center text-slate-500">
-                    <Music className="w-16 h-16" />
-                  </div>
-                )}
+                <MusicCoverImage
+                  src={coverUrl}
+                  alt={currentTrack.Name}
+                  fallbackIcon="music"
+                  iconClassName="w-16 h-16"
+                />
               </div>
             ) : (
               <div className="relative w-full h-full flex items-center justify-center">
@@ -372,15 +415,16 @@ export const NowPlayingOverlay: React.FC = () => {
                 </div>
 
                 <div
-                  className="w-64 h-64 sm:w-76 sm:h-76 rounded-full p-7 bg-[radial-gradient(circle_at_center,#1b1f2a_0%,#0b0d13_55%,#171b24_57%,#090b10_100%)] border border-white/15 shadow-2xl shadow-black/80 flex items-center justify-center animate-vinyl-spin"
+                  className="w-64 h-64 sm:w-[19rem] sm:h-[19rem] rounded-full p-7 bg-[radial-gradient(circle_at_center,#1b1f2a_0%,#0b0d13_55%,#171b24_57%,#090b10_100%)] border border-white/15 shadow-2xl shadow-black/80 flex items-center justify-center animate-vinyl-spin"
                   style={{ animationPlayState: isPlaying ? 'running' : 'paused' }}
                 >
                   <div className="w-36 h-36 sm:w-44 sm:h-44 rounded-full overflow-hidden border-4 border-black/70 shadow-inner bg-[#141A29] flex items-center justify-center">
-                    {coverUrl ? (
-                      <img src={coverUrl} alt={currentTrack.Name} className="w-full h-full object-cover" />
-                    ) : (
-                      <Music className="w-10 h-10 text-slate-500" />
-                    )}
+                    <MusicCoverImage
+                      src={coverUrl}
+                      alt={currentTrack.Name}
+                      fallbackIcon="music"
+                      iconClassName="w-10 h-10"
+                    />
                   </div>
                 </div>
               </div>
@@ -498,7 +542,7 @@ export const NowPlayingOverlay: React.FC = () => {
         </div>
 
         <NowPlayingLyricsPanel
-          lyrics={lyrics}
+          parsedLyrics={parsedLyrics}
           lyricsLoading={lyricsLoading}
           onSeek={requestSeek}
         />

@@ -58,7 +58,7 @@ export const AppearanceTab: React.FC = () => {
                         desc: `自动匹配系统偏好（当前：${resolvedTheme === 'light' ? '亮色' : '暗色'}）`,
                         icon: Monitor,
                         previewBg:
-                          'bg-gradient-to-r from-[#F5F5F7] via-[#F5F5F7] 50% to-[#0A0A0C] 50%',
+                          'bg-gradient-to-r from-[#F5F5F7] via-[#F5F5F7] via-50% to-[#0A0A0C] to-50%',
                         previewCard: 'bg-white/50 border-black/15',
                         previewBar: 'bg-[#1D1D1F]',
                       },

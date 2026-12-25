@@ -26,6 +26,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   # 阶段 1：检测是否需要发版，并在最廉价高效的 Linux Runner 上单次编译前端
   build-frontend:
@@ -130,6 +133,8 @@ jobs:
             fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");
             console.log(lines.join("\n"));
           '
+          TAG_NAME="$(grep '^tag_name=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
+          node scripts/verify-version-sync.mjs --tag "$TAG_NAME"
 
       - name: Setup pnpm
         if: steps.meta.outputs.should_release == 'true'
@@ -149,6 +154,10 @@ jobs:
       - name: Build Frontend
         if: steps.meta.outputs.should_release == 'true'
         run: pnpm build
+
+      - name: Run Unit Tests
+        if: steps.meta.outputs.should_release == 'true'
+        run: pnpm test
 
       - name: Upload Prebuilt Frontend Dist
         if: steps.meta.outputs.should_release == 'true'
@@ -179,7 +188,6 @@ jobs:
             const tagName = process.env.TAG_NAME || "";
             const releaseName = process.env.RELEASE_NAME || tagName;
             const isPrerelease = process.env.IS_PRERELEASE === "true";
-            const isDraft = process.env.RELEASE_DRAFT === "true";
             const targetSha = process.env.TARGET_SHA || "main";
 
             function ghJson(args, inputObj) {
@@ -213,21 +221,8 @@ jobs:
             }
 
             if (!release) {
-              try {
-                ghJson(["api", `repos/${repo}/git/ref/tags/${encodeURIComponent(tagName)}`]);
-                console.log(`Git tag ${tagName} already exists.`);
-              } catch {
-                try {
-                  ghJson(
-                    ["api", `repos/${repo}/git/refs`, "--method", "POST", "--input", "-"],
-                    { ref: `refs/tags/${tagName}`, sha: targetSha }
-                  );
-                  console.log(`Created git tag ${tagName} at ${targetSha}.`);
-                } catch (err) {
-                  console.warn(`Tag ref creation notice: ${err.message || err}`);
-                }
-              }
-
+              // 新建 Release 始终以 draft: true 启动，避免多端编译完成前暴露空 /releases/latest 404 或残留不可变 Tag；
+              // 待 4 端编译及签名校验全部通过后，由 finalize-release 统一发布 (--draft=false)。
               release = ghJson(
                 ["api", `repos/${repo}/releases`, "--method", "POST", "--input", "-"],
                 {
@@ -235,11 +230,11 @@ jobs:
                   target_commitish: targetSha,
                   name: releaseName,
                   body: `正在构建并上传 ${tagName} 全平台安装包，完成后将自动同步更新日志。`,
-                  draft: isDraft,
+                  draft: true,
                   prerelease: isPrerelease,
                 }
               );
-              console.log(`Created release for ${tagName}: id=${release.id}`);
+              console.log(`Created draft release for ${tagName}: id=${release.id}`);
             }
 
             if (!release || !release.id) {
@@ -342,7 +337,7 @@ jobs:
   release-tauri:
     name: Build (${{ matrix.name_suffix }})
     needs: [build-frontend, prepare-macos-x64-mpv]
-    if: always() && needs.build-frontend.outputs.should_release == 'true' && (needs.prepare-macos-x64-mpv.result == 'success' || needs.prepare-macos-x64-mpv.result == 'skipped')
+    if: always() && !cancelled() && needs.build-frontend.result == 'success' && needs.build-frontend.outputs.should_release == 'true' && (needs.prepare-macos-x64-mpv.result == 'success' || needs.prepare-macos-x64-mpv.result == 'skipped')
     permissions:
       contents: write
     strategy:
@@ -754,9 +749,88 @@ jobs:
           releaseName: ${{ needs.build-frontend.outputs.release_name }}
           includeUpdaterJson: false
           assetNamePattern: ${{ matrix.asset_name_pattern }}
-          releaseDraft: ${{ needs.build-frontend.outputs.release_draft }}
+          releaseDraft: true
           prerelease: ${{ needs.build-frontend.outputs.is_prerelease }}
           args: ${{ matrix.args }}
+
+      - name: Inject Relative libmpv Symlink & Repack macOS Bundles
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.build-frontend.outputs.tag_name }}
+          RUST_TARGET: ${{ matrix.rust_targets }}
+          MPV_ARCH: ${{ matrix.mpv_arch }}
+        run: |
+          set -euo pipefail
+          APP_BUNDLE="src-tauri/target/${RUST_TARGET}/release/bundle/macos/Nocta.app"
+          if [ ! -d "$APP_BUNDLE" ]; then
+            echo "::error::macOS app bundle not found at $APP_BUNDLE"
+            exit 1
+          fi
+
+          if [ ! -f "$APP_BUNDLE/Contents/Resources/lib/libmpv.2.dylib" ]; then
+            echo "::error::libmpv.2.dylib not found inside $APP_BUNDLE/Contents/Resources/lib"
+            exit 1
+          fi
+
+          # 在 .app 内部写入相对软链，使只读 DMG 挂载运行时无需向 $HOME/lib 写软链即可由 libmpv-wrapper 定位 libmpv
+          ln -sfn "../Resources/lib/libmpv.2.dylib" "$APP_BUNDLE/Contents/MacOS/libmpv.dylib"
+          if [ ! -L "$APP_BUNDLE/Contents/MacOS/libmpv.dylib" ] || [ ! -f "$APP_BUNDLE/Contents/MacOS/libmpv.dylib" ]; then
+            echo "::error::Failed to verify relative symlink $APP_BUNDLE/Contents/MacOS/libmpv.dylib"
+            exit 1
+          fi
+          ls -la "$APP_BUNDLE/Contents/MacOS/libmpv.dylib"
+
+          # 写入新软链后必须重新 ad-hoc 签名并严格校验，避免破坏 tauri-action 封存的 _CodeSignature 导致 Apple Silicon/Gatekeeper 报已损坏
+          codesign --force --sign - "$APP_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+
+          ARCH_SUFFIX="aarch64"
+          if [ "$MPV_ARCH" = "x86_64" ]; then
+            ARCH_SUFFIX="x64"
+          fi
+
+          ASSETS_LIST="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')"
+          DMG_NAME="$(printf '%s\n' "$ASSETS_LIST" | grep -E "_macos_${ARCH_SUFFIX}\.dmg$" | head -n 1 || true)"
+          TAR_NAME="$(printf '%s\n' "$ASSETS_LIST" | grep -E "_macos_${ARCH_SUFFIX}\.app\.tar\.gz$" | head -n 1 || true)"
+          if [ -z "$DMG_NAME" ]; then
+            echo "::error::Expected macOS DMG asset (_macos_${ARCH_SUFFIX}.dmg) not found on release $TAG_NAME"
+            exit 1
+          fi
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -z "$TAR_NAME" ]; then
+            echo "::error::Expected macOS updater archive (_macos_${ARCH_SUFFIX}.app.tar.gz) not found on release $TAG_NAME"
+            exit 1
+          fi
+
+          REPACK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$REPACK_DIR"' EXIT
+
+          if [ -n "$DMG_NAME" ]; then
+            DMG_STAGE="$REPACK_DIR/dmg-stage"
+            mkdir -p "$DMG_STAGE"
+            ditto "$APP_BUNDLE" "$DMG_STAGE/Nocta.app"
+            ln -s /Applications "$DMG_STAGE/Applications"
+            hdiutil create -volname "Nocta" -srcfolder "$DMG_STAGE" -ov -format UDZO "$REPACK_DIR/$DMG_NAME"
+            gh release upload "$TAG_NAME" "$REPACK_DIR/$DMG_NAME" --clobber
+            echo "Re-uploaded macOS DMG with relative libmpv symlink: $DMG_NAME"
+          fi
+
+          if [ -n "$TAR_NAME" ]; then
+            COPYFILE_DISABLE=1 tar -czf "$REPACK_DIR/$TAR_NAME" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+            gh release upload "$TAG_NAME" "$REPACK_DIR/$TAR_NAME" --clobber
+            echo "Re-uploaded macOS updater archive with relative libmpv symlink: $TAR_NAME"
+
+            if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              cargo tauri signer sign "$REPACK_DIR/$TAR_NAME"
+              if [ ! -s "$REPACK_DIR/${TAR_NAME}.sig" ]; then
+                echo "::error::Failed to generate signature for repacked $TAR_NAME"
+                exit 1
+              fi
+              gh release upload "$TAG_NAME" "$REPACK_DIR/${TAR_NAME}.sig" --clobber
+              echo "Re-uploaded macOS updater signature: ${TAR_NAME}.sig"
+            fi
+          fi
 
       - name: Save cargo-xwin Windows SDK Cache
         if: matrix.use_xwin == true && github.ref == 'refs/heads/main' && steps.xwin-cache.outputs.cache-hit != 'true'
@@ -794,16 +868,18 @@ jobs:
       - name: Sync Release Notes, Cleanup Legacy Assets & Publish Updater Manifests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           TAG_NAME: ${{ needs.build-frontend.outputs.tag_name }}
           IS_PRERELEASE: ${{ needs.build-frontend.outputs.is_prerelease }}
           RELEASE_DRAFT: ${{ needs.build-frontend.outputs.release_draft }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
 
           # 1. 自动生成中文化更新日志（优先读取 CHANGELOG.md，回退解析 git log 分类提交）
           node scripts/generate-release-notes.mjs \
             --tag "$TAG_NAME" \
-            --repo "${{ github.repository }}" \
+            --repo "${GITHUB_REPOSITORY}" \
             --changelog CHANGELOG.md \
             --template .github/release-template.md \
             --out-release release_notes.md \
@@ -812,18 +888,49 @@ jobs:
           # 2. 强制覆盖更新已有的 Release 正文与标题 (避免因 Release 已存在而漏更)
           gh release edit "$TAG_NAME" -F release_notes.md --title "Nocta · 诺塔 $TAG_NAME"
 
-          # 4. 自动清理旧格式遗留资产文件 (保留跨端安装包、.sig 签名、.tar.gz 与 latest.json)
+          # 3. 自动清理旧格式遗留资产文件 (保留跨端安装包、.sig 签名、.tar.gz 与 latest.json)
           OLD_ASSETS=$(gh release view "$TAG_NAME" --json assets --jq '.assets[] | select(.name | test("(windows|macos|linux|^latest\\.json$|\\.sig$|\\.tar\\.gz$)") | not) | .name' 2>/dev/null || true)
-          for asset in $OLD_ASSETS; do
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
             echo "Deleting legacy unbranded asset: $asset"
             gh release delete-asset "$TAG_NAME" "$asset" -y || true
-          done
+          done <<< "$OLD_ASSETS"
 
-          # 5. 汇总 4 端 .sig 签名并生成无并发竞态的统一 latest.json
+          # 4. 汇总 4 端 .sig 签名并生成无并发竞态的统一 latest.json
           SIG_DIR=$(mktemp -d)
           ASSETS_JSON=$(mktemp)
+          trap 'rm -rf "$SIG_DIR" "$ASSETS_JSON"' EXIT
+
           gh release view "$TAG_NAME" --json assets > "$ASSETS_JSON"
-          gh release download "$TAG_NAME" -p "*.sig" -D "$SIG_DIR" || true
+          if [ "$HAS_SIGNING_KEY" = "true" ]; then
+            gh release download "$TAG_NAME" -p "*.sig" -D "$SIG_DIR"
+          else
+            gh release download "$TAG_NAME" -p "*.sig" -D "$SIG_DIR" || true
+          fi
+
+          # 草稿 Release 的资产 URL 含有临时的 untagged-<hash> 路径；正式发布前将其规范化为永久 Tag 下载地址，
+          # 这样在 --draft=false 公开瞬间 latest.json 即已就绪且零 404 窗口。
+          if [ "$RELEASE_DRAFT" != "true" ]; then
+            node -e '
+              const fs = require("fs");
+              const assetsPath = process.argv[1];
+              const tagName = process.argv[2];
+              const data = JSON.parse(fs.readFileSync(assetsPath, "utf8"));
+              const encodedTag = encodeURIComponent(tagName);
+              const list = Array.isArray(data) ? data : data.assets || [];
+              for (const asset of list) {
+                for (const key of ["browser_download_url", "url"]) {
+                  if (typeof asset[key] === "string") {
+                    asset[key] = asset[key].replace(
+                      /\/releases\/download\/untagged-[^/]+\//,
+                      `/releases/download/${encodedTag}/`
+                    );
+                  }
+                }
+              }
+              fs.writeFileSync(assetsPath, JSON.stringify(data, null, 2) + "\n", "utf8");
+            ' "$ASSETS_JSON" "$TAG_NAME"
+          fi
 
           node scripts/generate-updater-manifest.mjs \
             --assets-json "$ASSETS_JSON" \
@@ -832,19 +939,46 @@ jobs:
             --notes-file updater_notes.md \
             --output latest.json
 
+          # 5. 若启用了签名密钥，强制校验全部 6 个目标平台键完整存在，缺任一平台则拒绝发布并保持 Draft
+          node -e '
+            const fs = require("fs");
+            const manifest = JSON.parse(fs.readFileSync("latest.json", "utf8"));
+            const platforms = manifest.platforms || {};
+            const presentKeys = Object.keys(platforms);
+            const expectedKeys = [
+              "windows-x86_64",
+              "windows-x86_64-nsis",
+              "darwin-aarch64",
+              "darwin-x86_64",
+              "linux-x86_64",
+              "linux-x86_64-deb",
+            ];
+            if (process.env.HAS_SIGNING_KEY === "true") {
+              const missing = expectedKeys.filter((k) => !platforms[k] || !platforms[k].signature || !platforms[k].url);
+              if (missing.length > 0) {
+                console.error(`::error::Updater manifest is missing signed platform keys: ${missing.join(", ")} (found: ${presentKeys.join(", ") || "none"}). Refusing to publish release.`);
+                process.exit(1);
+              }
+              console.log(`Verified all ${expectedKeys.length} signed updater platform keys.`);
+            }
+          '
+
           PLATFORM_COUNT=$(node -e "const m = JSON.parse(require('fs').readFileSync('latest.json', 'utf8')); console.log(Object.keys(m.platforms || {}).length);")
-          if [ "$PLATFORM_COUNT" -eq 0 ]; then
+          if [ "$PLATFORM_COUNT" -gt 0 ]; then
+            gh release upload "$TAG_NAME" latest.json --clobber
+          else
             echo "::warning::No signed updater platforms found in release assets (ensure TAURI_SIGNING_PRIVATE_KEY secret is configured). Skipping updater manifest upload."
-            rm -rf "$SIG_DIR" "$ASSETS_JSON"
-            exit 0
           fi
 
-          gh release upload "$TAG_NAME" latest.json --clobber
-
-          # 6. 非草稿发布时同步推送至独立 updater-manifests 孤儿分支，支持 pre-release 无 API 限流检查更新
+          # 6. 所有平台构建与签名清单验证就绪后，非草稿发布统一将 Draft Release 转为正式发布
           if [ "$RELEASE_DRAFT" != "true" ]; then
+            gh release edit "$TAG_NAME" --draft=false
+          fi
+
+          # 7. 非草稿发布且含有效签名清单时，同步推送至独立 updater-manifests 孤儿分支（附 SemVer 防降级保护）
+          if [ "$RELEASE_DRAFT" != "true" ] && [ "$PLATFORM_COUNT" -gt 0 ]; then
             MANIFEST_REPO=$(mktemp -d)
-            REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+            REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
             if git clone --depth 1 --branch updater-manifests "$REPO_URL" "$MANIFEST_REPO" 2>/dev/null; then
               pushd "$MANIFEST_REPO" >/dev/null
             else
@@ -857,13 +991,80 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            cp "${GITHUB_WORKSPACE}/latest.json" prerelease.json
-            git add prerelease.json
+            node -e '
+              const fs = require("fs");
+              const incomingPath = process.argv[1];
+              const isPrerelease = process.env.IS_PRERELEASE === "true";
 
-            if [ "$IS_PRERELEASE" != "true" ]; then
-              cp "${GITHUB_WORKSPACE}/latest.json" stable.json
-              git add stable.json
-            fi
+              function parseSemver(raw) {
+                const cleaned = String(raw || "").trim().replace(/^v/i, "").split("+")[0];
+                const [core, ...preParts] = cleaned.split("-");
+                const [major = 0, minor = 0, patch = 0] = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
+                const pre = preParts.length > 0 ? preParts.join("-").split(".") : [];
+                return { major, minor, patch, pre };
+              }
+
+              function compareSemver(aRaw, bRaw) {
+                const a = parseSemver(aRaw);
+                const b = parseSemver(bRaw);
+                for (const key of ["major", "minor", "patch"]) {
+                  if (a[key] !== b[key]) return a[key] > b[key] ? 1 : -1;
+                }
+                if (a.pre.length === 0 && b.pre.length === 0) return 0;
+                if (a.pre.length === 0) return 1;
+                if (b.pre.length === 0) return -1;
+                const len = Math.max(a.pre.length, b.pre.length);
+                for (let i = 0; i < len; i++) {
+                  const ai = a.pre[i];
+                  const bi = b.pre[i];
+                  if (ai === undefined) return -1;
+                  if (bi === undefined) return 1;
+                  const aNum = /^\d+$/.test(ai);
+                  const bNum = /^\d+$/.test(bi);
+                  if (aNum && bNum) {
+                    const diff = Number(ai) - Number(bi);
+                    if (diff !== 0) return diff > 0 ? 1 : -1;
+                  } else if (aNum !== bNum) {
+                    return aNum ? -1 : 1;
+                  } else if (ai !== bi) {
+                    return ai > bi ? 1 : -1;
+                  }
+                }
+                return 0;
+              }
+
+              function shouldUpdateManifest(targetFile, incomingVer) {
+                if (!fs.existsSync(targetFile)) return true;
+                try {
+                  const existing = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+                  if (!existing || !existing.version) return true;
+                  const cmp = compareSemver(incomingVer, existing.version);
+                  if (cmp < 0) {
+                    console.log(`Skipping ${targetFile} update: incoming ${incomingVer} < existing ${existing.version}`);
+                    return false;
+                  }
+                } catch (err) {
+                  console.warn(`Failed to parse existing ${targetFile}, overwriting: ${err.message || err}`);
+                }
+                return true;
+              }
+
+              const incoming = JSON.parse(fs.readFileSync(incomingPath, "utf8"));
+              const incomingVer = incoming.version;
+
+              if (shouldUpdateManifest("prerelease.json", incomingVer)) {
+                fs.copyFileSync(incomingPath, "prerelease.json");
+                console.log(`Updated prerelease.json -> ${incomingVer}`);
+              }
+
+              if (!isPrerelease && shouldUpdateManifest("stable.json", incomingVer)) {
+                fs.copyFileSync(incomingPath, "stable.json");
+                console.log(`Updated stable.json -> ${incomingVer}`);
+              }
+            ' "${GITHUB_WORKSPACE}/latest.json"
+
+            if [ -f prerelease.json ]; then git add prerelease.json; fi
+            if [ -f stable.json ]; then git add stable.json; fi
 
             if ! git diff --cached --quiet; then
               git commit -m "chore(updater): publish manifest for $TAG_NAME"
@@ -874,5 +1075,3 @@ jobs:
             popd >/dev/null
             rm -rf "$MANIFEST_REPO"
           fi
-
-          rm -rf "$SIG_DIR" "$ASSETS_JSON"

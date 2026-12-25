@@ -391,7 +391,16 @@ function backupLinesStructurallyEqual(
 }
 
 function proxyConfigEqual(a?: ProxyConfig, b?: ProxyConfig): boolean {
-  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    (a.type || 'system') === (b.type || 'system') &&
+    (a.serverUrl || '') === (b.serverUrl || '') &&
+    (a.server || '') === (b.server || '') &&
+    (a.port ?? null) === (b.port ?? null) &&
+    (a.username || '') === (b.username || '') &&
+    (a.password || '') === (b.password || '')
+  );
 }
 
 export const useAuthStore = create<AuthState>((set, get) => {
@@ -480,11 +489,10 @@ export const useAuthStore = create<AuthState>((set, get) => {
             Boolean(prev.directLibrary) !== Boolean(baseReconciled.directLibrary) ||
             Boolean(prev.directPlayback) !== Boolean(baseReconciled.directPlayback);
           const linesChanged =
-            (!prev && (baseReconciled.backupLines?.length || 0) > 0) ||
-            (Boolean(prev) && !backupLinesStructurallyEqual(prev?.backupLines, baseReconciled.backupLines));
+            !prev || !backupLinesStructurallyEqual(prev.backupLines, baseReconciled.backupLines);
           const activeLineChanged =
-            Boolean(prev) &&
-            (prev?.activeLineId || PRIMARY_LINE_ID) !==
+            !prev ||
+            (prev.activeLineId || PRIMARY_LINE_ID) !==
               (baseReconciled.activeLineId || PRIMARY_LINE_ID);
 
           reconciled = {
@@ -693,9 +701,16 @@ export const useAuthStore = create<AuthState>((set, get) => {
         };
       });
       if (removedTarget) {
+        const entityMaxTs = Math.max(
+          removedTarget.credentialsUpdatedAt || 0,
+          removedTarget.configUpdatedAt || 0,
+          removedTarget.linesUpdatedAt || 0,
+          removedTarget.activeLineUpdatedAt || 0
+        );
         recordDeletedTombstone('servers', {
           id: removedTarget.id,
           key: getEmbyServerSemanticKey(removedTarget),
+          minTimestamp: entityMaxTs > 0 ? entityMaxTs + 1 : undefined,
         });
         notifyLocalConfigMutated('emby_server_remove');
       }
@@ -900,6 +915,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     updateGlobalProxyConfig: (config) => {
+      if (proxyConfigEqual(get().globalProxyConfig, config)) {
+        return;
+      }
       set({ globalProxyConfig: config });
       try {
         writeStorageRaw(GLOBAL_PROXY_KEY, JSON.stringify(config));
@@ -1008,16 +1026,29 @@ export const useAuthStore = create<AuthState>((set, get) => {
   );
 }
 
-// 全局注册活动代理配置解析器，供 httpClient 按目标服务器及线路 URL 匹配媒体库代理策略
+// 全局注册活动代理配置解析器，供 httpClient 按目标服务器及线路 URL 匹配媒体库代理策略（透传 forceProxy）
 registerProxyGetter((targetUrl?: string) => {
   const state = useAuthStore.getState();
   if (targetUrl) {
     const matched = findMatchingServerLineByUrl(state.servers, state.currentServerId, targetUrl);
     if (matched) {
-      return (
-        getServerLibraryProxyConfig(matched.server, matched.line.proxyMode, state.globalProxyConfig) ||
-        state.globalProxyConfig
+      const resolved = resolveLineProxyPolicy(
+        matched.line.proxyMode,
+        matched.server,
+        state.globalProxyConfig,
+        'library'
       );
+      if (resolved.forceProxy) {
+        return { proxyConfig: resolved.proxyConfig, forceProxy: true };
+      }
+      if (
+        matched.line.proxyMode === 'follow' &&
+        !matched.server.directLibrary &&
+        !matched.server.proxyConfig
+      ) {
+        return state.globalProxyConfig;
+      }
+      return resolved.proxyConfig;
     }
   }
   return state.globalProxyConfig;
@@ -1026,14 +1057,40 @@ registerProxyGetter((targetUrl?: string) => {
 // 全局注册纯全局代理配置解析器（供 WebDAV 等不隶属特定 Emby 服务器的同步服务使用）
 registerGlobalProxyGetter(() => useAuthStore.getState().globalProxyConfig);
 
-// 全局注册视频播放代理策略解析器（结合当前激活线路的连接方式与服务器设置）
-registerPlaybackProxyGetter(() => {
+// 全局注册视频播放代理策略解析器（支持按 serverId 或线路 URL 精确解析，缺省回退当前活跃服务器）
+registerPlaybackProxyGetter((serverIdOrUrl?: string) => {
   const state = useAuthStore.getState();
-  const current = state.getCurrentServer();
-  if (!current) {
+  let targetServer: SavedServer | null = null;
+  let matchedLine: ResolvedServerLine | undefined;
+
+  if (serverIdOrUrl) {
+    const byId = state.servers.find((s) => s.id === serverIdOrUrl);
+    if (byId) {
+      targetServer = byId;
+    } else {
+      const matched = findMatchingServerLineByUrl(
+        state.servers,
+        state.currentServerId,
+        serverIdOrUrl
+      );
+      if (matched) {
+        targetServer = matched.server;
+        matchedLine = matched.line;
+      }
+    }
+  }
+
+  if (!targetServer) {
+    targetServer = state.getCurrentServer();
+  }
+  if (!targetServer) {
     return { directPlayback: false };
   }
-  const resolved = resolveServerPlaybackProxyOptions(current, state.globalProxyConfig);
+
+  const serverForPolicy = matchedLine
+    ? { ...targetServer, activeLineId: matchedLine.id, url: matchedLine.url }
+    : targetServer;
+  const resolved = resolveServerPlaybackProxyOptions(serverForPolicy, state.globalProxyConfig);
   return {
     directPlayback: resolved.directPlayback,
     forceProxy: resolved.forceProxy,

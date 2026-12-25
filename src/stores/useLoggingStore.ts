@@ -5,6 +5,7 @@ import { create } from 'zustand';
 import { loggingCommands, LoggingStatusDto } from '../bridge/tauriCommands';
 import { readStorageJson, writeStorageJson } from '../utils/storageAdapter';
 import { LogLevel, normalizeLogLevel } from '../utils/loggerUtils';
+import { isOsdOverlayWindow } from '../services/configSyncMeta';
 import {
   configureLoggerRuntime,
   flushFrontendLogs,
@@ -31,7 +32,9 @@ function persistLocalLoggingConfig(enabled: boolean, level: LogLevel): void {
 }
 
 const initialConfig = readInitialLoggingConfig();
-configureLoggerRuntime(initialConfig.enabled, initialConfig.level);
+if (!isOsdOverlayWindow()) {
+  configureLoggerRuntime(initialConfig.enabled, initialConfig.level);
+}
 
 // stateSeq 仅用于丢弃过期后端响应；独立在途计数确保交叉操作时 UI 按钮绝不永久卡死
 let stateSeq = 0;
@@ -68,8 +71,10 @@ function applyBackendStatus(
   set: (partial: Partial<LoggingState>) => void
 ): void {
   const normalizedLevel = normalizeLogLevel(status.level);
-  configureLoggerRuntime(status.enabled, normalizedLevel);
-  persistLocalLoggingConfig(status.enabled, normalizedLevel);
+  if (!isOsdOverlayWindow()) {
+    configureLoggerRuntime(status.enabled, normalizedLevel);
+    persistLocalLoggingConfig(status.enabled, normalizedLevel);
+  }
   set({
     enabled: status.enabled,
     level: normalizedLevel,
@@ -98,6 +103,7 @@ export const useLoggingStore = create<LoggingState>((set, get) => ({
   error: null,
 
   init: async () => {
+    if (isOsdOverlayWindow()) return;
     installGlobalLogCapture();
     if (get().initialized) return;
     const seq = ++stateSeq;

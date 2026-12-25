@@ -16,15 +16,20 @@ export type ConfigSectionTimestamps = Partial<Record<ConfigSectionKey, number>>;
 export type ConfigMapName =
   | 'videoLayouts'
   | 'itemOffsets'
+  | 'seriesOffsets'
   | 'danmakuBindings'
+  | 'seriesDanmakuBindings'
   | 'skipSegments'
   | 'watchHistory';
 
 export interface ConfigMapEntryTimestamps {
   videoLayouts?: Record<string, number>;
   itemOffsets?: Record<string, number>;
+  seriesOffsets?: Record<string, number>;
   /** 解绑弹幕（unbindDanmaku）的删除时间戳，防止多端合并复活 */
   danmakuBindings?: Record<string, number>;
+  /** 剧集级弹幕绑定的删除时间戳，防止多端合并复活 */
+  seriesDanmakuBindings?: Record<string, number>;
   /** 清空片头片尾（clearSkipSegment）的删除时间戳，防止多端合并复活 */
   skipSegments?: Record<string, number>;
   /** 删除本地观影账本记录的删除时间戳，防止多端 WebDAV 合并复活 */
@@ -57,7 +62,9 @@ export const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const ALL_MAP_NAMES: ConfigMapName[] = [
   'videoLayouts',
   'itemOffsets',
+  'seriesOffsets',
   'danmakuBindings',
+  'seriesDanmakuBindings',
   'skipSegments',
   'watchHistory',
 ];
@@ -151,7 +158,10 @@ export function sanitizeMapEntryTimestamps(
     const source = raw[mapName];
     if (!source || typeof source !== 'object') continue;
     const isDeleteOnlyMap =
-      mapName === 'danmakuBindings' || mapName === 'skipSegments' || mapName === 'watchHistory';
+      mapName === 'danmakuBindings' ||
+      mapName === 'seriesDanmakuBindings' ||
+      mapName === 'skipSegments' ||
+      mapName === 'watchHistory';
     const cleanMap: Record<string, number> = {};
     for (const [entryKey, tsRaw] of Object.entries(source)) {
       const ts = sanitizeTimestamp(tsRaw);
@@ -275,13 +285,18 @@ export function touchConfigSection(section: ConfigSectionKey, ts: number = Date.
 export function touchConfigMapEntry(
   mapName: ConfigMapName,
   entryKey: string,
-  ts: number = Date.now()
+  ts: number = Date.now(),
+  minTimestamp?: number
 ): number {
   if (!entryKey || isApplyingSyncedConfig() || isOsdOverlayWindow()) {
     return cachedMapEntryTs[mapName]?.[entryKey] || 0;
   }
   const prevMap = cachedMapEntryTs[mapName] || {};
-  const nextTs = Math.max(ts, (prevMap[entryKey] || 0) + 1);
+  const floor =
+    typeof minTimestamp === 'number' && Number.isFinite(minTimestamp) && minTimestamp > 0
+      ? Math.floor(minTimestamp)
+      : 0;
+  const nextTs = Math.max(ts, (prevMap[entryKey] || 0) + 1, floor);
   cachedMapEntryTs = {
     ...cachedMapEntryTs,
     [mapName]: {
@@ -310,16 +325,32 @@ export function clearConfigMapEntry(mapName: ConfigMapName, entryKey: string): v
 
 export function recordDeletedTombstone(
   kind: TombstoneKind,
-  entry: { id?: string; key?: string; deletedAt?: number }
+  entry: { id?: string; key?: string; deletedAt?: number; minTimestamp?: number }
 ): void {
   if (isApplyingSyncedConfig() || isOsdOverlayWindow()) return;
   const id = (entry.id || '').trim();
   const key = (entry.key || '').trim().toLowerCase();
   if (!id && !key) return;
 
-  const now = entry.deletedAt || Date.now();
   const prevList = cachedTombstones[kind] || [];
-  const nextList = sanitizeTombstoneList([...prevList, { id, key, deletedAt: now }], now);
+  let prevMax = 0;
+  for (const item of prevList) {
+    if ((id && item.id === id) || (key && item.key === key)) {
+      if (item.deletedAt > prevMax) prevMax = item.deletedAt;
+    }
+  }
+  const floor =
+    typeof entry.minTimestamp === 'number' &&
+    Number.isFinite(entry.minTimestamp) &&
+    entry.minTimestamp > 0
+      ? Math.floor(entry.minTimestamp)
+      : 0;
+  const baseNow = entry.deletedAt || Date.now();
+  const deletedAt = Math.max(baseNow, prevMax + 1, floor);
+  const nextList = sanitizeTombstoneList(
+    [...prevList, { id, key, deletedAt }],
+    Date.now()
+  );
 
   cachedTombstones = {
     ...cachedTombstones,

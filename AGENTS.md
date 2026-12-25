@@ -22,9 +22,7 @@
 
 ### 3. 构建与测试验证
 - **纯文档修改**：核对内容、链接有效性与 `git diff` 即可，免跑 `pnpm build`。
-- **前端代码变更**：提交前必须运行 `pnpm build`（`tsc && vite build`）确保零错误，并运行受影响模块的自动化单测：
-  - 配置同步合并：`pnpm exec tsx --test scripts/test-config-merge.ts`
-  - 其余模块单测：`node --test scripts/<target>.test.mjs`（涵盖弹幕策略/健康度、域名收集、播放守卫、跳过片头片尾、字幕样式、页面缓存、亮色桥接、更新清单与发布说明）
+- **前端代码变更**：提交前必须运行 `pnpm build`（`tsc && vite build`）、`pnpm exec tsc --noEmit -p tsconfig.test.json`、`node scripts/verify-version-sync.mjs` 与 `pnpm test`（统一经 `pnpm exec tsx --test scripts/test-*.ts scripts/*.test.mjs` 运行全套配置同步、WebDAV、Emby 直链/线路、日志、弹幕、播放器状态与亮色桥接等自动化单测）确保零错误。
 - **Rust 后端变更**：本地/环境可用时运行 `cargo check --manifest-path src-tauri/Cargo.toml` 及相关 `cargo test`。
 
 ### 4. 按风险分级交付工作流与 Git 纪律
@@ -35,6 +33,7 @@
 - **🟢 轻量改动（直推 `main`，免 PR / 免子代理）**：纯文档、文案/样式微调或约 ≤ 50 行低风险单点小修（不涉及核心状态/持久化/并发），完成对应验证并自检 `git diff` 后直接提交推送。
 - **🟡 常规改动（PR + 主代理自查，子代理按需）**：普通 UI 功能、单页交互优化、非核心 Bug 修复，切特性分支提 PR（`gh pr create`），构建与测试通过并自查 diff 后 Squash 合并删分支；用户要求或存在疑点时再启用子代理审查。
 - **🔴 核心/高危改动（PR + 独立子代理 Review）**：涉及配置同步合并、认证凭据、`libmpv` FFI/缓冲/预加载/MKV 切片、macOS OSD 浮层、Rust 代理/中转/测速、CI 发版流水线或跨模块大重构时，须通过特性分支提 PR 并启用只读 Code Reviewer 子代理**重点审查 `git diff` 与关键调用点**；检出 Blocker / Major 修复并针对性复核通过后 Squash 合并删分支。
+- **Code Review 务实原则**：审查与评估 Code Review 意见须结合项目实际情况与投入产出比，**禁止吹毛求疵、小题大做或机械照搬**；对脱离实际场景、过度设计或与现有权衡相悖的不合理修复建议，可直接说明理由予以否决。
 - **小版本发布**：按需集中发版，在 `main` 上同步更新 [`package.json`](package.json)、[`src-tauri/Cargo.toml`](src-tauri/Cargo.toml)、[`src-tauri/Cargo.lock`](src-tauri/Cargo.lock) 与 [`CHANGELOG.md`](CHANGELOG.md)，运行 `pnpm build` 零错误后提交 `release: v<version>` 并推送 `main` 触发自动发版流水线。
 
 ### 5. 文档治理原则
@@ -158,18 +157,21 @@
 
 ### 8. CI/CD 发版、缓存与自动更新 ([`release.yml`](.github/workflows/release.yml) / [`ci.yml`](.github/workflows/ci.yml) / [`useUpdaterStore.ts`](src/stores/useUpdaterStore.ts))
 - **单一版本源与 `main` 发版**：
-  - [`tauri.conf.json`](src-tauri/tauri.conf.json) 用 `"version": "../package.json"`，前端注入 `__APP_VERSION__`；发版同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 [`CHANGELOG.md`](CHANGELOG.md)。
-  - `release.yml` 仅监听 `push: branches: [main]` 与 `workflow_dispatch`（禁设 `push.tags`），由 `build-frontend` 检查远端 `v<version>` Tag 决定 `should_release`；`ci.yml` 仅手动触发。
-  - 仅 `github.ref == 'refs/heads/main'` 写缓存（`save-if`），禁 `sccache` + `rust-cache` 叠加超 10 GB 配额；保留 `[profile.release]`（`opt-level = 2`、`codegen-units = 16`、`lto = false`、`strip = "symbols"`）与 `ubuntu22-tauri2-v2` APT 缓存。
+  - [`tauri.conf.json`](src-tauri/tauri.conf.json) 用 `"version": "../package.json"`，前端注入 `__APP_VERSION__`；发版同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 [`CHANGELOG.md`](CHANGELOG.md)，并由 [`scripts/verify-version-sync.mjs`](scripts/verify-version-sync.mjs) 在 `ci.yml` 与 `release.yml` 强制校验版本与 Tag 一致性。
+  - `release.yml` 仅监听 `push: branches: [main]` 与 `workflow_dispatch`（禁设 `push.tags`），由 `build-frontend` 检查远端 `v<version>` Tag 决定 `should_release` 并先执行 `pnpm build` 与 `pnpm test`；`ci.yml` 监听 `push: [main]`、`pull_request` 与手动触发（含 `verify-version-sync`、`tsc --noEmit -p tsconfig.test.json`、`pnpm test` 及 `macos-latest` 上的 `x86_64-apple-darwin` `cargo check`）。
+  - 仅 `github.ref == 'refs/heads/main'` 写缓存（`save-if`），禁 `sccache` + `rust-cache` 叠加超 10 GB 配额；保留 `[profile.release]`（`opt-level = 3`、`codegen-units = 1`、`lto = "thin"`、`strip = "symbols"`）与 `ubuntu22-tauri2-v2` APT 缓存。
 - **多端编译避坑**：
-  - `build-frontend` 单次编前端并预创建 `release_id`（防 4 端并发 422）；矩阵用 [`tauri.ci.conf.json`](src-tauri/tauri.ci.conf.json) 与预编译 `cargo-tauri`。
-  - Windows NSIS 在 `ubuntu-24.04` 用 `cargo-xwin`（**切勿调用 `llvm-rc --version`**）；macOS Intel 在 `macos-15` 交叉编译，仅 `mpv-bundle` 失效时拉起 `prepare-macos-x64-mpv`（**切勿 `rm -f src-tauri/lib/libmpv*.dylib`** 误删 wrapper），改打包脚本须同步递增 `mpv_cache_version` 与 `MACOS_X64_MPV_KEY`；`finalize-release` 须显式写 `if: always() && ...` 防上游 `skipped` 误跳过。
+  - `build-frontend` 单次编前端并以 `draft: true` 预创建 `release_id`（防 4 端并发 422、避免未完成前暴露 `/releases/latest` 404 及残留不可变 Tag）；矩阵用 [`tauri.ci.conf.json`](src-tauri/tauri.ci.conf.json) 与预编译 `cargo-tauri`。
+  - Windows NSIS 在 `ubuntu-24.04` 用 `cargo-xwin`（**切勿调用 `llvm-rc --version`**）；macOS Intel 在 `macos-15` 交叉编译，仅 `mpv-bundle` 失效时拉起 `prepare-macos-x64-mpv`（**切勿 `rm -f src-tauri/lib/libmpv*.dylib`** 误删 wrapper），macOS 打包后在 `.app` 内写入相对软链 `Contents/MacOS/libmpv.dylib -> ../Resources/lib/libmpv.2.dylib` 保障只读 DMG 零 `$HOME/lib` 污染运行；改打包脚本须同步递增 `mpv_cache_version` 与 `MACOS_X64_MPV_KEY`；`finalize-release` 须显式写 `if: always() && ...` 防上游 `skipped` 误跳过。
 - **自动更新与双通道清单**：
   - `tauri.ci.conf.json` 默认 `"createUpdaterArtifacts": false`，校验 `TAURI_SIGNING_PRIVATE_KEY` 非空后动态开启；矩阵 `includeUpdaterJson: false`，macOS 须 `--bundles app,dmg`。
-  - `finalize-release` 清理旧资产豁免 `latest.json`/`*.sig`/`*.tar.gz`，调用 [`generate-updater-manifest.mjs`](scripts/generate-updater-manifest.mjs) 与 [`generate-release-notes.mjs`](scripts/generate-release-notes.mjs) 推送清单至 `updater-manifests` 分支；`Cargo.toml` 保留 `updater-reqwest-socks` 统一 `reqwest 0.13` SOCKS 特性；发版前优先在 [`CHANGELOG.md`](CHANGELOG.md) 补中文更新亮点。
+  - `finalize-release` 清理旧资产豁免 `latest.json`/`*.sig`/`*.tar.gz`，调用 [`generate-updater-manifest.mjs`](scripts/generate-updater-manifest.mjs) 与 [`generate-release-notes.mjs`](scripts/generate-release-notes.mjs)；启用签名密钥时强制校验 6 个平台键（`windows-x86_64`、`windows-x86_64-nsis`、`darwin-aarch64`、`darwin-x86_64`、`linux-x86_64`、`linux-x86_64-deb`）齐全后才上传 `latest.json` 并转为 `--draft=false`，再经 SemVer 防降级校验推送至 `updater-manifests` 分支；`Cargo.toml` 保留 `updater-reqwest-socks` 统一 `reqwest 0.13` SOCKS 特性；发版前优先在 [`CHANGELOG.md`](CHANGELOG.md) 补中文更新亮点。
 
-### 8. 模块化架构与状态/IPC/存储护栏
+### 9. 模块化架构、日志治理与状态/IPC/存储护栏
 - **Tauri IPC 统一出口**：全站 Rust `#[tauri::command]` 调用统一经 [`src/bridge/tauriCommands.ts`](src/bridge/tauriCommands.ts)（按领域分组并内置 `isTauriEnv()` 守卫），严禁业务文件散落裸 `invoke(...)`。
 - **统一同步存储与浮层零写盘**：全站 `src/stores/*.ts` 统一经 [`src/utils/storageAdapter.ts`](src/utils/storageAdapter.ts) 读写（在适配器层对 `?osd=1` 浮层硬拦截一切写入/删除），[`usePlayerStore.ts`](src/stores/usePlayerStore.ts) 字典通过 `pruneRecordByTimestamp` / `pruneRecordMaxEntries` 做无墓碑容量裁剪（严禁对容量淘汰项调用 `touchConfigMapEntry`）。
 - **高频时间与播放器状态机隔离**：250ms 播放进度隔离在 [`usePlaybackTimeStore.ts`](src/stores/usePlaybackTimeStore.ts)（[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 根组件禁订 `currentTime`）；播放生命周期经 [`playbackMachine.ts`](src/player/playbackMachine.ts) 及领域 Hooks（`useStreamDiagnosticsAndRelay`、`useEpisodeNavigation`、`usePlayerKeyboardAndGestures`、`useOsdCommandRouter`）与宿主组件（`PlayerLoadingOverlay`、`PlayerPanelsHost`）编排。
+- **诊断日志架构与本地隔离 (`v0.3.33`) ([`logger.rs`](src-tauri/src/logger.rs) / [`loggerService.ts`](src/services/loggerService.ts) / [`loggerUtils.ts`](src/utils/loggerUtils.ts) / [`useLoggingStore.ts`](src/stores/useLoggingStore.ts))**：
+  - 日志开关与级别为**纯本机排障配置**（默认关闭，关闭态热路径仅单布尔值判定、零序列化与零 IPC 开销），**严禁纳入跨端云同步或配置导出/合并**；`?osd=1` 浮层严禁调用 `installGlobalLogCapture()`。
+  - 前后端日志管线必须执行统一隐私脱敏（URL 凭据/查询参数、`Authorization`/`X-Emby-Authorization`、`Cookie`、敏感 JSON 键值），落盘文件受按日轮转、单文件体积上限与 7 天/14 文件自动清理约束，日志上报异常必须静默以防递归风暴。
 - **设置页与 Emby API 分层**：设置页已拆分为 [`src/pages/settings/`](src/pages/settings/)（`SettingsPage.tsx` 为轻量导航壳）；Emby 客户端已拆分为 [`src/api/emby/`](src/api/emby/)（`embyClient.ts` 为纯 barrel re-export）。

@@ -8,9 +8,10 @@ const pkg = JSON.parse(
 );
 
 const localDanmakuSrc = path.resolve(__dirname, '../Danmaku/src/index.js');
-const hasLocalDanmaku = fs.existsSync(localDanmakuSrc);
+const useLocalDanmaku =
+  process.env.NOCTA_LOCAL_DANMAKU === '1' && fs.existsSync(localDanmakuSrc);
 const nodeModulesDanmakuSrc = path.resolve(__dirname, 'node_modules/danmaku/src/index.js');
-const danmakuEntry = hasLocalDanmaku
+const danmakuEntry = useLocalDanmaku
   ? localDanmakuSrc
   : fs.existsSync(nodeModulesDanmakuSrc)
   ? nodeModulesDanmakuSrc
@@ -23,6 +24,35 @@ export default defineConfig({
     'process.env': {},
     __APP_VERSION__: JSON.stringify(pkg.version || '0.1.0'),
   },
+  build: {
+    target: ['es2022', 'safari16'],
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+          if (!normalized.includes('/node_modules/')) return undefined;
+          if (
+            normalized.includes('/node_modules/react/') ||
+            normalized.includes('/node_modules/react-dom/') ||
+            normalized.includes('/node_modules/react-router') ||
+            normalized.includes('/node_modules/scheduler/')
+          ) {
+            return 'vendor-react';
+          }
+          if (
+            normalized.includes('/node_modules/@tauri-apps/') ||
+            normalized.includes('/node_modules/tauri-plugin-libmpv-api/')
+          ) {
+            return 'vendor-tauri';
+          }
+          if (normalized.includes('/node_modules/lucide-react/')) {
+            return 'vendor-icons';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,
@@ -31,14 +61,14 @@ export default defineConfig({
       ignored: ['**/src-tauri/**'],
     },
     fs: {
-      // 若本地存在同级 ../Danmaku 源码，允许 Vite 读取以支持热更新开发
-      allow: hasLocalDanmaku ? ['..'] : ['.'],
+      // 仅在显式开启 NOCTA_LOCAL_DANMAKU=1 且存在同级 ../Danmaku 源码时放行上级目录
+      allow: useLocalDanmaku ? ['..'] : ['.'],
     },
   },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
-      // 优先使用同级 ../Danmaku 源码，否则固定指向 node_modules/danmaku/src/index.js，防止回退到旧版 dist
+      // 默认固定指向 node_modules/danmaku/src/index.js（防止回退到旧版 dist）；仅 NOCTA_LOCAL_DANMAKU=1 时切换同级 ../Danmaku
       ...(danmakuEntry ? { danmaku: danmakuEntry } : {}),
     },
   },

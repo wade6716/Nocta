@@ -5,6 +5,7 @@
 // - 内置重入守卫与批量节流缓冲，绝不触发日志递归死循环
 
 import { FrontendLogEntryDto, loggingCommands } from '../bridge/tauriCommands';
+import { isOsdOverlayWindow } from './configSyncMeta';
 import {
   extractTargetAndMessage,
   formatLogArgs,
@@ -76,47 +77,49 @@ export async function flushFrontendLogs(options?: { drainAll?: boolean }): Promi
   clearFlushTimer();
   const drainAll = Boolean(options?.drainAll);
 
-  const flushOnce = async (): Promise<boolean> => {
-    while (inflightFlush) {
-      await inflightFlush;
-    }
-    if (pendingQueue.length === 0) return false;
-
-    const batch = pendingQueue.splice(0, 150);
-    if (batch.length === 0) return false;
-
-    const task = loggingCommands.writeBatch(batch).catch(() => {
-      // 日志上报失败必须静默，严禁再调 console 形成递归风暴
-    });
-
-    inflightFlush = task;
-    try {
-      await task;
-    } finally {
-      if (inflightFlush === task) {
-        inflightFlush = null;
-      }
-    }
-    return true;
-  };
-
-  if (drainAll) {
-    let rounds = 0;
-    while (rounds < 10) {
-      rounds += 1;
-      const didFlush = await flushOnce();
-      if (!didFlush || pendingQueue.length === 0) break;
-    }
+  // Singleflight：非 drainAll 场景若已有在途上报，直接返回由当前在途循环继续排空队列，防止错误风暴堆积微任务
+  if (inflightFlush && !drainAll) {
     return;
   }
 
-  await flushOnce();
+  while (inflightFlush) {
+    await inflightFlush;
+  }
+  if (pendingQueue.length === 0) return;
+
+  const task = (async () => {
+    let rounds = 0;
+    while (pendingQueue.length > 0 && rounds < 10) {
+      rounds += 1;
+      const batch = pendingQueue.splice(0, 150);
+      if (batch.length === 0) break;
+      await loggingCommands.writeBatch(batch).catch(() => {
+        // 日志上报失败必须静默，严禁再调 console 形成递归风暴
+      });
+    }
+  })();
+
+  inflightFlush = task;
+  try {
+    await task;
+  } finally {
+    if (inflightFlush === task) {
+      inflightFlush = null;
+    }
+  }
+
   if (pendingQueue.length > 0 && runtimeEnabled) {
     scheduleFlush();
   }
 }
 
 export function configureLoggerRuntime(enabled: boolean, level: LogLevel): void {
+  if (isOsdOverlayWindow()) {
+    runtimeEnabled = false;
+    clearFlushTimer();
+    pendingQueue = [];
+    return;
+  }
   runtimeEnabled = Boolean(enabled);
   runtimeLevel = normalizeLogLevel(level);
   if (!runtimeEnabled) {
@@ -185,7 +188,7 @@ function wrapConsoleMethod(
  * 安装全局前端日志采集钩子（幂等，仅主窗口调用，macOS OSD 浮层不启用）
  */
 export function installGlobalLogCapture(): void {
-  if (captureInstalled || typeof window === 'undefined') return;
+  if (captureInstalled || typeof window === 'undefined' || isOsdOverlayWindow()) return;
   captureInstalled = true;
 
   wrapConsoleMethod('error', 'error');

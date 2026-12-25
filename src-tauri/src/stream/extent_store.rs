@@ -1,4 +1,5 @@
-use std::ops::Range;
+use std::collections::BTreeMap;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use super::dto::{CHUNK_SIZE, HEAD_WARMUP_BYTES, SMALL_FULL_FILE_THRESHOLD, TAIL_INDEX_BYTES};
@@ -126,7 +127,7 @@ impl MemExtent {
 
 #[derive(Debug, Default)]
 pub(super) struct ExtentStore {
-    extents: Vec<MemExtent>,
+    extents: BTreeMap<u64, MemExtent>,
     total_bytes: u64,
 }
 
@@ -140,14 +141,21 @@ impl ExtentStore {
     pub(super) fn is_empty(&self) -> bool {
         self.extents.is_empty()
     }
+
+    fn find_containing(&self, offset: u64) -> Option<&MemExtent> {
+        self.extents
+            .range(..=offset)
+            .next_back()
+            .map(|(_, e)| e)
+            .filter(|e| offset < e.end())
+    }
+
     pub(super) fn write_at(&mut self, mut offset: u64, mut data: &[u8]) {
+        const MAX_COALESCE_NEXT_BYTES: u64 = (CHUNK_SIZE as u64) * 4;
+
         while !data.is_empty() {
             // 1. 若当前 offset 已落在某个已有区间内，跳过已覆盖前缀
-            if let Some(overlap) = self
-                .extents
-                .iter()
-                .find(|e| offset >= e.start && offset < e.end())
-            {
+            if let Some(overlap) = self.find_containing(offset) {
                 let skip = (overlap.end() - offset).min(data.len() as u64) as usize;
                 offset += skip as u64;
                 data = &data[skip..];
@@ -157,10 +165,9 @@ impl ExtentStore {
             // 2. 找出紧随 offset 之后的区间，截断避免产生重叠
             let next_start = self
                 .extents
-                .iter()
-                .filter(|e| e.start > offset)
-                .map(|e| e.start)
-                .min();
+                .range((Bound::Excluded(offset), Bound::Unbounded))
+                .next()
+                .map(|(&s, _)| s);
             let write_len = match next_start {
                 Some(ns) => ((ns - offset).min(data.len() as u64)) as usize,
                 None => data.len(),
@@ -172,18 +179,47 @@ impl ExtentStore {
             let slice = &data[..write_len];
 
             // 3. 若恰好紧贴前一个区间末尾，直接追加，减少碎片并消除 realloc
-            if let Some(prev) = self.extents.iter_mut().find(|e| e.end() == offset) {
-                prev.append(slice);
+            let prev_key = self
+                .extents
+                .range(..offset)
+                .next_back()
+                .filter(|(_, e)| e.end() == offset)
+                .map(|(&k, _)| k);
+
+            let target_key = if let Some(pk) = prev_key {
+                if let Some(prev) = self.extents.get_mut(&pk) {
+                    prev.append(slice);
+                }
+                pk
             } else {
                 let mut ext = MemExtent::new(offset);
                 ext.append(slice);
-                self.extents.push(ext);
-                self.extents.sort_by_key(|e| e.start);
-            }
+                self.extents.insert(offset, ext);
+                offset
+            };
 
             self.total_bytes += write_len as u64;
             offset += write_len as u64;
             data = &data[write_len..];
+
+            // 4. 若写入恰好衔接右侧较小区间，顺带合并以减少碎片
+            if let Some(ns) = next_start {
+                if offset == ns
+                    && self
+                        .extents
+                        .get(&ns)
+                        .map(|e| e.len <= MAX_COALESCE_NEXT_BYTES)
+                        .unwrap_or(false)
+                {
+                    if let Some(next_ext) = self.extents.remove(&ns) {
+                        if let Some(target) = self.extents.get_mut(&target_key) {
+                            for chunk in next_ext.chunks {
+                                target.append(&chunk);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -192,20 +228,13 @@ impl ExtentStore {
         offset: u64,
         max_len: usize,
     ) -> Option<CachedChunkSlice> {
-        let ext = self
-            .extents
-            .iter()
-            .find(|e| offset >= e.start && offset < e.end())?;
-        ext.read_chunk_view(offset, max_len)
+        self.find_containing(offset)?
+            .read_chunk_view(offset, max_len)
     }
 
     #[cfg(test)]
     pub(super) fn read_cached_prefix(&self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
-        let ext = self
-            .extents
-            .iter()
-            .find(|e| offset >= e.start && offset < e.end())?;
-        let data = ext.read_slice(offset, max_len);
+        let data = self.find_containing(offset)?.read_slice(offset, max_len);
         if data.is_empty() {
             None
         } else {
@@ -213,12 +242,18 @@ impl ExtentStore {
         }
     }
 
-    pub(super) fn next_cached_start_after(&self, offset: u64, limit_end_exclusive: u64) -> Option<u64> {
+    pub(super) fn next_cached_start_after(
+        &self,
+        offset: u64,
+        limit_end_exclusive: u64,
+    ) -> Option<u64> {
+        if limit_end_exclusive <= offset.saturating_add(1) {
+            return None;
+        }
         self.extents
-            .iter()
-            .filter(|e| e.start > offset && e.start < limit_end_exclusive)
-            .map(|e| e.start)
-            .min()
+            .range((Bound::Excluded(offset), Bound::Excluded(limit_end_exclusive)))
+            .next()
+            .map(|(&s, _)| s)
     }
 
     pub(super) fn cached_bytes_in_range(&self, start: u64, end: u64) -> u64 {
@@ -226,7 +261,13 @@ impl ExtentStore {
             return 0;
         }
         let mut sum = 0u64;
-        for ext in &self.extents {
+        if let Some((_, prev)) = self.extents.range(..start).next_back() {
+            let e = prev.end().min(end);
+            if e > start {
+                sum += e - start;
+            }
+        }
+        for (_, ext) in self.extents.range(start..end) {
             let s = ext.start.max(start);
             let e = ext.end().min(end);
             if e > s {
@@ -242,7 +283,6 @@ impl ExtentStore {
 
     pub(super) fn clear_and_shrink(&mut self) {
         self.extents.clear();
-        self.extents.shrink_to_fit();
         self.total_bytes = 0;
     }
 }

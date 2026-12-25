@@ -94,6 +94,27 @@ export const LibraryPage: React.FC = () => {
     return list;
   }, []);
 
+  const resolveSelectedYears = useCallback((yearValue: string): number[] | undefined => {
+    if (!yearValue) return undefined;
+    const currentYear = new Date().getFullYear();
+    if (yearValue === 'decade:2020s') {
+      const years: number[] = [];
+      for (let y = currentYear; y >= 2020; y--) years.push(y);
+      return years;
+    }
+    if (yearValue === 'decade:2010s') {
+      return Array.from({ length: 10 }, (_, i) => 2019 - i);
+    }
+    if (yearValue === 'decade:2000s') {
+      return Array.from({ length: 10 }, (_, i) => 2009 - i);
+    }
+    if (yearValue === 'decade:earlier') {
+      return Array.from({ length: 50 }, (_, i) => 1999 - i);
+    }
+    const parsed = Number(yearValue);
+    return Number.isFinite(parsed) && parsed > 0 ? [parsed] : undefined;
+  }, []);
+
   // 搜索输入防抖 300ms
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -249,7 +270,7 @@ export const LibraryPage: React.FC = () => {
       else if (statusFilter === 'played') filters.push('IsPlayed');
       else if (statusFilter === 'favorite') filters.push('IsFavorite');
 
-      const years = selectedYear ? [Number(selectedYear)] : undefined;
+      const years = resolveSelectedYears(selectedYear);
 
       const staleCachedLen = !append ? libraryPageCache.get(cacheKey)?.data.items.length ?? 0 : 0;
       const firstLimit =
@@ -318,6 +339,7 @@ export const LibraryPage: React.FC = () => {
       statusFilter,
       selectedGenre,
       selectedYear,
+      resolveSelectedYears,
       debouncedSearch,
     ]
   );
@@ -539,11 +561,19 @@ export const LibraryPage: React.FC = () => {
               className="px-3 py-1 rounded-full bg-[#131826] border border-white/[0.08] text-xs text-slate-200 focus:border-[#38BDF8]/50 focus:outline-none cursor-pointer"
             >
               <option value="">全部年份</option>
-              {yearOptions.map((y) => (
-                <option key={y} value={String(y)}>
-                  {y} 年
-                </option>
-              ))}
+              <optgroup label="按年代">
+                <option value="decade:2020s">2020s</option>
+                <option value="decade:2010s">2010s</option>
+                <option value="decade:2000s">2000s</option>
+                <option value="decade:earlier">更早 (1999及以前)</option>
+              </optgroup>
+              <optgroup label="具体年份">
+                {yearOptions.map((y) => (
+                  <option key={y} value={String(y)}>
+                    {y} 年
+                  </option>
+                ))}
+              </optgroup>
             </select>
 
             {hasActiveFilters && (

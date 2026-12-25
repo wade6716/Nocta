@@ -2,13 +2,24 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
 import { execFileSync } from 'child_process';
 import { pipeline } from 'stream/promises';
+import { pathToFileURL } from 'url';
 
 const TARGET_DIR = path.join(process.cwd(), 'src-tauri', 'lib');
 const TEMP_DIR = path.join(TARGET_DIR, 'temp');
-const WRAPPER_BASE_URL = "https://github.com/nini22P/libmpv-wrapper/releases/latest/download";
-const MPV_BASE_URL = "https://github.com/zhongfly/mpv-winbuild/releases/latest/download";
+
+export function resolveReleaseBaseUrl(repoSlug, tagEnvName) {
+  const pinnedTag = String(process.env[tagEnvName] || '').trim();
+  if (pinnedTag) {
+    return `https://github.com/${repoSlug}/releases/download/${encodeURIComponent(pinnedTag)}`;
+  }
+  return `https://github.com/${repoSlug}/releases/latest/download`;
+}
+
+const WRAPPER_BASE_URL = resolveReleaseBaseUrl('nini22P/libmpv-wrapper', 'NOCTA_MPV_WRAPPER_TAG');
+const MPV_BASE_URL = resolveReleaseBaseUrl('zhongfly/mpv-winbuild', 'NOCTA_MPV_WINBUILD_TAG');
 
 const COLORS = {
   Reset: "\x1b[0m",
@@ -79,10 +90,58 @@ function parseArgs() {
 
 async function downloadFile(url, destPath) {
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch ${url}: ${res.statusText}`);
+  if (!res.ok) throw new Error(`Failed to fetch ${url}: HTTP ${res.status} ${res.statusText}`);
   if (!res.body) throw new Error(`Response body is empty for ${url}`);
   const fileStream = fs.createWriteStream(destPath);
   await pipeline(res.body, fileStream);
+}
+
+async function fetchSha256Manifest(shaUrl) {
+  const response = await fetch(shaUrl);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch ${shaUrl}: HTTP ${response.status} ${response.statusText}`);
+  }
+  return response.text();
+}
+
+export function parseSha256Entry(shaContent, matchFileName) {
+  const lines = String(shaContent || '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = trimmed.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (!match) continue;
+    const expectedSha256 = match[1].toLowerCase();
+    const rawFileName = match[2].trim();
+    const fileName = path.basename(rawFileName);
+    if (!fileName || fileName !== rawFileName.replace(/^\.\//, '')) continue;
+    if (matchFileName(fileName)) {
+      return { expectedSha256, fileName };
+    }
+  }
+  return null;
+}
+
+export async function verifyFileSha256(filePath, expectedSha256) {
+  const normalizedExpected = String(expectedSha256 || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalizedExpected)) {
+    throw new Error(`Invalid expected SHA-256 digest: "${expectedSha256}"`);
+  }
+
+  const hash = crypto.createHash('sha256');
+  await pipeline(fs.createReadStream(filePath), hash);
+  const actualSha256 = hash.digest('hex').toLowerCase();
+
+  if (actualSha256 !== normalizedExpected) {
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {}
+    throw new Error(
+      `SHA-256 checksum mismatch for ${path.basename(filePath)}: expected ${normalizedExpected}, got ${actualSha256}`
+    );
+  }
+
+  return actualSha256;
 }
 
 function runCmd(cmd, args) {
@@ -221,20 +280,24 @@ async function run() {
 
   // 1. Download and extract libmpv-wrapper
   log("\n[1/2] Processing libmpv-wrapper...", COLORS.Cyan);
+  if (process.env.NOCTA_MPV_WRAPPER_TAG) {
+    log(`  Using pinned NOCTA_MPV_WRAPPER_TAG=${process.env.NOCTA_MPV_WRAPPER_TAG}`, COLORS.Gray);
+  }
   try {
     const shaUrl = `${WRAPPER_BASE_URL}/sha256.txt`;
-    const response = await fetch(shaUrl);
-    const shaContent = await response.text();
+    const shaContent = await fetchSha256Manifest(shaUrl);
     const searchKey = `libmpv-wrapper-${osName}-${archName}`;
-    const line = shaContent.split('\n').find(l => l.includes(searchKey));
-    if (!line) throw new Error(`Could not find '${searchKey}' in SHA256 file.`);
+    const entry = parseSha256Entry(shaContent, (name) => name.includes(searchKey));
+    if (!entry) throw new Error(`Could not find valid SHA-256 entry for '${searchKey}' in ${shaUrl}.`);
 
-    const fileName = line.trim().split(/\s+/).pop();
+    const { fileName, expectedSha256 } = entry;
     log(`  Found wrapper release: ${fileName}`, COLORS.Yellow);
     const zipPath = path.join(TEMP_DIR, fileName);
 
     log("  Downloading wrapper...");
     await downloadFile(`${WRAPPER_BASE_URL}/${fileName}`, zipPath);
+    const actualHash = await verifyFileSha256(zipPath, expectedSha256);
+    log(`  -> SHA-256 verified (${actualHash.slice(0, 16)}...)`, COLORS.Gray);
 
     const extractDir = path.join(TEMP_DIR, 'wrapper_extract');
     await extractArchive(zipPath, extractDir);
@@ -248,20 +311,29 @@ async function run() {
     log('\n[2/2] Skipping core libmpv setup (--wrapper-only)', COLORS.Gray);
   } else if (osName === 'windows') {
     log("\n[2/2] Processing libmpv core for Windows...", COLORS.Cyan);
+    if (process.env.NOCTA_MPV_WINBUILD_TAG) {
+      log(`  Using pinned NOCTA_MPV_WINBUILD_TAG=${process.env.NOCTA_MPV_WINBUILD_TAG}`, COLORS.Gray);
+    }
     try {
       const shaUrl = `${MPV_BASE_URL}/sha256.txt`;
-      const response = await fetch(shaUrl);
-      const shaContent = await response.text();
+      const shaContent = await fetchSha256Manifest(shaUrl);
       const searchKey = `mpv-dev-lgpl-${archName}`;
-      const line = shaContent.split('\n').find(l => l.includes(searchKey) && !l.includes('v3'));
-      if (!line) throw new Error(`Could not find '${searchKey}' (non-v3) in SHA256 file.`);
+      const entry = parseSha256Entry(
+        shaContent,
+        (name) => name.includes(searchKey) && !name.includes('v3')
+      );
+      if (!entry) {
+        throw new Error(`Could not find valid SHA-256 entry for '${searchKey}' (non-v3) in ${shaUrl}.`);
+      }
 
-      const fileName = line.trim().split(/\s+/).pop();
+      const { fileName, expectedSha256 } = entry;
       log(`  Found mpv release: ${fileName}`, COLORS.Yellow);
       const archivePath = path.join(TEMP_DIR, fileName);
 
       log("  Downloading mpv library (this may take a moment)...");
       await downloadFile(`${MPV_BASE_URL}/${fileName}`, archivePath);
+      const actualHash = await verifyFileSha256(archivePath, expectedSha256);
+      log(`  -> SHA-256 verified (${actualHash.slice(0, 16)}...)`, COLORS.Gray);
 
       const extractDir = path.join(TEMP_DIR, 'libmpv_extract');
       await extractArchive(archivePath, extractDir);
@@ -308,6 +380,8 @@ async function run() {
   log(`\nSUCCESS! All libraries are set up in src-tauri/lib\n`, COLORS.Green);
 }
 
-run().catch((err) => {
-  errorExit(err.message);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  run().catch((err) => {
+    errorExit(err.message);
+  });
+}

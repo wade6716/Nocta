@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 const DEFAULT_MAX_DURATION_MS: u64 = 60_000;
 const MIN_DURATION_MS: u64 = 3_000;
@@ -65,25 +65,37 @@ pub struct StreamSpeedTestResult {
 
 struct CancelToken {
     cancelled: AtomicBool,
-    notify: Notify,
+    tx: watch::Sender<bool>,
 }
 
 impl CancelToken {
     fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
         Self {
             cancelled: AtomicBool::new(false),
-            notify: Notify::new(),
+            tx,
         }
     }
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        let _ = self.tx.send(true);
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.wait_for(|&v| v).await;
 }
 
 static ACTIVE_TESTS: OnceLock<RwLock<HashMap<String, Arc<CancelToken>>>> = OnceLock::new();
@@ -247,6 +259,7 @@ pub async fn run_stream_speed_test(
         test_id: test_id.clone(),
         token: token.clone(),
     };
+    let mut cancel_rx = token.subscribe();
 
     let _ = app.emit(
         "stream-speed-test-progress",
@@ -321,7 +334,7 @@ pub async fn run_stream_speed_test(
 
         let send_outcome = if let Some(dl) = deadline {
             tokio::select! {
-                _ = token.notify.notified() => {
+                _ = wait_cancelled(&mut cancel_rx) => {
                     break;
                 }
                 _ = tokio::time::sleep_until(dl) => {
@@ -331,7 +344,7 @@ pub async fn run_stream_speed_test(
             }
         } else {
             tokio::select! {
-                _ = token.notify.notified() => {
+                _ = wait_cancelled(&mut cancel_rx) => {
                     break;
                 }
                 res = send_fut => res,
@@ -390,7 +403,7 @@ pub async fn run_stream_speed_test(
             };
 
             let chunk_res = tokio::select! {
-                _ = token.notify.notified() => {
+                _ = wait_cancelled(&mut cancel_rx) => {
                     break;
                 }
                 res = tokio::time::timeout(wait_limit, resp.chunk()) => res,
@@ -642,5 +655,16 @@ mod tests {
             let map = active_tests().read().unwrap();
             assert!(!map.contains_key(&test_id));
         }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_token_watch_never_loses_prior_cancellation() {
+        let token = CancelToken::new();
+        let mut rx = token.subscribe();
+        token.cancel();
+        // 即使 cancel 发生在 wait_cancelled 被 poll 之前，也必须立刻返回而不挂起
+        tokio::time::timeout(Duration::from_millis(200), wait_cancelled(&mut rx))
+            .await
+            .expect("wait_cancelled should return immediately when already cancelled");
     }
 }

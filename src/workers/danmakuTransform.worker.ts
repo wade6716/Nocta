@@ -8,38 +8,69 @@ import {
 
 export interface DanmakuWorkerRequest {
   reqId: number;
-  rawComments: RawDanmuComment[];
+  commentsRevision?: number;
+  rawComments?: RawDanmuComment[];
   options: Omit<DanmakuTransformOptions, 'blockedWords'> & {
     blockedWords?: string[];
   };
   durationSeconds?: number;
   computeHeatmap?: boolean;
+  heatmapOnly?: boolean;
 }
 
 export interface DanmakuWorkerResponse {
   reqId: number;
-  formattedComments: ReturnType<typeof transformDanmakuCommentsFast>;
+  formattedComments?: ReturnType<typeof transformDanmakuCommentsFast>;
   heatmap?: number[];
   peakPhrases?: ReturnType<typeof computeDanmakuHeatmapAndPeaks>['peakPhrases'];
 }
 
-self.onmessage = (event: MessageEvent<DanmakuWorkerRequest>) => {
-  const { reqId, rawComments, options, durationSeconds, computeHeatmap } = event.data;
-  const formattedComments = transformDanmakuCommentsFast(rawComments, {
-    ...options,
-    blockedWords: compileBlockedWords(options.blockedWords),
-  });
+let cachedCommentsRevision = -1;
+let cachedRawComments: RawDanmuComment[] = [];
 
-  const payload: DanmakuWorkerResponse = {
+self.onmessage = (event: MessageEvent<DanmakuWorkerRequest>) => {
+  const {
     reqId,
-    formattedComments,
+    commentsRevision,
+    rawComments,
+    options,
+    durationSeconds,
+    computeHeatmap,
+    heatmapOnly,
+  } = event.data;
+
+  if (Array.isArray(rawComments)) {
+    cachedRawComments = rawComments;
+    cachedCommentsRevision = typeof commentsRevision === 'number' ? commentsRevision : -1;
+  }
+
+  const effectiveComments = Array.isArray(rawComments)
+    ? rawComments
+    : commentsRevision !== undefined && commentsRevision === cachedCommentsRevision
+    ? cachedRawComments
+    : [];
+
+  const compiledBlockedWords = compileBlockedWords(options.blockedWords);
+  const compiledOptions: DanmakuTransformOptions = {
+    ...options,
+    blockedWords: compiledBlockedWords,
   };
 
-  if (computeHeatmap && durationSeconds && durationSeconds > 0) {
+  const payload: DanmakuWorkerResponse = { reqId };
+
+  if (!heatmapOnly) {
+    payload.formattedComments = transformDanmakuCommentsFast(
+      effectiveComments,
+      compiledOptions
+    );
+  }
+
+  if ((computeHeatmap || heatmapOnly) && durationSeconds && durationSeconds > 0) {
     const { heatmap, peakPhrases } = computeDanmakuHeatmapAndPeaks(
-      rawComments,
+      effectiveComments,
       durationSeconds,
-      100
+      100,
+      compiledOptions
     );
     payload.heatmap = heatmap;
     payload.peakPhrases = peakPhrases;

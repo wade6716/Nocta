@@ -1156,3 +1156,311 @@ test('rebaseMediaSourceForServerUrl 将绝对 DirectStreamUrl 重写至备用线
   };
   assert.equal(rebaseMediaSourceForServerUrl(relSource, 'https://backup.example.com'), relSource);
 });
+
+test('seriesOffsets 与 seriesDanmakuBindings 支持逐条目 LWW、解绑墓碑防复活及脱敏 URL 保护', () => {
+  const now = 20_000;
+  const local = makeConfig({
+    seriesOffsets: {
+      'ser-1': -2.5,
+      'ser-2': 1.0,
+    },
+    seriesDanmakuBindings: {
+      'ser-1::S1': {
+        seriesId: 'ser-1',
+        animeId: '1001',
+        animeTitle: '三体',
+        episodes: [{ episodeId: 101, episodeTitle: '第1集', episodeNumber: 1 }],
+        danmuServerBaseUrl: 'https://danmu.example.com/mySecretTok',
+        boundAt: 4000,
+      },
+      'ser-old::S1': {
+        seriesId: 'ser-old',
+        animeId: '2002',
+        animeTitle: '旧番',
+        episodes: [],
+        boundAt: 3000,
+      },
+    },
+    mapEntryUpdatedAt: {
+      seriesOffsets: { 'ser-1': 8000, 'ser-2': 2000 },
+    },
+  });
+
+  const remote = makeConfig({
+    secretsRedacted: true,
+    seriesOffsets: {
+      'ser-1': 0.5,
+      'ser-2': 3.5,
+    },
+    seriesDanmakuBindings: {
+      'ser-1::S1': {
+        seriesId: 'ser-1',
+        animeId: '1001',
+        animeTitle: '三体（新版）',
+        episodes: [{ episodeId: 101, episodeTitle: '第1集', episodeNumber: 1 }],
+        danmuServerBaseUrl: 'https://danmu.example.com/****',
+        boundAt: 6000,
+      },
+    },
+    mapEntryUpdatedAt: {
+      seriesOffsets: { 'ser-1': 4000, 'ser-2': 9000 },
+      seriesDanmakuBindings: { 'ser-old::S1': 7000 },
+    },
+  });
+
+  const report = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now });
+  assert.equal(report.merged.seriesOffsets?.['ser-1'], -2.5);
+  assert.equal(report.merged.seriesOffsets?.['ser-2'], 3.5);
+  // ser-1::S1 取远端较新标题，但保留本机未脱敏的 danmuServerBaseUrl
+  assert.equal(report.merged.seriesDanmakuBindings?.['ser-1::S1']?.animeTitle, '三体（新版）');
+  assert.equal(
+    report.merged.seriesDanmakuBindings?.['ser-1::S1']?.danmuServerBaseUrl,
+    'https://danmu.example.com/mySecretTok'
+  );
+  // ser-old::S1 在远端 T=7000 解绑，合并后不得从本地 T=3000 复活
+  assert.equal(report.merged.seriesDanmakuBindings?.['ser-old::S1'], undefined);
+  assert.equal(report.merged.mapEntryUpdatedAt?.seriesDanmakuBindings?.['ser-old::S1'], 7000);
+});
+
+test('时钟偏移场景下删节点/解绑弹幕/清空片头片尾须写入因果墓碑 (entityTs + 1) 防复活', async () => {
+  const storageMap = new Map<string, string>();
+  const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const mockStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+    clear: () => {
+      storageMap.clear();
+    },
+    key: (idx: number) => Array.from(storageMap.keys())[idx] ?? null,
+    get length() {
+      return storageMap.size;
+    },
+  } as Storage;
+  (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+
+  try {
+    const [
+      { useDanmuStore },
+      { usePlayerStore },
+      { getMapEntryTimestampsSnapshot, getTombstonesSnapshot, replaceSyncMetaSnapshots },
+    ] = await Promise.all([
+      import('../src/stores/useDanmuStore'),
+      import('../src/stores/usePlayerStore'),
+      import('../src/services/configSyncMeta'),
+    ]);
+
+    replaceSyncMetaSnapshots({ sectionUpdatedAt: {}, mapEntryUpdatedAt: {}, tombstones: {} });
+
+    const futureTs = Date.now() + 120_000;
+
+    // 1. 弹幕节点被时钟偏快的另一台设备在 futureTs 编辑过 -> 本机删除后合并不得复活
+    const futureDanmu = makeDanmuServer({
+      id: 'danmu-skew',
+      baseUrl: 'https://skew-danmu.example.com/tok',
+      updatedAt: futureTs,
+    });
+    useDanmuStore.getState().importServers(
+      [makeDanmuServer({ id: 'danmu-keep', baseUrl: 'https://keep.example.com/tok' }), futureDanmu],
+      'danmu-keep',
+      'replace'
+    );
+    useDanmuStore.getState().removeServer('danmu-skew');
+
+    const tombs = getTombstonesSnapshot(futureTs + 1000);
+    const danmuTomb = tombs.danmuServers?.find((t) => t.id === 'danmu-skew');
+    assert.ok(danmuTomb && danmuTomb.deletedAt > futureTs);
+
+    // 2. 播放器单集/剧集弹幕绑定与跳过段带有 futureTs -> 本机解绑/清空后写入 > futureTs 的因果时间戳
+    usePlayerStore.getState().importPlayerConfigs(
+      {
+        danmakuBindings: {
+          'ep-skew': {
+            itemId: 'ep-skew',
+            animeTitle: 'Skew Anime',
+            episodeId: 1,
+            episodeTitle: 'EP1',
+            commentCount: 100,
+            boundAt: futureTs,
+          },
+        },
+        seriesDanmakuBindings: {
+          'ser-skew::S1': {
+            seriesId: 'ser-skew',
+            animeId: '99',
+            animeTitle: 'Skew Series',
+            episodes: [],
+            boundAt: futureTs,
+          },
+        },
+        skipSegments: {
+          series_skew: {
+            itemId: 'ep-skew',
+            introEnd: 90,
+            updatedAt: futureTs,
+          },
+        },
+      },
+      'replace'
+    );
+
+    usePlayerStore.getState().unbindDanmaku('ep-skew');
+    usePlayerStore.getState().unbindSeriesDanmaku('ser-skew::S1');
+    usePlayerStore.getState().clearSkipSegment('series_skew', 'introEnd');
+
+    const mapTs = getMapEntryTimestampsSnapshot(futureTs + 1000);
+    assert.ok((mapTs.danmakuBindings?.['ep-skew'] || 0) > futureTs);
+    assert.ok((mapTs.seriesDanmakuBindings?.['ser-skew::S1'] || 0) > futureTs);
+    assert.ok((mapTs.skipSegments?.series_skew || 0) > futureTs);
+
+    // 3. 用这些因果墓碑与携带 futureTs 条目的远端配置合并，全部应保持已删除状态
+    const localAfterDelete = makeConfig({
+      danmuServers: useDanmuStore.getState().servers,
+      activeDanmuServerId: useDanmuStore.getState().activeServerId,
+      danmakuBindings: usePlayerStore.getState().danmakuBindings,
+      seriesDanmakuBindings: usePlayerStore.getState().seriesDanmakuBindings,
+      skipSegments: usePlayerStore.getState().skipSegments,
+      mapEntryUpdatedAt: mapTs,
+      tombstones: tombs,
+    });
+    const remoteFuture = makeConfig({
+      danmuServers: [makeDanmuServer({ id: 'danmu-keep', baseUrl: 'https://keep.example.com/tok' }), futureDanmu],
+      activeDanmuServerId: 'danmu-keep',
+      danmakuBindings: {
+        'ep-skew': {
+          itemId: 'ep-skew',
+          animeTitle: 'Skew Anime',
+          episodeId: 1,
+          episodeTitle: 'EP1',
+          commentCount: 100,
+          boundAt: futureTs,
+        },
+      },
+      seriesDanmakuBindings: {
+        'ser-skew::S1': {
+          seriesId: 'ser-skew',
+          animeId: '99',
+          animeTitle: 'Skew Series',
+          episodes: [],
+          boundAt: futureTs,
+        },
+      },
+      skipSegments: {
+        series_skew: {
+          itemId: 'ep-skew',
+          introEnd: 90,
+          updatedAt: futureTs,
+        },
+      },
+    });
+
+    const report = mergeConfigDataWithReport(localAfterDelete, remoteFuture, {
+      source: 'cloud_sync',
+      now: futureTs + 1000,
+    });
+    assert.equal(report.merged.danmuServers.some((s) => s.id === 'danmu-skew'), false);
+    assert.equal(report.merged.danmakuBindings['ep-skew'], undefined);
+    assert.equal(report.merged.seriesDanmakuBindings?.['ser-skew::S1'], undefined);
+    assert.equal(report.merged.skipSegments.series_skew, undefined);
+
+    replaceSyncMetaSnapshots({ sectionUpdatedAt: {}, mapEntryUpdatedAt: {}, tombstones: {} });
+  } finally {
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
+    }
+  }
+});
+
+test('删除服务器后合并应裁剪 embyCollectedHosts 孤儿键，避免残留域名或无限 localChanged', () => {
+  const now = 30_000;
+  const keepSrv = makeServer({
+    id: 'srv-keep',
+    url: 'https://keep.example.com',
+    primaryUrl: 'https://keep.example.com',
+    username: 'alice',
+    configUpdatedAt: 2000,
+  });
+  const deletedSrv = makeServer({
+    id: 'srv-del',
+    url: 'https://deleted.example.com',
+    primaryUrl: 'https://deleted.example.com',
+    username: 'alice',
+    configUpdatedAt: 2000,
+  });
+  const keepKey = getEmbyServerSemanticKey(keepSrv);
+  const deletedKey = getEmbyServerSemanticKey(deletedSrv);
+
+  const local = makeConfig({
+    servers: [keepSrv],
+    currentServerId: 'srv-keep',
+    embyCollectedHosts: {
+      [keepKey]: [
+        {
+          host: 'cdn-keep.example.com',
+          kind: 'domain',
+          rootDomain: 'example.com',
+          categories: ['api'],
+          ports: [443],
+          firstSeenAt: 1000,
+          lastSeenAt: 5000,
+          hitCount: 3,
+        },
+      ],
+    },
+    tombstones: {
+      servers: [{ id: 'srv-del', key: deletedKey, deletedAt: 10_000 }],
+    },
+  });
+
+  const remote = makeConfig({
+    servers: [keepSrv, deletedSrv],
+    currentServerId: 'srv-keep',
+    embyCollectedHosts: {
+      [keepKey]: [
+        {
+          host: 'cdn-keep.example.com',
+          kind: 'domain',
+          rootDomain: 'example.com',
+          categories: ['api'],
+          ports: [443],
+          firstSeenAt: 1000,
+          lastSeenAt: 5000,
+          hitCount: 3,
+        },
+      ],
+      [deletedKey]: [
+        {
+          host: 'cdn-orphan.example.com',
+          kind: 'domain',
+          rootDomain: 'example.com',
+          categories: ['redirect'],
+          ports: [443],
+          firstSeenAt: 1000,
+          lastSeenAt: 4000,
+          hitCount: 5,
+        },
+      ],
+    },
+  });
+
+  const first = mergeConfigDataWithReport(local, remote, { source: 'cloud_sync', now });
+  assert.equal(first.merged.servers.length, 1);
+  assert.equal(first.merged.servers[0].id, 'srv-keep');
+  assert.ok(first.merged.embyCollectedHosts?.[keepKey]);
+  assert.equal(first.merged.embyCollectedHosts?.[deletedKey], undefined);
+  assert.equal(first.remoteChanged, true);
+
+  // 合并结果同步至双方后，再次合并必须完全收敛（localChanged === false && remoteChanged === false）
+  const converged = mergeConfigDataWithReport(first.merged, first.merged, {
+    source: 'cloud_sync',
+    now: now + 1000,
+  });
+  assert.equal(converged.localChanged, false);
+  assert.equal(converged.remoteChanged, false);
+});

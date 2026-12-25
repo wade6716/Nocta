@@ -300,3 +300,74 @@ test('WebDavSyncDriver.download sends no-cache headers and syncNow re-uploads co
     }
   }
 });
+
+test('S3SyncDriver Path-Style always appends /{bucket} even when bucket matches leading subdomain, while Virtual-Host deduplicates', async () => {
+  const { S3SyncDriver } = await import('../src/api/sync/s3');
+  const seenUrls: string[] = [];
+
+  await withMockFetch(
+    async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      return new Response('{}', { status: 200, statusText: 'OK' });
+    },
+    async () => {
+      // 1. Path-Style (explicit true) with bucket matching leading subdomain ("minio")
+      const minioPathStyle = new S3SyncDriver({
+        endpoint: 'https://minio.example.com',
+        region: 'us-east-1',
+        bucket: 'minio',
+        accessKeyId: 'ak-test',
+        secretAccessKey: 'sk-test',
+        prefix: 'nocta/',
+        fileName: 'nocta-sync.json',
+        forcePathStyle: true,
+      });
+      await minioPathStyle.download();
+
+      // 2. Path-Style (default undefined) with bucket matching leading subdomain ("s3")
+      const defaultPathStyle = new S3SyncDriver({
+        endpoint: 'https://s3.example.com',
+        region: 'auto',
+        bucket: 's3',
+        accessKeyId: 'ak-test',
+        secretAccessKey: 'sk-test',
+        prefix: 'nocta/',
+        fileName: 'nocta-sync.json',
+      });
+      await defaultPathStyle.download();
+
+      // 3. Virtual-Host (forcePathStyle: false) without bucket in hostname -> prepends bucket subdomain
+      const vhostPlain = new S3SyncDriver({
+        endpoint: 'https://oss-cn-hangzhou.aliyuncs.com',
+        region: 'oss-cn-hangzhou',
+        bucket: 'my-vault',
+        accessKeyId: 'ak-test',
+        secretAccessKey: 'sk-test',
+        prefix: 'nocta/',
+        fileName: 'nocta-sync.json',
+        forcePathStyle: false,
+      });
+      await vhostPlain.download();
+
+      // 4. Virtual-Host (forcePathStyle: false) with bucket already in hostname -> no duplicate prefix
+      const vhostPrefixed = new S3SyncDriver({
+        endpoint: 'https://my-vault.oss-cn-hangzhou.aliyuncs.com',
+        region: 'oss-cn-hangzhou',
+        bucket: 'my-vault',
+        accessKeyId: 'ak-test',
+        secretAccessKey: 'sk-test',
+        prefix: 'nocta/',
+        fileName: 'nocta-sync.json',
+        forcePathStyle: false,
+      });
+      await vhostPrefixed.download();
+    }
+  );
+
+  assert.equal(seenUrls.length, 4);
+  assert.equal(seenUrls[0], 'https://minio.example.com/minio/nocta/nocta-sync.json');
+  assert.equal(seenUrls[1], 'https://s3.example.com/s3/nocta/nocta-sync.json');
+  assert.equal(seenUrls[2], 'https://my-vault.oss-cn-hangzhou.aliyuncs.com/nocta/nocta-sync.json');
+  assert.equal(seenUrls[3], 'https://my-vault.oss-cn-hangzhou.aliyuncs.com/nocta/nocta-sync.json');
+});

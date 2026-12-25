@@ -33,7 +33,8 @@ import {
   NoctaBackupPayload,
   BackupFileDownloadResult,
 } from '../../services/configBackupService';
-import { formatHttpErrorMessage } from '../../api/http';
+import { formatHttpErrorMessage, isTauriEnvironment } from '../../api/http';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 
 export const SyncTab: React.FC = () => {
   const embyServerCount = useAuthStore((s) => s.servers.length);
@@ -46,6 +47,7 @@ export const SyncTab: React.FC = () => {
       enabled: s.enabled,
       encryptionPassphrase: s.encryptionPassphrase,
       isSyncing: s.isSyncing,
+      lastSyncDiffSummary: s.lastSyncDiffSummary,
       lastSyncMessage: s.lastSyncMessage,
       lastSyncStatus: s.lastSyncStatus,
       lastSyncTime: s.lastSyncTime,
@@ -75,6 +77,10 @@ export const SyncTab: React.FC = () => {
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccessMsg, setImportSuccessMsg] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [isDraggingImportFile, setIsDraggingImportFile] = useState(false);
+  const [pendingOverwriteMode, setPendingOverwriteMode] = useState<
+    'upload_only' | 'download_only' | null
+  >(null);
 
   const [syncTesting, setSyncTesting] = useState(false);
   const [syncTestResult, setSyncTestResult] = useState<{
@@ -92,7 +98,51 @@ export const SyncTab: React.FC = () => {
   const downloadToastTimerRef = React.useRef<number | null>(null);
 
   useEffect(() => {
+    // 阻止页面级默认拖拽文件导航，避免在未命中拖放区时 WebView 跳转到原始文件
+    const preventWindowDrop = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', preventWindowDrop);
+    window.addEventListener('drop', preventWindowDrop);
+
+    let disposed = false;
+    let unlistenDragDrop: (() => void) | null = null;
+    if (isTauriEnvironment()) {
+      getCurrentWebview()
+        .onDragDropEvent((event) => {
+          if (disposed) return;
+          const payload = event.payload;
+          if (payload.type === 'enter' || payload.type === 'over') {
+            setIsDraggingImportFile(true);
+          } else if (payload.type === 'leave') {
+            setIsDraggingImportFile(false);
+          } else if (payload.type === 'drop') {
+            setIsDraggingImportFile(false);
+            const droppedJson = payload.paths?.find((p) => /\.json$/i.test(p));
+            if (droppedJson) {
+              setImportError(
+                '受桌面安全沙箱限制，无法直接读取拖入的文件路径，请点击上方区域选择该 .json 备份文件'
+              );
+            } else if (payload.paths && payload.paths.length > 0) {
+              setImportError('仅支持 .json 格式的 Nocta 配置备份文件');
+            }
+          }
+        })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenDragDrop = fn;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      disposed = true;
+      window.removeEventListener('dragover', preventWindowDrop);
+      window.removeEventListener('drop', preventWindowDrop);
+      unlistenDragDrop?.();
       if (downloadToastTimerRef.current) {
         clearTimeout(downloadToastTimerRef.current);
       }
@@ -116,7 +166,11 @@ export const SyncTab: React.FC = () => {
         setDownloadResult(null);
       }, 7000);
     } catch (e: any) {
-      alert(`导出备份文件失败: ${e.message}`);
+      window.dispatchEvent(
+        new CustomEvent('nocta:toast', {
+          detail: { message: `导出备份文件失败: ${e?.message || '未知错误'}`, type: 'error' },
+        })
+      );
     } finally {
       setExporting(false);
     }
@@ -133,15 +187,21 @@ export const SyncTab: React.FC = () => {
       setCopiedToast(true);
       setTimeout(() => setCopiedToast(false), 2000);
     } catch (e: any) {
-      alert(`复制失败: ${e.message}`);
+      window.dispatchEvent(
+        new CustomEvent('nocta:toast', {
+          detail: { message: `复制失败: ${e?.message || '未知错误'}`, type: 'error' },
+        })
+      );
     } finally {
       setExporting(false);
     }
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const loadImportFile = (file: File) => {
+    if (!file.name.toLowerCase().endsWith('.json') && file.type !== 'application/json') {
+      setImportError('仅支持 .json 格式的 Nocta 配置备份文件');
+      return;
+    }
     setImportFileName(file.name);
     setImportError(null);
     setImportSuccessMsg(null);
@@ -158,6 +218,12 @@ export const SyncTab: React.FC = () => {
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    loadImportFile(file);
   };
 
   const handleExecuteImport = async () => {
@@ -353,13 +419,59 @@ export const SyncTab: React.FC = () => {
                       {!importFileText ? (
                         <div
                           onClick={() => fileInputRef.current?.click()}
-                          className="border border-dashed border-white/20 hover:border-primary/60 rounded-xl p-5 text-center cursor-pointer transition bg-black/20 hover:bg-black/30 flex flex-col items-center justify-center space-y-2"
+                          onDragEnter={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setIsDraggingImportFile(true);
+                          }}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setIsDraggingImportFile(true);
+                          }}
+                          onDragLeave={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setIsDraggingImportFile(false);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setIsDraggingImportFile(false);
+                            const file = e.dataTransfer?.files?.[0];
+                            if (file) {
+                              loadImportFile(file);
+                            }
+                          }}
+                          className={`border border-dashed rounded-xl p-5 text-center cursor-pointer transition flex flex-col items-center justify-center space-y-2 ${
+                            isDraggingImportFile
+                              ? 'border-primary bg-primary/10'
+                              : 'border-white/20 hover:border-primary/60 bg-black/20 hover:bg-black/30'
+                          }`}
                         >
-                          <FileText className="w-6 h-6 text-gray-400" />
+                          <FileText
+                            className={`w-6 h-6 ${
+                              isDraggingImportFile ? 'text-primary' : 'text-gray-400'
+                            }`}
+                          />
                           <div className="text-xs text-gray-300">
-                            点击选择备份文件，或将 <span className="text-primary font-mono">.json</span> 拖入此处
+                            {isTauriEnvironment() ? (
+                              <>
+                                点击选择{' '}
+                                <span className="text-primary font-mono">.json</span> 备份文件
+                              </>
+                            ) : isDraggingImportFile ? (
+                              <span className="text-primary font-medium">松开即可导入备份文件</span>
+                            ) : (
+                              <>
+                                点击选择备份文件，或将{' '}
+                                <span className="text-primary font-mono">.json</span> 拖入此处
+                              </>
+                            )}
                           </div>
-                          <div className="text-[10px] text-gray-500">仅支持 Nocta 导出的有效配置备份文件</div>
+                          <div className="text-[10px] text-gray-500">
+                            仅支持 Nocta 导出的有效配置备份文件
+                          </div>
                         </div>
                       ) : (
                         <div className="space-y-3 bg-black/30 border border-white/10 rounded-xl p-3">
@@ -371,12 +483,16 @@ export const SyncTab: React.FC = () => {
                               </span>
                             </div>
                             <button
+                              type="button"
                               onClick={() => {
                                 setImportFileText(null);
                                 setImportFileName('');
                                 setImportPayloadPreview(null);
                                 setImportError(null);
                                 setImportSuccessMsg(null);
+                                if (fileInputRef.current) {
+                                  fileInputRef.current.value = '';
+                                }
                               }}
                               className="text-[11px] text-gray-400 hover:text-white underline cursor-pointer"
                             >
@@ -870,6 +986,11 @@ export const SyncTab: React.FC = () => {
                       {syncStore.lastSyncMessage && (
                         <div className="text-[11px] text-gray-400">{syncStore.lastSyncMessage}</div>
                       )}
+                      {syncStore.lastSyncDiffSummary && syncStore.lastSyncStatus === 'success' && (
+                        <div className="text-[11px] text-emerald-400/90 font-mono">
+                          变更摘要：{syncStore.lastSyncDiffSummary}
+                        </div>
+                      )}
                     </div>
 
                     <button
@@ -929,31 +1050,73 @@ export const SyncTab: React.FC = () => {
                       <span>立即同步 (双向智能合并)</span>
                     </button>
 
-                    <button
-                      onClick={() => {
-                        if (confirm('确定要将本机配置上传并覆盖远程备份吗？')) {
-                          handleSyncNow('upload_only');
-                        }
-                      }}
-                      disabled={syncStore.isSyncing}
-                      className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1.5"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>上传覆盖远程</span>
-                    </button>
+                    {pendingOverwriteMode === 'upload_only' ? (
+                      <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-xs">
+                        <span className="text-amber-300 text-[11px]">确认覆盖远程？</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingOverwriteMode(null);
+                            handleSyncNow('upload_only');
+                          }}
+                          disabled={syncStore.isSyncing}
+                          className="px-2 py-0.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-semibold text-[11px] transition cursor-pointer"
+                        >
+                          确认上传
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingOverwriteMode(null)}
+                          className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 text-gray-300 text-[11px] transition cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setPendingOverwriteMode('upload_only')}
+                        disabled={syncStore.isSyncing}
+                        className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1.5"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>上传覆盖远程</span>
+                      </button>
+                    )}
 
-                    <button
-                      onClick={() => {
-                        if (confirm('确定要从远端下载并覆盖本机所有配置吗？')) {
-                          handleSyncNow('download_only');
-                        }
-                      }}
-                      disabled={syncStore.isSyncing}
-                      className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1.5"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>从远程下载覆盖</span>
-                    </button>
+                    {pendingOverwriteMode === 'download_only' ? (
+                      <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-red-500/15 border border-red-500/35 text-xs">
+                        <span className="text-red-300 text-[11px]">确认覆盖本机？</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingOverwriteMode(null);
+                            handleSyncNow('download_only');
+                          }}
+                          disabled={syncStore.isSyncing}
+                          className="px-2 py-0.5 rounded-lg bg-red-500 hover:bg-red-400 text-white font-semibold text-[11px] transition cursor-pointer"
+                        >
+                          确认下载
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingOverwriteMode(null)}
+                          className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 text-gray-300 text-[11px] transition cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setPendingOverwriteMode('download_only')}
+                        disabled={syncStore.isSyncing}
+                        className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>从远程下载覆盖</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>

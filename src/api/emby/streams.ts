@@ -53,9 +53,87 @@ export function buildDirectStreamUrl(
   itemId: string,
   mediaSource: EmbyMediaSource,
   playSessionId: string,
-  accessToken: string
+  accessToken: string,
+  knownLineUrls?: string[]
 ): string {
-  return buildNativeDirectStreamUrl(serverUrl, itemId, mediaSource, playSessionId, accessToken);
+  return buildNativeDirectStreamUrl(
+    serverUrl,
+    itemId,
+    mediaSource,
+    playSessionId,
+    accessToken,
+    knownLineUrls
+  );
+}
+
+interface ParsedLineBase {
+  origin: string;
+  pathPrefix: string;
+}
+
+function parseKnownLineBases(lineUrls: Array<string | undefined | null>): ParsedLineBase[] {
+  const seen = new Set<string>();
+  const bases: ParsedLineBase[] = [];
+  for (const raw of lineUrls) {
+    if (!raw || !raw.trim()) continue;
+    try {
+      const normalized = normalizeServerUrl(raw);
+      const parsed = new URL(normalized);
+      const rawPrefix = parsed.pathname.replace(/\/+$/, '');
+      const pathPrefix = rawPrefix === '/' ? '' : rawPrefix;
+      const key = `${parsed.origin.toLowerCase()}|${pathPrefix.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      bases.push({ origin: parsed.origin, pathPrefix });
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  // 最长子路径前缀优先匹配，确保准确剥离源线路子路径
+  bases.sort((a, b) => b.pathPrefix.length - a.pathPrefix.length);
+  return bases;
+}
+
+function matchKnownLineBase(srcUrl: URL, knownBases: ParsedLineBase[]): ParsedLineBase | null {
+  const srcOriginLower = srcUrl.origin.toLowerCase();
+  const srcPathLower = srcUrl.pathname.toLowerCase();
+
+  for (const base of knownBases) {
+    if (base.origin.toLowerCase() !== srcOriginLower) continue;
+    if (!base.pathPrefix) return base;
+    const prefixLower = base.pathPrefix.toLowerCase();
+    if (srcPathLower === prefixLower || srcPathLower.startsWith(`${prefixLower}/`)) {
+      return base;
+    }
+  }
+
+  for (const base of knownBases) {
+    if (base.origin.toLowerCase() === srcOriginLower) {
+      return { origin: base.origin, pathPrefix: '' };
+    }
+  }
+
+  return null;
+}
+
+function hasSearchParamCaseInsensitive(params: URLSearchParams, names: string[]): boolean {
+  const targets = new Set(names.map((n) => n.toLowerCase()));
+  for (const key of params.keys()) {
+    if (targets.has(key.toLowerCase())) return true;
+  }
+  return false;
+}
+
+function stripLeadingPathPrefix(pathname: string, prefix: string): string {
+  if (!prefix) return pathname || '/';
+  const lowerPath = pathname.toLowerCase();
+  const lowerPrefix = prefix.toLowerCase();
+  if (lowerPath === lowerPrefix) return '/';
+  if (lowerPath.startsWith(`${lowerPrefix}/`)) {
+    const rest = pathname.slice(prefix.length);
+    return rest.startsWith('/') ? rest : `/${rest}`;
+  }
+  return pathname || '/';
 }
 
 function isLoopbackOrPrivateHost(rawUrl: string): boolean {
@@ -118,9 +196,15 @@ export function buildNativeDirectStreamUrl(
   itemId: string,
   mediaSource: EmbyMediaSource,
   playSessionId: string,
-  accessToken: string
+  accessToken: string,
+  knownLineUrls?: string[]
 ): string {
-  const directCandidate = resolveEmbyDirectStreamCandidate(serverUrl, mediaSource, accessToken);
+  const directCandidate = resolveEmbyDirectStreamCandidate(
+    serverUrl,
+    mediaSource,
+    accessToken,
+    knownLineUrls
+  );
   if (directCandidate) {
     return directCandidate;
   }
@@ -133,12 +217,35 @@ export function buildNativeDirectStreamUrl(
   );
 }
 
+const THIRD_PARTY_SIGNATURE_QUERY_KEYS = [
+  'x-amz-signature',
+  'x-amz-credential',
+  'x-amz-security-token',
+  'ossaccesskeyid',
+  'q-signature',
+  'q-sign-algorithm',
+  'x-cos-security-token',
+  'signature',
+  'auth_key',
+];
+
+function isLikelyEmbyOriginStreamUrl(url: URL): boolean {
+  if (hasSearchParamCaseInsensitive(url.searchParams, THIRD_PARTY_SIGNATURE_QUERY_KEYS)) {
+    return false;
+  }
+  return /(?:^|\/)(?:emby\/)?videos\/[^/]+\/stream(?:\.[^/?#]+)?$/i.test(url.pathname);
+}
+
 /**
  * 将绝对地址形式的 DirectStreamUrl 重写到目标备用线路 origin（切线热切时避免静默连回旧线路）
+ * - 传入 knownLineUrls 时严格校验原地址 origin 必须属于该服务器已配置的任一线路，避免误篡改外部 CDN / S3 签名直链；
+ * - 未传 knownLineUrls 时（兼容旧 2 参调用）仅对同 origin 或无第三方签名参数的标准 Emby /Videos/{id}/stream 路径执行重写；
+ * - 切换子路径部署线路时先剥离源线路子路径前缀，再拼接目标线路前缀并保留查询参数与 #fragment。
  */
 export function rebaseMediaSourceForServerUrl(
   mediaSource: EmbyMediaSource,
-  targetServerUrl: string
+  targetServerUrl: string,
+  knownLineUrls?: string[]
 ): EmbyMediaSource {
   const raw = mediaSource.DirectStreamUrl?.trim();
   if (!raw || !/^https?:\/\//i.test(raw)) {
@@ -147,15 +254,37 @@ export function rebaseMediaSourceForServerUrl(
   try {
     const srcUrl = new URL(raw);
     const targetBase = new URL(normalizeServerUrl(targetServerUrl));
-    const targetPathPrefix = targetBase.pathname.replace(/\/+$/, '');
-    let nextPath = srcUrl.pathname;
-    if (
-      targetPathPrefix &&
-      targetPathPrefix !== '/' &&
-      !nextPath.toLowerCase().startsWith(`${targetPathPrefix.toLowerCase()}/`)
-    ) {
-      nextPath = `${targetPathPrefix}${nextPath.startsWith('/') ? '' : '/'}${nextPath}`;
+    const hasExplicitKnownLines = Array.isArray(knownLineUrls) && knownLineUrls.length > 0;
+    const knownBases = parseKnownLineBases(
+      hasExplicitKnownLines ? [targetServerUrl, ...knownLineUrls] : [targetServerUrl]
+    );
+    const matchedSourceBase = matchKnownLineBase(srcUrl, knownBases);
+    if (!matchedSourceBase && (hasExplicitKnownLines || !isLikelyEmbyOriginStreamUrl(srcUrl))) {
+      // 外部第三方 CDN / S3 签名地址不属于服务器自身线路，保持原样避免破坏签名或误指 Emby 导致 404
+      return mediaSource;
     }
+
+    const strippedPath = matchedSourceBase
+      ? stripLeadingPathPrefix(srcUrl.pathname, matchedSourceBase.pathPrefix)
+      : srcUrl.pathname || '/';
+    const rawTargetPrefix = targetBase.pathname.replace(/\/+$/, '');
+    const targetPathPrefix = rawTargetPrefix === '/' ? '' : rawTargetPrefix;
+
+    let nextPath = strippedPath;
+    if (targetPathPrefix) {
+      if (
+        targetPathPrefix.toLowerCase().endsWith('/emby') &&
+        nextPath.toLowerCase().startsWith('/emby/')
+      ) {
+        nextPath = `${targetPathPrefix}${nextPath.slice(5)}`;
+      } else if (
+        !nextPath.toLowerCase().startsWith(`${targetPathPrefix.toLowerCase()}/`) &&
+        nextPath.toLowerCase() !== targetPathPrefix.toLowerCase()
+      ) {
+        nextPath = `${targetPathPrefix}${nextPath.startsWith('/') ? '' : '/'}${nextPath}`;
+      }
+    }
+
     const rebased = `${targetBase.origin}${nextPath}${srcUrl.search}${srcUrl.hash}`;
     return { ...mediaSource, DirectStreamUrl: rebased };
   } catch {
@@ -165,12 +294,14 @@ export function rebaseMediaSourceForServerUrl(
 
 /**
  * 解析服务端 PlaybackInfo 返回的 DirectStreamUrl 作为无转码直连地址
- * 严格排除含 VideoCodec/AudioCodec/TranscodingProtocol 的转码流，防止触发服务端转码
+ * 严格排除含 VideoCodec/AudioCodec/TranscodingProtocol 的转码流，防止触发服务端转码；
+ * 对外部跨域绝对直链（如预签名 S3/OSS/CDN）严禁附加 api_key / static=true，防止凭据泄露与破坏签名。
  */
 export function resolveEmbyDirectStreamCandidate(
   serverUrl: string,
   mediaSource: EmbyMediaSource,
-  accessToken: string
+  accessToken: string,
+  knownLineUrls?: string[]
 ): string | null {
   const raw = mediaSource.DirectStreamUrl?.trim();
   if (!raw) return null;
@@ -179,28 +310,61 @@ export function resolveEmbyDirectStreamCandidate(
     return null;
   }
 
-  let joined: string;
+  let parsed: URL;
+  let belongsToServerLine = false;
+
   if (/^https?:\/\//i.test(raw)) {
-    joined = raw;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (
+      hasSearchParamCaseInsensitive(parsed.searchParams, [
+        'VideoCodec',
+        'AudioCodec',
+        'TranscodingProtocol',
+      ])
+    ) {
+      return null;
+    }
+    const knownBases = parseKnownLineBases(
+      knownLineUrls && knownLineUrls.length > 0 ? [serverUrl, ...knownLineUrls] : [serverUrl]
+    );
+    belongsToServerLine = matchKnownLineBase(parsed, knownBases) !== null;
+    if (!belongsToServerLine) {
+      // 跨域外部直链直接原样返回，避免附加 Emby 令牌或破坏第三方签名参数
+      return raw;
+    }
   } else if (raw.startsWith('/')) {
     const base = normalizeServerUrl(serverUrl);
-    joined =
+    const joined =
       base.toLowerCase().endsWith('/emby') && raw.toLowerCase().startsWith('/emby/')
         ? `${base}${raw.slice(5)}`
         : `${base}${raw}`;
+    try {
+      parsed = new URL(joined);
+    } catch {
+      return null;
+    }
+    belongsToServerLine = true;
   } else {
     return null;
   }
 
-  if (!/[?&]static=/i.test(joined)) {
-    joined += `${joined.includes('?') ? '&' : '?'}static=true`;
+  if (belongsToServerLine) {
+    if (!hasSearchParamCaseInsensitive(parsed.searchParams, ['static'])) {
+      parsed.searchParams.set('static', 'true');
+    }
+    if (
+      accessToken &&
+      !hasSearchParamCaseInsensitive(parsed.searchParams, ['api_key', 'X-Emby-Token'])
+    ) {
+      parsed.searchParams.set('api_key', accessToken);
+    }
   }
 
-  if (accessToken && !/[?&](api_key|X-Emby-Token)=/i.test(joined)) {
-    joined += `${joined.includes('?') ? '&' : '?'}api_key=${encodeURIComponent(accessToken)}`;
-  }
-
-  return joined;
+  return parsed.toString();
 }
 
 /**
@@ -212,11 +376,12 @@ export function resolveEmbyFallbackStreamCandidates(
   mediaSource: EmbyMediaSource,
   playSessionId: string,
   accessToken: string,
-  currentUrl?: string | null
+  currentUrl?: string | null,
+  knownLineUrls?: string[]
 ): string[] {
   const base = normalizeServerUrl(serverUrl);
   const rawCandidates: Array<string | null | undefined> = [
-    resolveEmbyDirectStreamCandidate(serverUrl, mediaSource, accessToken),
+    resolveEmbyDirectStreamCandidate(serverUrl, mediaSource, accessToken, knownLineUrls),
     buildStandardEmbyStaticStreamUrl(serverUrl, itemId, mediaSource, playSessionId, accessToken),
   ];
 

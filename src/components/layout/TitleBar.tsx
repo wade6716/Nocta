@@ -74,12 +74,38 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
 
   useEffect(() => {
     if (!isTauri) return;
+    let disposed = false;
+    let unlistenResize: (() => void) | null = null;
     try {
       const appWindow = getCurrentWindow();
-      appWindow.isMaximized().then(setIsMaximized);
+      const syncMaximized = () => {
+        appWindow
+          .isMaximized()
+          .then((max) => {
+            if (!disposed) setIsMaximized(max);
+          })
+          .catch(() => {});
+      };
+      syncMaximized();
+      appWindow
+        .onResized(() => {
+          syncMaximized();
+        })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenResize = fn;
+          }
+        })
+        .catch(() => {});
     } catch (e) {
       console.warn(e);
     }
+    return () => {
+      disposed = true;
+      unlistenResize?.();
+    };
   }, [isTauri]);
 
   const handleMinimize = async () => {
@@ -227,7 +253,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
           <div
             className={`relative p-0.5 rounded-full inline-grid grid-cols-2 items-center transition-all duration-300 ${
               isHeroOverlay
-                ? 'preserve-dark bg-black/28 backdrop-blur-2xl'
+                ? 'preserve-dark bg-black/[0.28] backdrop-blur-2xl'
                 : 'bg-black/[0.055] dark:bg-white/[0.08]'
             }`}
             role="tablist"
@@ -317,7 +343,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
           </>
         ) : (
           <button
-            onClick={() => navigate(hasUpdate ? '/settings?tab=about' : '/settings')}
+            onClick={() => navigate(hasUpdate ? '/settings?tab=about' : '/settings?tab=sync')}
             className={`relative flex items-center space-x-1.5 px-3 py-1.5 rounded-full transition cursor-pointer text-xs font-medium ${
               isHeroOverlay
                 ? 'preserve-dark bg-black/25 hover:bg-black/40 backdrop-blur-xl text-white/95'

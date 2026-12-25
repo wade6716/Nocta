@@ -169,10 +169,9 @@ function dedupeBySeriesOrder<T extends ContinueWatchingItemLike>(items: T[]): T[
 
     if (item.Type === 'Series' || item.Type === 'Episode') {
       const { idKey: seriesIdKey, nameKey: seriesNameKey } = getSeriesKeys(item);
-      if (
-        (seriesIdKey && seenSeriesIds.has(seriesIdKey)) ||
-        (seriesNameKey && seenSeriesNames.has(seriesNameKey))
-      ) {
+      if (seriesIdKey) {
+        if (seenSeriesIds.has(seriesIdKey)) continue;
+      } else if (seriesNameKey && seenSeriesNames.has(seriesNameKey)) {
         continue;
       }
       if (idKey) seenItemIds.add(idKey);

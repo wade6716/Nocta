@@ -14,6 +14,7 @@ import {
   comparePlaybackActivity,
   mergeServerPlaybackHistory,
 } from '../../utils/continueWatchingUtils';
+import { registerPageCacheClearHook } from '../../services/pageCache';
 import {
   type EmbyItem,
   type FederatedHistoryServerStat,
@@ -31,6 +32,18 @@ import {
 const USER_VIEWS_CACHE_TTL_MS = 5 * 60 * 1000;
 const userViewsCache = new Map<string, { views: EmbyItem[]; fetchedAt: number }>();
 
+registerPageCacheClearHook(() => {
+  userViewsCache.clear();
+});
+
+const EXCLUDED_SEARCH_COLLECTION_TYPES = new Set([
+  'music',
+  'photos',
+  'books',
+  'audiobooks',
+  'playlists',
+]);
+
 async function getCachedSearchViews(
   serverUrl: string,
   userId: string,
@@ -46,7 +59,7 @@ async function getCachedSearchViews(
   try {
     const viewsRes = await getUserViews(serverUrl, userId, accessToken);
     const valid = (viewsRes.Items || []).filter(
-      (v) => v.CollectionType !== 'music' && v.CollectionType !== 'photos'
+      (v) => !EXCLUDED_SEARCH_COLLECTION_TYPES.has((v.CollectionType || '').trim().toLowerCase())
     );
     userViewsCache.set(cacheKey, { views: valid, fetchedAt: Date.now() });
     return valid;
@@ -451,10 +464,11 @@ export async function getFederatedPlaybackHistory(
   limitPerServer = 30,
   options?: {
     timeoutMs?: number;
+    signal?: AbortSignal;
     onServerResult?: (payload: { stat: FederatedHistoryServerStat; items: EmbyItem[] }) => void;
   }
 ): Promise<FederatedPlaybackHistoryResponse> {
-  if (targets.length === 0) {
+  if (targets.length === 0 || options?.signal?.aborted) {
     return { items: [], stats: [] };
   }
 
@@ -481,27 +495,48 @@ export async function getFederatedPlaybackHistory(
       };
     }
 
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        controller.abort();
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const [resumeRes, nextUpItems, recentItems] = await Promise.race([
         Promise.all([
           getResumeItems(target.url, target.userId, target.accessToken, limitPerServer, {
             throwOnError: true,
+            signal: controller.signal,
           }),
-          getNextUpEpisodes(
-            target.url,
-            target.userId,
-            target.accessToken,
-            nextUpLimit
-          ).catch(() => [] as EmbyItem[]),
+          getNextUpEpisodes(target.url, target.userId, target.accessToken, nextUpLimit, {
+            signal: controller.signal,
+          }).catch(() => [] as EmbyItem[]),
           getRecentlyPlayedItems(target.url, target.userId, target.accessToken, recentFetchLimit, {
             throwOnError: true,
+            signal: controller.signal,
           }),
         ]),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('请求超时')), timeoutMs);
+          timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(new Error('请求超时'));
+          }, timeoutMs);
         }),
       ]);
+
+      if (options?.signal?.aborted) {
+        return null;
+      }
+      if (timedOut) {
+        throw new Error('请求超时');
+      }
 
       const mergedBySeries = mergeServerPlaybackHistory({
         resumeItems: resumeRes.Items || [],
@@ -530,6 +565,9 @@ export async function getFederatedPlaybackHistory(
         items: mergedBySeries,
       };
     } catch (err: any) {
+      if (options?.signal?.aborted) {
+        return null;
+      }
       const durationMs = Math.round(performance.now() - startTime);
       console.warn(`[getFederatedPlaybackHistory] Server ${target.name} (${target.id}) error:`, err);
       const stat: FederatedHistoryServerStat = {
@@ -538,7 +576,7 @@ export async function getFederatedPlaybackHistory(
         ok: false,
         count: 0,
         durationMs,
-        error: err?.message || '连接失败或超时',
+        error: timedOut ? '请求超时' : err?.message || '连接失败或超时',
       };
       options?.onServerResult?.({ stat, items: [] });
       return {
@@ -547,6 +585,9 @@ export async function getFederatedPlaybackHistory(
       };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
   });
 
@@ -555,7 +596,7 @@ export async function getFederatedPlaybackHistory(
   const allItems: EmbyItem[] = [];
 
   for (const s of settled) {
-    if (s.status === 'fulfilled') {
+    if (s.status === 'fulfilled' && s.value) {
       const { items, ...stat } = s.value;
       stats.push(stat);
       allItems.push(...items);
@@ -580,10 +621,11 @@ export async function getFederatedFavoriteVideoItems(
   limitPerServer = 60,
   options?: {
     timeoutMs?: number;
+    signal?: AbortSignal;
     onServerResult?: (payload: { stat: FederatedHistoryServerStat; items: EmbyItem[] }) => void;
   }
 ): Promise<FederatedPlaybackHistoryResponse> {
-  if (targets.length === 0) {
+  if (targets.length === 0 || options?.signal?.aborted) {
     return { items: [], stats: [] };
   }
 
@@ -604,16 +646,39 @@ export async function getFederatedFavoriteVideoItems(
       return { ...stat, items: [] as EmbyItem[] };
     }
 
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        controller.abort();
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const rawItems = await Promise.race([
         getFavoriteVideoItems(target.url, target.userId, target.accessToken, limitPerServer, {
           throwOnError: true,
+          signal: controller.signal,
         }),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('请求超时')), timeoutMs);
+          timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(new Error('请求超时'));
+          }, timeoutMs);
         }),
       ]);
+
+      if (options?.signal?.aborted) {
+        return null;
+      }
+      if (timedOut) {
+        throw new Error('请求超时');
+      }
 
       const scopedItems = rawItems
         .map((it) => ({
@@ -635,6 +700,9 @@ export async function getFederatedFavoriteVideoItems(
       options?.onServerResult?.({ stat, items: scopedItems });
       return { ...stat, items: scopedItems };
     } catch (err: any) {
+      if (options?.signal?.aborted) {
+        return null;
+      }
       const durationMs = Math.round(performance.now() - startTime);
       console.warn(
         `[getFederatedFavoriteVideoItems] Server ${target.name} (${target.id}) error:`,
@@ -646,12 +714,15 @@ export async function getFederatedFavoriteVideoItems(
         ok: false,
         count: 0,
         durationMs,
-        error: err?.message || '连接失败或超时',
+        error: timedOut ? '请求超时' : err?.message || '连接失败或超时',
       };
       options?.onServerResult?.({ stat, items: [] });
       return { ...stat, items: [] as EmbyItem[] };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
   });
 
@@ -660,7 +731,7 @@ export async function getFederatedFavoriteVideoItems(
   const allItems: EmbyItem[] = [];
 
   for (const s of settled) {
-    if (s.status === 'fulfilled') {
+    if (s.status === 'fulfilled' && s.value) {
       const { items, ...stat } = s.value;
       stats.push(stat);
       allItems.push(...items);

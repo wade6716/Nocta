@@ -180,8 +180,9 @@ export const usePlaybackSyncStore = create<PlaybackSyncStoreState>((set, get) =>
     // 仅开启云同步时才写删除墓碑并触发云同步，防止本地关闭云同步时的清理操作误删远端记录
     if (state.settings.syncViaCloud) {
       const now = Date.now();
+      const minTs = removed.updatedAt > 0 ? removed.updatedAt + 1 : undefined;
       for (const derivedKey of collectCanonicalRecordKeys(removed)) {
-        touchConfigMapEntry('watchHistory', derivedKey, now);
+        touchConfigMapEntry('watchHistory', derivedKey, now, minTs);
       }
       notifyLocalConfigMutated('watch_history_ledger');
     }
@@ -199,8 +200,9 @@ export const usePlaybackSyncStore = create<PlaybackSyncStoreState>((set, get) =>
     if (state.settings.syncViaCloud) {
       const now = Date.now();
       for (const rec of allRecs) {
+        const minTs = rec.updatedAt > 0 ? rec.updatedAt + 1 : undefined;
         for (const derivedKey of collectCanonicalRecordKeys(rec)) {
-          touchConfigMapEntry('watchHistory', derivedKey, now);
+          touchConfigMapEntry('watchHistory', derivedKey, now, minTs);
         }
       }
       notifyLocalConfigMutated('watch_history_ledger');

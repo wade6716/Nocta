@@ -15,7 +15,7 @@ import { isTauriEnvironment } from '../../api/http';
 import { extractHostFromUrl } from '../../services/embyHostCollector';
 import { useAuthStore, type SavedServer } from '../../stores/useAuthStore';
 import { usePlayerStore } from '../../stores/usePlayerStore';
-import { resolveServerPlaybackProxyOptions } from '../../utils/serverLines';
+import { getServerAllLines, resolveServerPlaybackProxyOptions } from '../../utils/serverLines';
 import { resolveMpvProxyDetailed } from '../MpvPlayerEngine';
 import { buildStreamUrlForEngine, fetchAndPreparePlaybackSession } from '../playbackSessionService';
 import {
@@ -382,7 +382,8 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
           mediaSource,
           playSessionId,
           currentServer.accessToken,
-          upstreamStreamUrlRef.current || currentStreamUrl
+          upstreamStreamUrlRef.current || currentStreamUrl,
+          getServerAllLines(currentServer).map((l) => l.url)
         )
       : [];
   const directStreamCandidate = fallbackStreamCandidates[0] || null;
@@ -622,7 +623,8 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
             mediaSource,
             playSessionId,
             liveServer.accessToken,
-            target
+            target,
+            getServerAllLines(liveServer).map((l) => l.url)
           ).slice(0, 2);
 
           for (const candidateUrl of candidates) {
@@ -1143,7 +1145,8 @@ export function useStreamDiagnosticsAndRelay(opts: UseStreamDiagnosticsAndRelayO
       mediaSource,
       playSessionId,
       currentServer.accessToken,
-      engineType
+      engineType,
+      getServerAllLines(currentServer).map((l) => l.url)
     );
     upstreamStreamUrlRef.current = directUrl;
     setCurrentStreamUrl(directUrl);

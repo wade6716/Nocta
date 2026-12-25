@@ -249,6 +249,7 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
     gridWidth: typeof window !== 'undefined' ? Math.max(320, window.innerWidth - 280) : 1000,
     scrollTop: 0,
     viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 800,
+    measuredRowHeight: 0,
   }));
 
   useLayoutEffect(() => {
@@ -258,8 +259,22 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
     if (!scrollParent) return;
 
     let rafId: number | null = null;
+    let observedChild: Element | null = null;
+    let ro: ResizeObserver | null = null;
+
+    const syncObservedChild = () => {
+      if (!ro) return;
+      const firstChild = gridEl.firstElementChild;
+      if (firstChild !== observedChild) {
+        if (observedChild) ro.unobserve(observedChild);
+        observedChild = firstChild;
+        if (observedChild) ro.observe(observedChild);
+      }
+    };
+
     const measure = () => {
       rafId = null;
+      syncObservedChild();
       const gRect = gridEl.getBoundingClientRect();
       const sRect = scrollParent.getBoundingClientRect();
       const relativeTop = Math.max(0, sRect.top - gRect.top);
@@ -267,19 +282,30 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
       const nextWidth = Math.max(240, gridEl.clientWidth || sRect.width);
       const nextVh = scrollParent.clientHeight || window.innerHeight || 800;
 
-      setLayout((prev) =>
-        prev.columns === nextCols &&
-        Math.abs(prev.gridWidth - nextWidth) < 4 &&
-        Math.abs(prev.scrollTop - relativeTop) < 8 &&
-        Math.abs(prev.viewportHeight - nextVh) < 8
-          ? prev
-          : {
-              columns: nextCols,
-              gridWidth: nextWidth,
-              scrollTop: relativeTop,
-              viewportHeight: nextVh,
-            }
-      );
+      const firstChild = gridEl.firstElementChild as HTMLElement | null;
+      const firstChildHeight = firstChild ? firstChild.getBoundingClientRect().height : 0;
+      const nextMeasuredRowHeight = firstChildHeight > 40 ? firstChildHeight + gapPx : 0;
+
+      setLayout((prev) => {
+        const effectiveMeasured =
+          nextMeasuredRowHeight > 0 ? nextMeasuredRowHeight : prev.measuredRowHeight;
+        if (
+          prev.columns === nextCols &&
+          Math.abs(prev.gridWidth - nextWidth) < 4 &&
+          Math.abs(prev.scrollTop - relativeTop) < 8 &&
+          Math.abs(prev.viewportHeight - nextVh) < 8 &&
+          Math.abs(prev.measuredRowHeight - effectiveMeasured) < 0.5
+        ) {
+          return prev;
+        }
+        return {
+          columns: nextCols,
+          gridWidth: nextWidth,
+          scrollTop: relativeTop,
+          viewportHeight: nextVh,
+          measuredRowHeight: effectiveMeasured,
+        };
+      });
     };
 
     const schedule = () => {
@@ -287,29 +313,35 @@ export function useVirtualPosterGrid(options: UseVirtualPosterGridOptions) {
       rafId = window.requestAnimationFrame(measure);
     };
 
-    measure();
-    scrollParent.addEventListener('scroll', schedule, { passive: true });
-    window.addEventListener('resize', schedule, { passive: true });
-    let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(schedule);
       ro.observe(gridEl);
       ro.observe(scrollParent);
+      syncObservedChild();
     }
+
+    measure();
+    // Keep-Alive 恢复激活时父容器 useLayoutEffect 可能晚于子组件恢复 scrollTop，补一帧校验避免首帧闪烁
+    schedule();
+    scrollParent.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule, { passive: true });
 
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       scrollParent.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       ro?.disconnect();
+      observedChild = null;
     };
-  }, [enabled, active, itemCount, gridNode]);
+  }, [enabled, active, itemCount, gridNode, gapPx]);
 
   const cardWidth = Math.max(
     80,
     (layout.gridWidth - gapPx * Math.max(0, layout.columns - 1)) / Math.max(1, layout.columns)
   );
-  const rowHeight = Math.round(cardWidth * 1.5 + metaHeightPx + gapPx);
+  const estimatedRowHeight = Math.round(cardWidth * 1.5 + metaHeightPx + gapPx);
+  const rowHeight =
+    layout.measuredRowHeight > 40 ? layout.measuredRowHeight : estimatedRowHeight;
   const rowCount = Math.ceil(itemCount / Math.max(1, layout.columns));
 
   const range = useMemo<VirtualRange>(() => {

@@ -1,10 +1,14 @@
 # Nocta (诺塔) · 项目核心架构与上下文记忆 (Project Memory)
 
-> 本文件持久记录 Nocta 播放器项目的核心架构、关键业务规则、排坑指南与配置约束，供后续所有 AI 会话与协同开发使用。
+> 本文件按时间顺序归档 Nocta 播放器项目的历史迭代脉络与背景决策（截至 `v0.3.27` 阶段）。
+>
+> **⚠️ 权威性声明**：文中多处早期章节（如 React 18 / HLS.js、`file-loaded` seek、`NSStatusWindowLevel`、仅首页切服、`default.json`、`preload.rs`、`opt-level = 2` 等）已被后续版本重构或明令禁止。**所有现行硬性约束、架构红线与最新实现一律以 [`AGENTS.md`](AGENTS.md) 为唯一权威标准。**
 
 ---
 
 ## 1. 项目基本概况与命名
+
+> **⚠️ 历史记录提示（部分已过时）**：前端已升级至 **React 19**，且已彻底移除 **HLS.js** 与一切服务端转码逻辑（现为 `libmpv` / HTML5 100% `static=true` 零转码原画直出，详见 [`AGENTS.md`](AGENTS.md) §二.1）。
 
 - **应用名称**：`Nocta` · `诺塔`
   - 英文名：Nocta（源自拉丁语 Nox 夜晚，发音 /ˈnɒktə/）
@@ -174,6 +178,8 @@ pnpm tauri build
 ---
 
 ## 7. GitHub Actions 自动化 CI/CD 与发版流程
+
+> **⚠️ 历史记录提示（已由现行 CI/CD 规范替代）**：现行 `ci.yml` 已恢复 `push: [main]`、`pull_request` 自动触发并增加版本同步与测试类型校验；`release.yml` 仅监听 `push: [main]` 与 `workflow_dispatch`（禁 `push.tags`），Windows 改为 `ubuntu-24.04` + `cargo-xwin`，macOS Intel 改为 `macos-15` 交叉编译，新建 Release 改为 `draft: true` 待 6 平台签名校验齐全后发布，更新日志改由 `scripts/generate-release-notes.mjs` 生成。现行规范以 [`AGENTS.md`](AGENTS.md) §二.8 为准。
 
 ### 7.1 CI 流水线 (`.github/workflows/ci.yml`)
 - **触发条件**：手动触发（`workflow_dispatch`），已关闭 `push` 和 `pull_request` 自动触发以节约构建配额并避免每次推送自动触发耗时检查；
@@ -365,6 +371,8 @@ pnpm tauri build
 
 ## 14. Tauri v2 HTTP 插件 URL 作用域端口与通配规范 (WHATWG URLPattern Port Whitelisting)
 
+> **⚠️ 历史记录提示（文件路径已迁移）**：单体 `src-tauri/capabilities/default.json` 已删除，现已拆分为主窗口 [`src-tauri/capabilities/main.json`](src-tauri/capabilities/main.json) 与最小权限浮层 [`src-tauri/capabilities/osd-overlay.json`](src-tauri/capabilities/osd-overlay.json)（参见 [`AGENTS.md`](AGENTS.md) §二.5）。
+
 ### 14.1 默认端口拦截陷阱
 - Tauri v2 底层采用 WHATWG URLPattern 解析 HTTP 作用域。当在 `capabilities/default.json` 配置 `{ "url": "http://**" }` 时，其协议默认端口被固定为 80（HTTPS 为 443）；
 - 当应用向非 80/443 的端口请求时（例如本地 danmu_api `http://127.0.0.1:9321/...`、自建 Emby `http://ip:8096/...`），URLPattern 判定端口不匹配直接阻断，抛出 `[Tauri HTTP Error] url not allowed on the configured scope` 且弹幕匹配与图片请求失败。
@@ -399,6 +407,8 @@ pnpm tauri build
 ---
 
 ## 16. MPV 原生硬解起播生命周期、异步定点 Seek 与错误回退隔离规范 (MPV Load/Seek Lifecycle & Error Fallback)
+
+> **⚠️ 历史记录提示（部分方案已废弃并明令禁止）**：本节 16.2 中「监听 `file-loaded` 兜底 `seek`」与旧版 MP4 Remux 回退已被现行红线**严厉禁止**（会导致 302/MKV 续播废除 Range 从 byte 0 狂拖）。现行实现严禁 `file-loaded` 下发 `seek` 与 `force-seekable: 'yes'`，且 100% 零转码，详见 [`AGENTS.md`](AGENTS.md) §二.2。
 
 ### 16.1 偶发黑屏与误报“正在进行轻量 MP4 兼容重封装”的根因剖析
 1. **`loadfile` 后同步 `seek` 导致有进度视频必现抛错**：
@@ -497,6 +507,8 @@ pnpm tauri build
 
 ## 21. macOS 原生全屏 OSD 独立浮层 (Fullscreen OSD Overlay)
 
+> **⚠️ 历史记录提示（窗口层级方案已废弃并明令禁止）**：本节所述「独立窗口 + `NSStatusWindowLevel` + `orderFrontRegardless`」会在 `Ctrl+←` 切换桌面时导致浮层泄漏至普通桌面，已被 [`AGENTS.md`](AGENTS.md) §二.3 **严厉禁止**。现行实现须以 `addChildWindow:ordered:NSWindowAbove` 绑定全屏主窗口、显式启用 `FullScreenAuxiliary | IgnoresCycle | Managed`，并监听 `NSWorkspaceActiveSpaceDidChangeNotification` 校验 `[main isOnActiveSpace]`。
+
 - **问题现象**：改为原生全屏后，视频正常但底部进度条/控制栏消失。排查确认不是 React 显隐逻辑或 CSS，而是原生全屏 Space 中 mpv 的 `FullScreenAuxiliary` 子窗口被 Window Server 抬到主窗口之上，WebView 的 OSD/弹幕被整块视频遮挡；`NSWindowBelow` 排序与定时校正无法改变全屏合成器的层级。
 - **架构选择**：macOS + MPV + 原生全屏时，启用第二个透明 Tauri 窗口 `osd-overlay` 作为交互浮层：
   - 通过 `tauri::WebviewWindowBuilder` 创建 `index.html?osd=1`，透明、无边框、无阴影、`always_on_top`、初始隐藏；
@@ -587,6 +599,8 @@ pnpm tauri build
 
 ## 28. 继续观看独立跨服列表页与「仅首页切换 Emby 服务器」约束 (2026-11-20)
 
+> **⚠️ 历史记录提示（切服限制已解除）**：「仅允许在首页切换服务器」的旧约束已废除；现行版本支持全站任意路由切服/切线，并统一经 `setCurrentServer` / `switchServerLine` 清理媒体库缓存与 SWR 页面缓存（详见 [`AGENTS.md`](AGENTS.md) §二.1）。
+
 - **跨服播放记录聚合接口（[`embyClient.ts`](file:///d:/wade/code/emby-tauri-player/src/api/embyClient.ts)）**：为 `getResumeItems` / `getRecentlyPlayedItems` 增加可选 `throwOnError` 参数以区分网络离线与空列表，并新增导出 `getFederatedPlaybackHistory` 并发汇总多台 Emby 服务器的续播断点与最近播放历史（过滤非视频、按单服折叠同剧集多集、注入 `ServerId`/`ServerName`/`ServerUrl` 并按活跃度排序）。
 - **独立「继续观看与最近播放」页面（[`ContinueWatchingPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/ContinueWatchingPage.tsx)、[`App.tsx`](file:///d:/wade/code/emby-tauri-player/src/App.tsx)、[`Sidebar.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/layout/Sidebar.tsx)）**：新增 `/continue-watching` 路由及侧边栏入口，以单列横向卡片列表形式展示各服务器播放进度、剩余时间、体积与详情，支持按服务器、进行中/已看完与关键词过滤，支持跨服点击直连起播或跳转详情。
 - **仅允许在首页切换服务器与切服重拉闭环（[`TitleBar.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/layout/TitleBar.tsx)、[`ServerSwitcherDropdown.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/layout/ServerSwitcherDropdown.tsx)、[`SettingsPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/SettingsPage.tsx)、[`EmbyServerModal.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/settings/EmbyServerModal.tsx)、[`LoginPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/LoginPage.tsx)、[`useAuthStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/useAuthStore.ts)、[`useMediaStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/useMediaStore.ts)、[`HomePage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/HomePage.tsx)）**：非首页隐藏顶栏切服下拉与弹窗切换入口、移除设置页切服按钮；修复 `setCurrentServer` 原地变异，通过 `clearMediaCache` 自增 `cacheVersion` + `HomePage` `loadReqIdRef` 竞态锁，实现切服后清除旧缓存、置顶首页并全量刷新新服媒体库。
@@ -606,6 +620,8 @@ pnpm tauri build
 - **打包压缩与 Cargo 精简**：[`src-tauri/tauri.conf.json`](file:///d:/wade/code/emby-tauri-player/src-tauri/tauri.conf.json) 为 Windows NSIS 启用 `compression: "zlib"` 替代单线程 `lzma` 压缩 101MB `libmpv-2.dll`；[`src-tauri/Cargo.toml`](file:///d:/wade/code/emby-tauri-player/src-tauri/Cargo.toml) 精简为 `crate-type = ["rlib"]` 移除桌面端无用的 `staticlib`/`cdylib` 链接开销。
 
 ## 31. 内存时长缓冲与下一集纯内存智能预加载（跳过片头、可调触发与自动释内存）(2026-11-21)
+
+> **⚠️ 历史记录提示（模块路径已重构）**：单体 `src-tauri/src/preload.rs` 已在 Phase 2B 删除，拆分迁移至 [`src-tauri/src/stream/`](src-tauri/src/stream/) 模块群（同样适用于第 32、33 节中对 `preload.rs` 的引用，详见第 36 节及 [`AGENTS.md`](AGENTS.md) §二.2）。
 
 - **统一按时长缓冲（默认 5 分钟）与内存安全上限**：
   - [`usePlayerStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/usePlayerStore.ts) & [`configBackupService.ts`](file:///d:/wade/code/emby-tauri-player/src/services/configBackupService.ts)：新增 `bufferDurationSeconds`（默认 `300s` = 5 分钟，`60~1800s`）、`preloadNextEnabled`（默认 `true`）、`preloadNextDurationSeconds`（默认 `300s` = 5 分钟，`60~1800s`）、`cacheMemoryCapMB`（默认 `1024 MB` = `1G`，设置档位含 `256M / 512M / 1G / 1.5G / 2G`）、`preloadTriggerMode`（`smart` / `buffer_ready` / `remaining_time` / `progress`）及对应 3 项可调阈值，纳入持久化、校验钳制及导出/导入/同步。
@@ -642,6 +658,8 @@ pnpm tauri build
   - 验证通过：`cargo test --manifest-path src-tauri/Cargo.toml`（20/20 passed）、`cargo check`、`pnpm build`（0 errors）与 `tsx` 单元测试。
 
 ## 34. GitHub Actions 多端构建二次提速：Linux `cargo-xwin` 交叉编译 Windows NSIS、`main` 自动发版热缓存闭环与 Release Profile 调优 (2026-11-23)
+
+> **⚠️ 历史记录提示（`[profile.release]` 与触发配置已更新）**：自 `v0.3.31` 起 `src-tauri/Cargo.toml` 的 `[profile.release]` 已升级为 `opt-level = 3`、`codegen-units = 1`、`lto = "thin"`、`strip = "symbols"`；且 `release.yml` 已移除 `push: tags: ['v*']`（仅监听 `push: [main]` 与 `workflow_dispatch`），以 [`AGENTS.md`](AGENTS.md) §二.8 为准。
 
 - **根因排查（34m 37s，Windows 独占 15m 40s）**：
   - `v0.1.0-alpha.11` ~ `alpha.14` 连续以 `push tag` 发版且 `release.yml` 曾移除 `save-if: github.ref == 'refs/heads/main'`，导致 `main` 作用域长期空缓存、4 端 100% 冷编译且每次结尾白传 4 份下个 Tag 读不到的“死缓存”；

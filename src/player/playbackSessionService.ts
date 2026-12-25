@@ -11,11 +11,14 @@ import {
   ticksToSeconds,
 } from '../api/embyClient';
 import { isTauriEnvironment } from '../api/http';
+import { getServerAllLines, type ServerBackupLine } from '../utils/serverLines';
 
 export interface PlaybackServerTarget {
   url: string;
   userId: string;
   accessToken: string;
+  primaryUrl?: string;
+  backupLines?: ServerBackupLine[];
 }
 
 export interface MediaSourceQualityScore {
@@ -316,11 +319,26 @@ export function buildStreamUrlForEngine(
   mediaSource: EmbyMediaSource,
   playSessionId: string,
   accessToken: string,
-  engineType: 'mpv' | 'html5'
+  engineType: 'mpv' | 'html5',
+  knownLineUrls?: string[]
 ): string {
   return engineType === 'mpv' && isTauriEnvironment()
-    ? buildNativeDirectStreamUrl(serverUrl, itemId, mediaSource, playSessionId, accessToken)
-    : buildDirectStreamUrl(serverUrl, itemId, mediaSource, playSessionId, accessToken);
+    ? buildNativeDirectStreamUrl(
+        serverUrl,
+        itemId,
+        mediaSource,
+        playSessionId,
+        accessToken,
+        knownLineUrls
+      )
+    : buildDirectStreamUrl(
+        serverUrl,
+        itemId,
+        mediaSource,
+        playSessionId,
+        accessToken,
+        knownLineUrls
+      );
 }
 
 /**
@@ -360,13 +378,15 @@ export async function fetchAndPreparePlaybackSession(
     throw new Error('未找到可播放的视频资源');
   }
 
+  const knownLineUrls = getServerAllLines(server).map((l) => l.url);
   const streamUrl = buildStreamUrlForEngine(
     server.url,
     detail.Id,
     mediaSource,
     pbInfo.PlaySessionId,
     server.accessToken,
-    engineType
+    engineType,
+    knownLineUrls
   );
 
   const { audioTracks, subtitleTracks } = mapStreamTracks(

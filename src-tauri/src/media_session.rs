@@ -480,24 +480,105 @@ mod windows_audio {
     }
 }
 
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct RawAudioRouteTransition {
+    previous_removed: bool,
+    previous_was_headphone: bool,
+    previous_name: Option<String>,
+    current_name: Option<String>,
+}
+
+/// 将 300ms 尾沿窗口内的连续音频路由切换事件合并为单条事件，
+/// 绝不让先发的 `should_pause == false` 中间态吞掉随后到达的 `should_pause == true` 断连事件。
+#[allow(dead_code)]
+fn merge_audio_route_transitions(
+    events: &[RawAudioRouteTransition],
+) -> Option<AudioOutputChangedPayload> {
+    let first = events.first()?;
+    let mut merged_should_pause = false;
+    let mut merged_removed = false;
+    let mut first_prev_name = first.previous_name.clone();
+    let mut latest_curr_name = first.current_name.clone();
+
+    for ev in events {
+        let ev_pause = should_pause_on_audio_route_change(
+            ev.previous_removed,
+            ev.previous_was_headphone,
+            ev.previous_name.as_deref(),
+            ev.current_name.as_deref(),
+        );
+        merged_should_pause |= ev_pause;
+        merged_removed |= ev.previous_removed;
+        if first_prev_name.is_none() && ev.previous_name.is_some() {
+            first_prev_name = ev.previous_name.clone();
+        }
+        if ev.current_name.is_some() {
+            latest_curr_name = ev.current_name.clone();
+        }
+    }
+
+    let reason = if merged_removed {
+        "device_disconnected"
+    } else {
+        "default_device_changed"
+    };
+
+    Some(AudioOutputChangedPayload {
+        reason: reason.to_string(),
+        should_pause: merged_should_pause,
+        previous_device_name: first_prev_name,
+        current_device_name: latest_curr_name,
+    })
+}
+
 #[cfg(target_os = "macos")]
 mod macos_audio {
-    use super::{should_pause_on_audio_route_change, AudioOutputChangedPayload, AUDIO_OUTPUT_CHANGED_EVENT};
+    use super::{
+        merge_audio_route_transitions, RawAudioRouteTransition, AUDIO_OUTPUT_CHANGED_EVENT,
+    };
     use std::ffi::{c_char, CStr};
+    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tauri::{AppHandle, Emitter};
 
-    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
-    static LAST_EMIT_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    const TRAILING_MERGE_WINDOW: Duration = Duration::from_millis(300);
+
+    static EVENT_TX: OnceLock<Mutex<mpsc::Sender<RawAudioRouteTransition>>> = OnceLock::new();
 
     extern "C" {
         fn nocta_start_macos_audio_route_monitor();
     }
 
     pub fn start(app: AppHandle) {
-        let _ = APP_HANDLE.set(app);
-        let _ = LAST_EMIT_AT.set(Mutex::new(None));
+        let (tx, rx) = mpsc::channel::<RawAudioRouteTransition>();
+        if EVENT_TX.set(Mutex::new(tx)).is_err() {
+            return;
+        }
+
+        let _ = std::thread::Builder::new()
+            .name("nocta-macos-audio-merge".to_string())
+            .spawn(move || {
+                loop {
+                    let first = match rx.recv() {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    };
+                    let mut batch = vec![first];
+                    loop {
+                        match rx.recv_timeout(TRAILING_MERGE_WINDOW) {
+                            Ok(next) => batch.push(next),
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                    if let Some(payload) = merge_audio_route_transitions(&batch) {
+                        let _ = app.emit(AUDIO_OUTPUT_CHANGED_EVENT, payload);
+                    }
+                }
+            });
+
         unsafe {
             nocta_start_macos_audio_route_monitor();
         }
@@ -510,20 +591,9 @@ mod macos_audio {
         previous_name: *const c_char,
         current_name: *const c_char,
     ) {
-        let Some(app) = APP_HANDLE.get() else {
+        let Some(tx_lock) = EVENT_TX.get() else {
             return;
         };
-
-        if let Some(lock) = LAST_EMIT_AT.get() {
-            if let Ok(mut guard) = lock.lock() {
-                if let Some(last) = *guard {
-                    if last.elapsed() < Duration::from_millis(300) {
-                        return;
-                    }
-                }
-                *guard = Some(Instant::now());
-            }
-        }
 
         let prev_str = if previous_name.is_null() {
             None
@@ -546,28 +616,14 @@ mod macos_audio {
                 .map(str::to_string)
         };
 
-        let should_pause = should_pause_on_audio_route_change(
-            previous_removed,
-            previous_was_headphone,
-            prev_str.as_deref(),
-            curr_str.as_deref(),
-        );
-
-        let reason = if previous_removed {
-            "device_disconnected"
-        } else {
-            "default_device_changed"
-        };
-
-        let _ = app.emit(
-            AUDIO_OUTPUT_CHANGED_EVENT,
-            AudioOutputChangedPayload {
-                reason: reason.to_string(),
-                should_pause,
-                previous_device_name: prev_str,
-                current_device_name: curr_str,
-            },
-        );
+        if let Ok(tx) = tx_lock.lock() {
+            let _ = tx.send(RawAudioRouteTransition {
+                previous_removed,
+                previous_was_headphone,
+                previous_name: prev_str,
+                current_name: curr_str,
+            });
+        }
     }
 }
 
@@ -626,5 +682,32 @@ mod tests {
             Some("AirPods Pro"),
             Some("WH-1000XM5 Headset")
         ));
+    }
+
+    #[test]
+    fn test_trailing_merge_never_swallows_subsequent_disconnect_pause() {
+        let merged = merge_audio_route_transitions(&[
+            RawAudioRouteTransition {
+                previous_removed: false,
+                previous_was_headphone: true,
+                previous_name: Some("AirPods Pro".to_string()),
+                current_name: Some("AirPods Pro Hands-Free".to_string()),
+            },
+            RawAudioRouteTransition {
+                previous_removed: true,
+                previous_was_headphone: true,
+                previous_name: Some("AirPods Pro Hands-Free".to_string()),
+                current_name: Some("MacBook Pro Speakers".to_string()),
+            },
+        ])
+        .expect("merged payload");
+
+        assert!(merged.should_pause);
+        assert_eq!(merged.reason, "device_disconnected");
+        assert_eq!(merged.previous_device_name.as_deref(), Some("AirPods Pro"));
+        assert_eq!(
+            merged.current_device_name.as_deref(),
+            Some("MacBook Pro Speakers")
+        );
     }
 }

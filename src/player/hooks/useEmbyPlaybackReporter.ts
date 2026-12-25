@@ -257,6 +257,7 @@ export function useEmbyPlaybackReporter({
     async (secondsOverride?: number) => {
       if (!serverUrl || !serverAccessToken || !item || !mediaSource || !playSessionId) return;
       const sessionKey = `${item.Id}_${playSessionId}`;
+      if (reportedStoppedSessionRef.current === sessionKey) return;
       reportedStoppedSessionRef.current = sessionKey;
       const stopSeconds =
         secondsOverride ??

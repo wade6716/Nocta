@@ -23,6 +23,7 @@ import {
 } from '../player/subtitleTrackUtils';
 import {
   clearConfigMapEntry,
+  getMapEntryTimestampsSnapshot,
   isApplyingSyncedConfig,
   isOsdOverlayWindow,
   notifyLocalConfigMutated,
@@ -176,6 +177,44 @@ export function getSkipKey(item: { Id: string; SeriesId?: string | number; Type?
   return `item_${String(item.Id)}`;
 }
 
+/**
+ * 构造按季隔离的同剧弹幕延续绑定键：`${seriesId}::S${seasonNumber ?? 1}`，
+ * 避免第一季绑定误套用到第二季及以上。
+ */
+export function getSeriesDanmakuBindingKey(
+  seriesId: string,
+  seasonNumber?: number | null
+): string {
+  const season =
+    typeof seasonNumber === 'number' && Number.isFinite(seasonNumber) && seasonNumber >= 0
+      ? Math.floor(seasonNumber)
+      : 1;
+  return `${seriesId}::S${season}`;
+}
+
+/**
+ * 读取指定剧集/季的同剧弹幕延续绑定；仅当 `seasonNumber <= 1`（或未指定季号）时兼容回退历史裸 `seriesId` 键。
+ */
+export function resolveSeriesDanmakuBinding(
+  bindings: Record<string, SeriesDanmakuBinding>,
+  seriesId?: string | null,
+  seasonNumber?: number | null
+): { key: string; binding: SeriesDanmakuBinding } | undefined {
+  if (!seriesId) return undefined;
+  const scopedKey = getSeriesDanmakuBindingKey(seriesId, seasonNumber);
+  if (bindings[scopedKey]) {
+    return { key: scopedKey, binding: bindings[scopedKey] };
+  }
+  const effectiveSeason =
+    typeof seasonNumber === 'number' && Number.isFinite(seasonNumber)
+      ? Math.floor(seasonNumber)
+      : 1;
+  if (effectiveSeason <= 1 && bindings[seriesId]) {
+    return { key: seriesId, binding: bindings[seriesId] };
+  }
+  return undefined;
+}
+
 interface PlayerState {
   // 播放项信息
   item: EmbyItem | null;
@@ -238,7 +277,8 @@ interface PlayerState {
   setSeriesOffset: (seriesId: string, offset: number) => void;
   bindDanmaku: (itemId: string, binding: Omit<DanmakuBinding, 'boundAt'>) => void;
   unbindDanmaku: (itemId: string) => void;
-  bindSeriesDanmaku: (seriesId: string, binding: Omit<SeriesDanmakuBinding, 'boundAt'>) => void;
+  bindSeriesDanmaku: (seriesKey: string, binding: Omit<SeriesDanmakuBinding, 'boundAt'>) => void;
+  unbindSeriesDanmaku: (seriesKey: string) => void;
   setVideoLayout: (key: string, config: Partial<VideoLayoutConfig>) => void;
   resetVideoLayout: (key: string) => void;
   updatePlayerPreferences: (prefs: Partial<PlayerPreferences>) => void;
@@ -256,7 +296,9 @@ interface PlayerState {
     configs: {
       danmakuSettings?: Partial<DanmakuSettings>;
       itemOffsets?: Record<string, number>;
+      seriesOffsets?: Record<string, number>;
       danmakuBindings?: Record<string, DanmakuBinding>;
+      seriesDanmakuBindings?: Record<string, SeriesDanmakuBinding>;
       videoLayouts?: Record<string, VideoLayoutConfig>;
       skipSegments?: Record<string, SkipSegments>;
       skipSettings?: Partial<SkipSettings>;
@@ -785,13 +827,17 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       saveStorageDebounced(SERIES_OFFSETS_KEY, updated);
       return { seriesOffsets: updated };
     });
+    touchConfigMapEntry('seriesOffsets', seriesId);
+    notifyLocalConfigMutated('series_offset');
   },
 
   bindDanmaku: (itemId, binding) => {
+    const tombstoneTs = getMapEntryTimestampsSnapshot().danmakuBindings?.[itemId] || 0;
     set((state) => {
+      const prevBoundAt = state.danmakuBindings[itemId]?.boundAt || 0;
       const fullBinding: DanmakuBinding = {
         ...binding,
-        boundAt: Date.now(),
+        boundAt: Math.max(Date.now(), prevBoundAt + 1, tombstoneTs + 1),
       };
       const updated = pruneRecordByTimestamp(
         { ...state.danmakuBindings, [itemId]: fullBinding },
@@ -806,30 +852,64 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   unbindDanmaku: (itemId) => {
+    let prevBoundAt = 0;
     set((state) => {
+      prevBoundAt = state.danmakuBindings[itemId]?.boundAt || 0;
       const updated = { ...state.danmakuBindings };
       delete updated[itemId];
       saveStorageImmediate(BINDINGS_KEY, updated);
       return { danmakuBindings: updated };
     });
-    touchConfigMapEntry('danmakuBindings', itemId);
+    touchConfigMapEntry(
+      'danmakuBindings',
+      itemId,
+      Date.now(),
+      prevBoundAt > 0 ? prevBoundAt + 1 : undefined
+    );
     notifyLocalConfigMutated('danmaku_unbind');
   },
 
-  bindSeriesDanmaku: (seriesId, binding) => {
+  bindSeriesDanmaku: (seriesKey, binding) => {
+    const tombstoneTs = getMapEntryTimestampsSnapshot().seriesDanmakuBindings?.[seriesKey] || 0;
     set((state) => {
+      const prevBoundAt = state.seriesDanmakuBindings[seriesKey]?.boundAt || 0;
       const full: SeriesDanmakuBinding = {
         ...binding,
-        boundAt: Date.now(),
+        boundAt: Math.max(Date.now(), prevBoundAt + 1, tombstoneTs + 1),
       };
       const updated = pruneRecordByTimestamp(
-        { ...state.seriesDanmakuBindings, [seriesId]: full },
+        { ...state.seriesDanmakuBindings, [seriesKey]: full },
         PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings,
         (b) => b.boundAt
       );
       saveStorageImmediate(SERIES_BINDINGS_KEY, updated);
       return { seriesDanmakuBindings: updated };
     });
+    clearConfigMapEntry('seriesDanmakuBindings', seriesKey);
+    notifyLocalConfigMutated('series_danmaku_binding');
+  },
+
+  unbindSeriesDanmaku: (seriesKey) => {
+    let removed = false;
+    let prevBoundAt = 0;
+    set((state) => {
+      if (!(seriesKey in state.seriesDanmakuBindings)) return state;
+      prevBoundAt = state.seriesDanmakuBindings[seriesKey]?.boundAt || 0;
+      const updated = { ...state.seriesDanmakuBindings };
+      delete updated[seriesKey];
+      removed = true;
+      saveStorageImmediate(SERIES_BINDINGS_KEY, updated);
+      return { seriesDanmakuBindings: updated };
+    });
+    if (removed) {
+      touchConfigMapEntry(
+        'seriesDanmakuBindings',
+        seriesKey,
+        Date.now(),
+        prevBoundAt > 0 ? prevBoundAt + 1 : undefined
+      );
+      notifyLocalConfigMutated('series_danmaku_unbind');
+    }
   },
 
   setVideoLayout: (key, config) => {
@@ -887,12 +967,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   setSkipSegment: (key, patch) => {
+    const tombstoneTs = getMapEntryTimestampsSnapshot().skipSegments?.[key] || 0;
     set((state) => {
       const prev = state.skipSegments[key];
       const next: SkipSegments = {
         ...(prev || { itemId: patch.itemId || '', updatedAt: 0 }),
         ...patch,
-        updatedAt: Date.now(),
+        updatedAt: Math.max(Date.now(), (prev?.updatedAt || 0) + 1, tombstoneTs + 1),
       };
       const updated = pruneRecordByTimestamp(
         { ...state.skipSegments, [key]: next },
@@ -908,11 +989,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
   clearSkipSegment: (key, field) => {
     let entryRemoved = false;
+    let prevUpdatedAt = 0;
     set((state) => {
       const prev = state.skipSegments[key];
       if (!prev) return state;
 
-      const next: SkipSegments = { ...prev, updatedAt: Date.now() };
+      prevUpdatedAt = prev.updatedAt || 0;
+      const next: SkipSegments = { ...prev, updatedAt: Math.max(Date.now(), prevUpdatedAt + 1) };
       delete next[field];
       if (field === 'outroStart') {
         delete next.outroOffsetFromEnd;
@@ -934,7 +1017,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       return { skipSegments: updated };
     });
     if (entryRemoved) {
-      touchConfigMapEntry('skipSegments', key);
+      touchConfigMapEntry(
+        'skipSegments',
+        key,
+        Date.now(),
+        prevUpdatedAt > 0 ? prevUpdatedAt + 1 : undefined
+      );
     }
     notifyLocalConfigMutated('skip_segment_clear');
   },
@@ -981,7 +1069,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     set((state) => {
       let nextSettings = state.danmakuSettings;
       let nextOffsets = state.itemOffsets;
+      let nextSeriesOffsets = state.seriesOffsets;
       let nextBindings = state.danmakuBindings;
+      let nextSeriesBindings = state.seriesDanmakuBindings;
       let nextLayouts = state.videoLayouts;
       let nextSkipSegments = state.skipSegments;
       let nextSkipSettings = state.skipSettings;
@@ -993,7 +1083,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           nextSettings = { ...loadDanmakuSettings(), ...configs.danmakuSettings };
         }
         nextOffsets = configs.itemOffsets ?? {};
+        if (configs.seriesOffsets !== undefined) {
+          nextSeriesOffsets = configs.seriesOffsets;
+        }
         nextBindings = configs.danmakuBindings ?? {};
+        if (configs.seriesDanmakuBindings !== undefined) {
+          nextSeriesBindings = configs.seriesDanmakuBindings;
+        }
         nextLayouts = configs.videoLayouts ?? {};
         nextSkipSegments = configs.skipSegments ?? {};
         nextSkipSettings = configs.skipSettings
@@ -1025,12 +1121,26 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           nextOffsets = { ...state.itemOffsets, ...configs.itemOffsets };
         }
 
+        if (configs.seriesOffsets) {
+          nextSeriesOffsets = { ...state.seriesOffsets, ...configs.seriesOffsets };
+        }
+
         if (configs.danmakuBindings) {
           nextBindings = { ...state.danmakuBindings };
           Object.entries(configs.danmakuBindings).forEach(([itemId, binding]) => {
             const existing = nextBindings[itemId];
             if (!existing || (binding.boundAt || 0) >= (existing.boundAt || 0)) {
               nextBindings[itemId] = binding;
+            }
+          });
+        }
+
+        if (configs.seriesDanmakuBindings) {
+          nextSeriesBindings = { ...state.seriesDanmakuBindings };
+          Object.entries(configs.seriesDanmakuBindings).forEach(([seriesKey, binding]) => {
+            const existing = nextSeriesBindings[seriesKey];
+            if (!existing || (binding.boundAt || 0) >= (existing.boundAt || 0)) {
+              nextSeriesBindings[seriesKey] = binding;
             }
           });
         }
@@ -1066,9 +1176,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       }
 
       nextOffsets = pruneRecordMaxEntries(nextOffsets, PLAYER_DICTIONARY_CAPS.itemOffsets);
+      nextSeriesOffsets = pruneRecordMaxEntries(
+        nextSeriesOffsets,
+        PLAYER_DICTIONARY_CAPS.seriesOffsets
+      );
       nextBindings = pruneRecordByTimestamp(
         nextBindings,
         PLAYER_DICTIONARY_CAPS.danmakuBindings,
+        (b) => b.boundAt
+      );
+      nextSeriesBindings = pruneRecordByTimestamp(
+        nextSeriesBindings,
+        PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings,
         (b) => b.boundAt
       );
       nextLayouts = pruneRecordMaxEntries(nextLayouts, PLAYER_DICTIONARY_CAPS.videoLayouts);
@@ -1080,7 +1199,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
       saveStorageImmediate(SETTINGS_KEY, nextSettings);
       saveStorageImmediate(OFFSETS_KEY, nextOffsets);
+      saveStorageImmediate(SERIES_OFFSETS_KEY, nextSeriesOffsets);
       saveStorageImmediate(BINDINGS_KEY, nextBindings);
+      saveStorageImmediate(SERIES_BINDINGS_KEY, nextSeriesBindings);
       saveStorageImmediate(VIDEO_LAYOUTS_KEY, nextLayouts);
       saveStorageImmediate(SKIP_SEGMENTS_KEY, nextSkipSegments);
       saveStorageImmediate(SKIP_SETTINGS_KEY, nextSkipSettings);
@@ -1090,7 +1211,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       return {
         danmakuSettings: nextSettings,
         itemOffsets: nextOffsets,
+        seriesOffsets: nextSeriesOffsets,
         danmakuBindings: nextBindings,
+        seriesDanmakuBindings: nextSeriesBindings,
         videoLayouts: nextLayouts,
         skipSegments: nextSkipSegments,
         skipSettings: nextSkipSettings,
@@ -1105,7 +1228,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     let persistedSyncRelevant = false;
     let appliedVideoLayouts: Record<string, VideoLayoutConfig> | undefined;
     let appliedItemOffsets: Record<string, number> | undefined;
+    let appliedSeriesOffsets: Record<string, number> | undefined;
     let appliedDanmakuBindings: Record<string, DanmakuBinding> | undefined;
+    let appliedSeriesDanmakuBindings: Record<string, SeriesDanmakuBinding> | undefined;
     let appliedSkipSegments: Record<string, SkipSegments> | undefined;
     set((state) => {
       const next: Partial<PlayerState> = {};
@@ -1133,6 +1258,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       }
       if (patch.seriesOffsets !== undefined) {
         const capped = pruneRecordMaxEntries(patch.seriesOffsets, PLAYER_DICTIONARY_CAPS.seriesOffsets);
+        appliedSeriesOffsets = capped;
         next.seriesOffsets = capped;
         if (shouldPersist) saveStorageDebounced(SERIES_OFFSETS_KEY, capped);
       }
@@ -1144,6 +1270,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       }
       if (patch.seriesDanmakuBindings !== undefined) {
         const capped = pruneRecordByTimestamp(patch.seriesDanmakuBindings, PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings, (b) => b.boundAt);
+        appliedSeriesDanmakuBindings = capped;
         next.seriesDanmakuBindings = capped;
         if (shouldPersist) saveStorageImmediate(SERIES_BINDINGS_KEY, capped);
       }
@@ -1230,6 +1357,27 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           }
         }
       }
+      if (appliedSeriesOffsets !== undefined) {
+        const prevKeys = Object.keys(prevState.seriesOffsets);
+        const nextKeys = Object.keys(appliedSeriesOffsets);
+        const likelyEviction =
+          prevKeys.length >= PLAYER_DICTIONARY_CAPS.seriesOffsets &&
+          nextKeys.length >= PLAYER_DICTIONARY_CAPS.seriesOffsets;
+        const allKeys = new Set([...prevKeys, ...nextKeys]);
+        for (const k of allKeys) {
+          const hadPrev = k in prevState.seriesOffsets;
+          const hasNext = k in appliedSeriesOffsets;
+          if (hadPrev && !hasNext) {
+            if (!likelyEviction) {
+              touchConfigMapEntry('seriesOffsets', k);
+              persistedSyncRelevant = true;
+            }
+          } else if (hasNext && prevState.seriesOffsets[k] !== appliedSeriesOffsets[k]) {
+            touchConfigMapEntry('seriesOffsets', k);
+            persistedSyncRelevant = true;
+          }
+        }
+      }
       if (appliedDanmakuBindings !== undefined) {
         const prevKeys = Object.keys(prevState.danmakuBindings);
         const nextKeys = Object.keys(appliedDanmakuBindings);
@@ -1242,7 +1390,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           const hasNext = k in appliedDanmakuBindings;
           if (hadPrev && !hasNext) {
             if (!likelyEviction) {
-              touchConfigMapEntry('danmakuBindings', k);
+              const prevBoundAt = prevState.danmakuBindings[k]?.boundAt || 0;
+              touchConfigMapEntry(
+                'danmakuBindings',
+                k,
+                Date.now(),
+                prevBoundAt > 0 ? prevBoundAt + 1 : undefined
+              );
               persistedSyncRelevant = true;
             }
           } else if (
@@ -1250,6 +1404,37 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
             JSON.stringify(prevState.danmakuBindings[k]) !== JSON.stringify(appliedDanmakuBindings[k])
           ) {
             clearConfigMapEntry('danmakuBindings', k);
+            persistedSyncRelevant = true;
+          }
+        }
+      }
+      if (appliedSeriesDanmakuBindings !== undefined) {
+        const prevKeys = Object.keys(prevState.seriesDanmakuBindings);
+        const nextKeys = Object.keys(appliedSeriesDanmakuBindings);
+        const likelyEviction =
+          prevKeys.length >= PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings &&
+          nextKeys.length >= PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings;
+        const allKeys = new Set([...prevKeys, ...nextKeys]);
+        for (const k of allKeys) {
+          const hadPrev = k in prevState.seriesDanmakuBindings;
+          const hasNext = k in appliedSeriesDanmakuBindings;
+          if (hadPrev && !hasNext) {
+            if (!likelyEviction) {
+              const prevBoundAt = prevState.seriesDanmakuBindings[k]?.boundAt || 0;
+              touchConfigMapEntry(
+                'seriesDanmakuBindings',
+                k,
+                Date.now(),
+                prevBoundAt > 0 ? prevBoundAt + 1 : undefined
+              );
+              persistedSyncRelevant = true;
+            }
+          } else if (
+            hasNext &&
+            JSON.stringify(prevState.seriesDanmakuBindings[k]) !==
+              JSON.stringify(appliedSeriesDanmakuBindings[k])
+          ) {
+            clearConfigMapEntry('seriesDanmakuBindings', k);
             persistedSyncRelevant = true;
           }
         }
@@ -1266,7 +1451,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           const hasNext = k in appliedSkipSegments;
           if (hadPrev && !hasNext) {
             if (!likelyEviction) {
-              touchConfigMapEntry('skipSegments', k);
+              const prevUpdatedAt = prevState.skipSegments[k]?.updatedAt || 0;
+              touchConfigMapEntry(
+                'skipSegments',
+                k,
+                Date.now(),
+                prevUpdatedAt > 0 ? prevUpdatedAt + 1 : undefined
+              );
               persistedSyncRelevant = true;
             }
           } else if (

@@ -175,7 +175,7 @@ export const CastRail: React.FC<CastRailProps> = ({ people, serverUrl, onSelectP
           <button
             type="button"
             onClick={() => scrollByPage('left')}
-            className="absolute left-1 top-[44px] -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-white/92 dark:bg-[#1C1C1E]/92 text-[#1D1D1F] dark:text-white border border-black/[0.06] dark:border-white/[0.12] backdrop-blur-xl shadow-lg flex items-center justify-center opacity-0 group-hover/cast-rail:opacity-100 hover:scale-105 transition-all cursor-pointer"
+            className="absolute left-1 top-[44px] -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-white/[0.92] dark:bg-[#1C1C1E]/[0.92] text-[#1D1D1F] dark:text-white border border-black/[0.06] dark:border-white/[0.12] backdrop-blur-xl shadow-lg flex items-center justify-center opacity-0 group-hover/cast-rail:opacity-100 hover:scale-105 transition-all cursor-pointer"
             title="向左滚动"
           >
             <ChevronLeft className="w-5 h-5" />
@@ -186,7 +186,7 @@ export const CastRail: React.FC<CastRailProps> = ({ people, serverUrl, onSelectP
           <button
             type="button"
             onClick={() => scrollByPage('right')}
-            className="absolute right-1 top-[44px] -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-white/92 dark:bg-[#1C1C1E]/92 text-[#1D1D1F] dark:text-white border border-black/[0.06] dark:border-white/[0.12] backdrop-blur-xl shadow-lg flex items-center justify-center opacity-0 group-hover/cast-rail:opacity-100 hover:scale-105 transition-all cursor-pointer"
+            className="absolute right-1 top-[44px] -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-white/[0.92] dark:bg-[#1C1C1E]/[0.92] text-[#1D1D1F] dark:text-white border border-black/[0.06] dark:border-white/[0.12] backdrop-blur-xl shadow-lg flex items-center justify-center opacity-0 group-hover/cast-rail:opacity-100 hover:scale-105 transition-all cursor-pointer"
             title="向右滚动"
           >
             <ChevronRight className="w-5 h-5" />

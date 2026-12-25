@@ -6,12 +6,19 @@ import { type SavedServer } from '../stores/useAuthStore';
 import { usePlaybackSyncStore } from '../stores/usePlaybackSyncStore';
 import { getEmbyServerSemanticKey } from './configMerge';
 import { isOsdOverlayWindow } from './configSyncMeta';
+import { registerPageCacheClearHook } from './pageCache';
 import { buildWatchRecordFromItem } from './watchHistoryLedger';
 
 const SERIES_CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_SERIES_CACHE = 200;
 
 const seriesDetailCache = new Map<string, { item: EmbyItem; fetchedAt: number }>();
+const inflightSeriesFetches = new Map<string, Promise<EmbyItem | null>>();
+
+registerPageCacheClearHook(() => {
+  seriesDetailCache.clear();
+  inflightSeriesFetches.clear();
+});
 
 export function primeSeriesDetailCache(server: SavedServer, series: EmbyItem | null | undefined): void {
   if (!series || !series.Id) return;
@@ -35,12 +42,28 @@ export async function getOrFetchSeriesDetailForLedger(
     return cached.item;
   }
 
+  const inflight = inflightSeriesFetches.get(cacheKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const task = (async () => {
+    try {
+      const detail = await getItemDetail(server.url, server.userId, cleanId, server.accessToken);
+      primeSeriesDetailCache(server, detail);
+      return detail;
+    } catch {
+      return null;
+    }
+  })();
+
+  inflightSeriesFetches.set(cacheKey, task);
   try {
-    const detail = await getItemDetail(server.url, server.userId, cleanId, server.accessToken);
-    primeSeriesDetailCache(server, detail);
-    return detail;
-  } catch {
-    return null;
+    return await task;
+  } finally {
+    if (inflightSeriesFetches.get(cacheKey) === task) {
+      inflightSeriesFetches.delete(cacheKey);
+    }
   }
 }
 

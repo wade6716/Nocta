@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, ListMusic, Play, Shuffle } from 'lucide-react';
+import { ArrowLeft, Play, Shuffle } from 'lucide-react';
 import { EmbyItem } from '../../api/embyClient';
 import {
   formatMusicDuration,
@@ -12,6 +12,7 @@ import {
 import { useAuthStore } from '../../stores/useAuthStore';
 import { MusicServerContext, useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 import { MusicTrackTable } from '../../components/music/MusicTrackTable';
+import { MusicCoverImage } from '../../components/music/MusicCoverImage';
 import {
   MusicDetailSkeleton,
   MusicTrackTableSkeleton,
@@ -119,19 +120,32 @@ export const MusicPlaylistDetailPage: React.FC = () => {
     maxWidth: 600,
     quality: 90,
   });
+  const ambientCoverUrl = resolveMusicCoverUrl(currentServer!.url, playlist, {
+    maxWidth: 160,
+    quality: 50,
+  });
 
   return (
-    <div className="w-full pb-20 px-8 pt-6 relative min-h-full">
-      {coverUrl && (
-        <img
-          src={coverUrl}
-          alt=""
+    <div className="w-full pb-20 px-8 pt-6 relative min-h-full overflow-hidden">
+      {ambientCoverUrl && (
+        <div
           aria-hidden="true"
-          className="fixed inset-0 -z-10 w-full h-full object-cover opacity-20 blur-3xl scale-110 pointer-events-none"
-        />
+          className="absolute inset-x-0 top-0 h-80 overflow-hidden pointer-events-none"
+          style={{
+            maskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0) 100%)',
+            WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0) 100%)',
+          }}
+        >
+          <MusicCoverImage
+            src={ambientCoverUrl}
+            alt=""
+            decorative
+            className="w-full h-full object-cover opacity-20 dark:opacity-25 blur-3xl scale-110"
+          />
+        </div>
       )}
 
-      <div className="max-w-6xl mx-auto space-y-8">
+      <div className="relative z-10 max-w-6xl mx-auto space-y-8">
         <button
           onClick={() => navigate(-1)}
           className="p-2.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-slate-200 inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer transition"
@@ -142,13 +156,12 @@ export const MusicPlaylistDetailPage: React.FC = () => {
 
         <div className="flex flex-col md:flex-row items-start md:items-end gap-8">
           <div className="w-52 h-52 rounded-3xl overflow-hidden bg-[#141828] border border-white/[0.14] shadow-2xl flex-shrink-0">
-            {coverUrl ? (
-              <img src={coverUrl} alt={playlist.Name} className="w-full h-full object-cover" />
-            ) : (
-              <div className="w-full h-full flex items-center justify-center text-slate-500">
-                <ListMusic className="w-16 h-16" />
-              </div>
-            )}
+            <MusicCoverImage
+              src={coverUrl}
+              alt={playlist.Name}
+              fallbackIcon="playlist"
+              iconClassName="w-16 h-16"
+            />
           </div>
 
           <div className="flex-1 min-w-0 space-y-3">

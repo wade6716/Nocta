@@ -146,7 +146,7 @@ function runCli() {
   const rawAssets = Array.isArray(rawAssetsJson) ? rawAssetsJson : rawAssetsJson.assets || [];
   const assets = rawAssets.map((a) => ({
     name: a.name,
-    url: a.url || a.browser_download_url,
+    url: a.browser_download_url || a.url,
   }));
 
   const notes =

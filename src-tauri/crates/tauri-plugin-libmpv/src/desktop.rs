@@ -145,7 +145,7 @@ impl<R: Runtime> Mpv<R> {
         };
 
         if mpv_handle.is_null() {
-            let _ = unsafe { Box::from_raw(event_userdata as *mut (AppHandle<R>, String)) };
+            let _ = unsafe { Box::from_raw(event_userdata as *mut EventUserData<R>) };
             return Err(crate::Error::CreateInstance);
         }
 
@@ -192,6 +192,24 @@ impl<R: Runtime> Mpv<R> {
         args: &Vec<serde_json::Value>,
         window_label: &str,
     ) -> Result<()> {
+        let trimmed_name = name.trim();
+        let first_arg_str = args
+            .first()
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if trimmed_name.eq_ignore_ascii_case("run")
+            || trimmed_name.eq_ignore_ascii_case("subprocess")
+            || (trimmed_name.is_empty()
+                && (first_arg_str.eq_ignore_ascii_case("run")
+                    || first_arg_str.eq_ignore_ascii_case("subprocess")))
+        {
+            return Err(crate::Error::Command {
+                window_label: window_label.to_string(),
+                message: "mpv shell command execution is disabled".to_string(),
+            });
+        }
+
         if args.is_empty() {
             trace!("COMMAND '{}'", name);
         } else {
@@ -294,19 +312,18 @@ impl<R: Runtime> Mpv<R> {
                 )
             };
 
+            if result_ptr.is_null() {
+                return Err(crate::Error::GetProperty {
+                    window_label: window_label.to_string(),
+                    message: "FFI call returned null pointer".into(),
+                });
+            }
+
             defer! {
                 unsafe { wrapper.mpv_wrapper_free(result_ptr) };
             }
 
-            let response_str = unsafe {
-                if result_ptr.is_null() {
-                    return Err(crate::Error::GetProperty {
-                        window_label: window_label.to_string(),
-                        message: "FFI call returned null pointer".into(),
-                    });
-                }
-                CStr::from_ptr(result_ptr).to_string_lossy()
-            };
+            let response_str = unsafe { CStr::from_ptr(result_ptr).to_string_lossy() };
 
             let response: FfiResponse = serde_json::from_str(&response_str)?;
 

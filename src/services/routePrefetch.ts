@@ -79,7 +79,8 @@ export function scheduleDetailHoverPrefetch(
   }
 
   const key = buildServerScopedKey(server.id, item.Id);
-  if (detailPageCache.get(key) || consumePrefetchedItemDetail(server.id, item.Id)) {
+  const cachedDetail = detailPageCache.get(key);
+  if ((cachedDetail && !cachedDetail.isStale) || consumePrefetchedItemDetail(server.id, item.Id)) {
     return;
   }
   if (inFlightPrefetches.has(key) || hoverTimers.has(key)) {

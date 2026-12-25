@@ -13,7 +13,6 @@ import {
   VolumeX,
   Heart,
   Maximize2,
-  Music,
   Mic2,
 } from 'lucide-react';
 import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
@@ -25,6 +24,7 @@ import {
   setItemFavorite,
 } from '../../api/embyMusicClient';
 import { MusicEqualizerBars } from './MusicEqualizerBars';
+import { MusicCoverImage } from './MusicCoverImage';
 
 /** 局部订阅高频 currentTime，防止底栏整树每秒重渲染 4~5 次 */
 const MusicDockProgressBar: React.FC<{
@@ -179,19 +179,15 @@ export const MusicPlayerDock: React.FC = () => {
           className="relative w-12 h-12 rounded-xl overflow-hidden bg-[#161D2F] border border-white/[0.1] flex-shrink-0 group cursor-pointer shadow-lg shadow-black/40"
           title="展开正在播放"
         >
-          {coverUrl ? (
-            <img
-              src={coverUrl}
-              alt={currentTrack.Name}
-              className={`w-full h-full object-cover transition-transform duration-500 ${
-                isPlaying ? 'scale-100' : 'scale-95 brightness-90'
-              } group-hover:scale-105`}
-            />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center text-slate-500">
-              <Music className="w-5 h-5" />
-            </div>
-          )}
+          <MusicCoverImage
+            src={coverUrl}
+            alt={currentTrack.Name}
+            fallbackIcon="music"
+            iconClassName="w-5 h-5"
+            className={`w-full h-full object-cover transition-transform duration-500 ${
+              isPlaying ? 'scale-100' : 'scale-95 brightness-90'
+            } group-hover:scale-105`}
+          />
           <div className="preserve-dark absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
             <Maximize2 className="w-4 h-4 text-white" />
           </div>

@@ -2,8 +2,27 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+
+const MAX_HTTP_LINE_BYTES: u64 = 16 * 1024;
+const MAX_HTTP_HEADER_COUNT: usize = 64;
+
+async fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut String,
+    timeout: Duration,
+) -> Result<usize, ()> {
+    buf.clear();
+    let n = tokio::time::timeout(timeout, (&mut *reader).take(MAX_HTTP_LINE_BYTES).read_line(buf))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    if n as u64 >= MAX_HTTP_LINE_BYTES && !buf.ends_with('\n') {
+        return Err(());
+    }
+    Ok(n)
+}
 
 use super::dto::{KEEP_ALIVE_IDLE_TIMEOUT, PROXY_READ_SLICE_BYTES};
 use super::extent_store::{parse_http_range, CachedChunkSlice, RangeParseResult};
@@ -82,10 +101,8 @@ async fn handle_proxy_connection(stream: TcpStream) -> Result<(), ()> {
     let mut line = String::new();
 
     for _req_idx in 0..100 {
-        request_line.clear();
-        let Ok(Ok(n)) =
-            tokio::time::timeout(KEEP_ALIVE_IDLE_TIMEOUT, reader.read_line(&mut request_line))
-                .await
+        let Ok(n) =
+            read_bounded_line(&mut reader, &mut request_line, KEEP_ALIVE_IDLE_TIMEOUT).await
         else {
             break;
         };
@@ -103,15 +120,21 @@ async fn handle_proxy_connection(stream: TcpStream) -> Result<(), ()> {
 
         let mut range_header: Option<String> = None;
         let mut connection_header: Option<String> = None;
+        let mut header_count = 0usize;
         loop {
-            line.clear();
-            let Ok(Ok(hdr_n)) =
-                tokio::time::timeout(KEEP_ALIVE_IDLE_TIMEOUT, reader.read_line(&mut line)).await
+            let Ok(hdr_n) =
+                read_bounded_line(&mut reader, &mut line, KEEP_ALIVE_IDLE_TIMEOUT).await
             else {
                 return Ok(());
             };
             if hdr_n == 0 || line == "\r\n" || line == "\n" {
                 break;
+            }
+            header_count += 1;
+            if header_count > MAX_HTTP_HEADER_COUNT {
+                let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                return Ok(());
             }
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim();

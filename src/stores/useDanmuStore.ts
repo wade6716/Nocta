@@ -232,6 +232,10 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
           recordDeletedTombstone('danmuServers', {
             id: removedTarget.id,
             key: normalizeDanmuKey(removedTarget.baseUrl),
+            minTimestamp:
+              removedTarget.updatedAt && removedTarget.updatedAt > 0
+                ? removedTarget.updatedAt + 1
+                : undefined,
           });
         }
         if (fellBackToDefault && removedTarget.id !== DEFAULT_SERVER.id) {
@@ -427,7 +431,9 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
     },
 
     syncServersFromRemote: (nextServers, nextActiveId, shouldPersist = false) => {
-      const prevServers = get().servers;
+      const prevState = get();
+      const prevServers = prevState.servers;
+      const prevActiveId = prevState.activeServerId;
       let resolvedList = nextServers.length > 0 ? nextServers : [DEFAULT_SERVER];
       const resolvedActive = resolvedList.some((s) => s.id === nextActiveId)
         ? nextActiveId
@@ -450,6 +456,8 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
             prev.preferredPlatform !== s.preferredPlatform;
           if (!changed) return s;
           configMutated = true;
+          if (prev?.baseUrl) clearServerCapabilitiesCache(prev.baseUrl);
+          if (s.baseUrl) clearServerCapabilitiesCache(s.baseUrl);
           clearDeletedTombstone('danmuServers', {
             id: s.id,
             key: normalizeDanmuKey(s.baseUrl),
@@ -464,15 +472,19 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
         for (const prev of prevServers) {
           if (!nextIds.has(prev.id)) {
             configMutated = true;
+            if (prev.baseUrl) clearServerCapabilitiesCache(prev.baseUrl);
             recordDeletedTombstone('danmuServers', {
               id: prev.id,
               key: normalizeDanmuKey(prev.baseUrl),
+              minTimestamp:
+                prev.updatedAt && prev.updatedAt > 0 ? prev.updatedAt + 1 : undefined,
             });
           }
         }
       }
 
-      if (shouldPersist) {
+      const activeChanged = prevActiveId !== resolvedActive;
+      if (shouldPersist && (configMutated || activeChanged)) {
         persist(resolvedList, resolvedActive);
       }
       set({ servers: resolvedList, activeServerId: resolvedActive });

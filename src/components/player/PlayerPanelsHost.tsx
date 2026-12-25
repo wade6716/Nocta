@@ -79,6 +79,8 @@ export interface PlayerPanelsHostProps {
   onCloseContextMenu: () => void;
   isProxyModalOpen: boolean;
   setIsProxyModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  isDanmuServerModalOpen: boolean;
+  setIsDanmuServerModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   isServerUaModalOpen: boolean;
   setIsServerUaModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   pendingUaSwitch: string | null;
@@ -208,6 +210,8 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
   onCloseContextMenu,
   isProxyModalOpen,
   setIsProxyModalOpen,
+  isDanmuServerModalOpen,
+  setIsDanmuServerModalOpen,
   isServerUaModalOpen,
   setIsServerUaModalOpen,
   pendingUaSwitch,
@@ -478,9 +482,12 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
       <DanmakuDrawerWithLiveTime
         isOpen={activePanel === 'danmaku'}
         onClose={() => setActivePanel('none')}
+        isServerModalOpen={isDanmuServerModalOpen}
+        onServerModalOpenChange={setIsDanmuServerModalOpen}
         bridge={bridge}
         itemId={item.Id}
         seriesId={item.SeriesId}
+        seasonNumber={item.ParentIndexNumber}
         itemTitle={item.Name}
         seriesName={item.SeriesName}
         episodeNumber={item.IndexNumber}

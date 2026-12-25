@@ -56,6 +56,7 @@ export const ServersTab: React.FC = () => {
   const {
     servers: embyServers,
     currentServerId,
+    setCurrentServer,
     addOrUpdateServer,
     updateServer: updateEmbyServer,
     removeServer: removeEmbyServer,
@@ -64,6 +65,7 @@ export const ServersTab: React.FC = () => {
     useShallow((s) => ({
       servers: s.servers,
       currentServerId: s.currentServerId,
+      setCurrentServer: s.setCurrentServer,
       addOrUpdateServer: s.addOrUpdateServer,
       updateServer: s.updateServer,
       removeServer: s.removeServer,
@@ -103,6 +105,7 @@ export const ServersTab: React.FC = () => {
   const [testingAllEmby, setTestingAllEmby] = useState(false);
   const [embyFormTestResult, setEmbyFormTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [revealedPasswords, setRevealedPasswords] = useState<Record<string, boolean>>({});
+  const [confirmingDeleteServerId, setConfirmingDeleteServerId] = useState<string | null>(null);
   const [confirmedEmbyFormUa, setConfirmedEmbyFormUa] = useState<string | null>(null);
   const [uaRiskPrompt, setUaRiskPrompt] = useState<{
     targetUa: string;
@@ -1004,12 +1007,25 @@ export const ServersTab: React.FC = () => {
 
                         <div className="flex items-center space-x-2 shrink-0">
                           {!isCurrent && (
-                            <span
-                              className="px-2 py-1 rounded-md bg-white/[0.04] text-[11px] text-gray-500"
-                              title="仅支持在首页顶部切换当前 Emby 服务器"
+                            <button
+                              type="button"
+                              onClick={() => {
+                                clearMediaCache();
+                                setCurrentServer(server.id);
+                                window.dispatchEvent(
+                                  new CustomEvent('nocta:toast', {
+                                    detail: {
+                                      message: `已切换当前服务器为「${server.name}」`,
+                                      type: 'success',
+                                    },
+                                  })
+                                );
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-primary/15 hover:bg-primary/25 border border-primary/30 text-[11px] font-medium text-primary transition cursor-pointer"
+                              title="切换为当前使用的 Emby 服务器"
                             >
-                              请于首页切换
-                            </span>
+                              设为当前
+                            </button>
                           )}
                           <button
                             type="button"
@@ -1052,6 +1068,7 @@ export const ServersTab: React.FC = () => {
                               setShowEmbyFormPass(false);
                               setEmbyFormTestResult(null);
                               setConfirmedEmbyFormUa(null);
+                              setConfirmingDeleteServerId(null);
                               setIsAddingEmby(false);
                             }}
                             className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer"
@@ -1059,18 +1076,43 @@ export const ServersTab: React.FC = () => {
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
-                          {embyServers.length > 1 && (
-                            <button
-                              onClick={() => {
-                                if (confirm(`确定要移除「${server.name}」吗？`)) {
+                          {confirmingDeleteServerId === server.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
                                   if (server.id === currentServerId) {
                                     clearMediaCache();
                                   }
                                   removeEmbyServer(server.id);
-                                }
-                              }}
+                                  setConfirmingDeleteServerId(null);
+                                  window.dispatchEvent(
+                                    new CustomEvent('nocta:toast', {
+                                      detail: {
+                                        message: `已移除服务器「${server.name}」`,
+                                        type: 'info',
+                                      },
+                                    })
+                                  );
+                                }}
+                                className="px-2 py-1 rounded-lg bg-red-500/80 hover:bg-red-500 text-white text-[11px] font-medium transition cursor-pointer"
+                              >
+                                确认删除
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmingDeleteServerId(null)}
+                                className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-gray-300 text-[11px] transition cursor-pointer"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmingDeleteServerId(server.id)}
                               className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400 transition cursor-pointer"
-                              title="删除"
+                              title="删除服务器"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>

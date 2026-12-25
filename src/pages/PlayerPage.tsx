@@ -283,6 +283,9 @@ export const PlayerPage: React.FC = () => {
   const mediaSourceSwitchReqIdRef = useRef(0);
   const storeRevisionRef = useRef(1);
   const applyingOverlayPatchRef = useRef(false);
+  const danmuStoreRevisionRef = useRef(1);
+  const applyingOverlayDanmuPatchRef = useRef(false);
+  const authStoreRevisionRef = useRef(1);
   const networkSpeedRef = useRef(0);
   const lastMpvNonZeroSpeedAtRef = useRef(0);
   const transferSampleRef = useRef<{ token: string; bytes: number; at: number } | null>(null);
@@ -348,6 +351,49 @@ export const PlayerPage: React.FC = () => {
     });
   }, []);
 
+  useEffect(() => {
+    const serializeDanmuStructure = (
+      servers: ReturnType<typeof useDanmuStore.getState>['servers'],
+      activeId: string
+    ) =>
+      `${activeId}|${servers
+        .map(
+          (s) =>
+            `${s.id}\u0001${s.name}\u0001${s.baseUrl}\u0001${s.token || ''}\u0001${
+              s.preferredPlatform || ''
+            }`
+        )
+        .join('\u0002')}`;
+
+    let lastSig = serializeDanmuStructure(
+      useDanmuStore.getState().servers,
+      useDanmuStore.getState().activeServerId
+    );
+    return useDanmuStore.subscribe((state) => {
+      if (applyingOverlayDanmuPatchRef.current) {
+        lastSig = serializeDanmuStructure(state.servers, state.activeServerId);
+        return;
+      }
+      const nextSig = serializeDanmuStructure(state.servers, state.activeServerId);
+      if (nextSig !== lastSig) {
+        lastSig = nextSig;
+        danmuStoreRevisionRef.current += 1;
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return useAuthStore.subscribe((state, prev) => {
+      if (
+        state.servers !== prev.servers ||
+        state.currentServerId !== prev.currentServerId ||
+        state.globalProxyConfig !== prev.globalProxyConfig
+      ) {
+        authStoreRevisionRef.current += 1;
+      }
+    });
+  }, []);
+
   // Player Engine and Container refs
   const containerRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<IPlayerEngine | null>(null);
@@ -368,6 +414,7 @@ export const PlayerPage: React.FC = () => {
   // 互斥面板 & 弹窗状态
   const [activePanel, setActivePanel] = useState<ActivePanelType>('none');
   const [isProxyModalOpen, setIsProxyModalOpen] = useState(false);
+  const [isDanmuServerModalOpen, setIsDanmuServerModalOpen] = useState(false);
   const [isServerUaModalOpen, setIsServerUaModalOpen] = useState(false);
   const [pendingUaSwitch, setPendingUaSwitch] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{ visible: boolean; x: number; y: number }>({
@@ -395,9 +442,15 @@ export const PlayerPage: React.FC = () => {
   const isAnyPanelOpen =
     activePanel !== 'none' ||
     isProxyModalOpen ||
+    isDanmuServerModalOpen ||
     isServerUaModalOpen ||
     pendingUaSwitch !== null ||
     contextMenu.visible;
+
+  // macOS 原生全屏时，mpv 窗口会盖住 WebView；改用独立透明浮层承载 OSD 与弹幕。
+  // 其他平台与非全屏窗口态直接短路跳过大对象构建与双窗口弹幕 Worker 重复解析。
+  const canUseMacOsdOverlay = isTauriEnvironment() && IS_MACOS && engineType === 'mpv';
+  const shouldSyncMacOsd = canUseMacOsdOverlay && isFullscreen && !videoError;
 
   const resetDeltaSeekSession = useCallback(() => {
     if (deltaSeekTimerRef.current !== null) {
@@ -485,6 +538,7 @@ export const PlayerPage: React.FC = () => {
     effectiveDuration,
     bridge,
     activeDanmuServer,
+    pauseTransform: shouldSyncMacOsd,
   });
 
   // 领域 Hook 2：Emby 播放生命周期上报
@@ -929,43 +983,48 @@ export const PlayerPage: React.FC = () => {
   }, []);
 
   // 应用持久化 Pro 偏好到底层播放引擎的辅助函数
-  const applyAllPreferencesToEngine = useCallback((engine: IPlayerEngine | null) => {
-    if (!engine) return;
-    const state = usePlayerStore.getState();
-    const prefs = state.playerPreferences;
-    engine.setVolume(state.volume);
-    engine.setBufferConfig?.({
-      bufferDurationSeconds: prefs.bufferDurationSeconds,
-      mediaBitrateBps: effectiveBitrateBpsRef.current,
-      cacheMemoryCapMB: prefs.cacheMemoryCapMB,
-    });
-    engine.setHwdecMode?.(prefs.hwdecMode);
-    engine.setVideoAspect?.(prefs.videoAspect);
-    engine.setVideoEnhancement?.({
-      toneMapping: prefs.toneMapping,
-      deband: prefs.deband,
-      brightness: prefs.colorAdjust.brightness,
-      contrast: prefs.colorAdjust.contrast,
-      saturation: prefs.colorAdjust.saturation,
-      gamma: prefs.colorAdjust.gamma,
-    });
-    engine.setAudioEnhancement?.({
-      audioDelay: prefs.audioDelay,
-      nightMode: prefs.nightMode,
-      volumeMax: 200,
-    });
-    engine.setSubtitleStyle?.({
-      delay: prefs.subDelay,
-      scale: prefs.subScale,
-      pos: effectiveSubPosRef.current,
-      opacity: prefs.subOpacity,
-      color: prefs.subColor,
-      borderSize: prefs.subBorderSize,
-      backOpacity: prefs.subBackOpacity,
-      bold: prefs.subBold,
-      overrideAssStyle: prefs.subOverrideAssStyle,
-    });
-  }, []);
+  const applyAllPreferencesToEngine = useCallback(
+    (engine: IPlayerEngine | null) => {
+      if (!engine) return;
+      const state = usePlayerStore.getState();
+      const prefs = state.playerPreferences;
+      engine.setVolume(state.volume);
+      engine.setPlaybackRate(state.playbackRate);
+      bridge.onMpvSpeedChange(state.playbackRate);
+      engine.setBufferConfig?.({
+        bufferDurationSeconds: prefs.bufferDurationSeconds,
+        mediaBitrateBps: effectiveBitrateBpsRef.current,
+        cacheMemoryCapMB: prefs.cacheMemoryCapMB,
+      });
+      engine.setHwdecMode?.(prefs.hwdecMode);
+      engine.setVideoAspect?.(prefs.videoAspect);
+      engine.setVideoEnhancement?.({
+        toneMapping: prefs.toneMapping,
+        deband: prefs.deband,
+        brightness: prefs.colorAdjust.brightness,
+        contrast: prefs.colorAdjust.contrast,
+        saturation: prefs.colorAdjust.saturation,
+        gamma: prefs.colorAdjust.gamma,
+      });
+      engine.setAudioEnhancement?.({
+        audioDelay: prefs.audioDelay,
+        nightMode: prefs.nightMode,
+        volumeMax: 200,
+      });
+      engine.setSubtitleStyle?.({
+        delay: prefs.subDelay,
+        scale: prefs.subScale,
+        pos: effectiveSubPosRef.current,
+        opacity: prefs.subOpacity,
+        color: prefs.subColor,
+        borderSize: prefs.subBorderSize,
+        backOpacity: prefs.subBackOpacity,
+        bold: prefs.subBold,
+        overrideAssStyle: prefs.subOverrideAssStyle,
+      });
+    },
+    [bridge]
+  );
 
   // 0. Player Engine Lifecycle (MpvPlayerEngine / Html5PlayerEngine)
   useEffect(() => {
@@ -1158,6 +1217,16 @@ export const PlayerPage: React.FC = () => {
             );
             if (defaultSelected && (defaultSelected.isExternal || !defaultSelected.isSelected)) {
               void activateSubtitleTrackRef.current(defaultSelected);
+            }
+          }
+
+          // MKV 切片寻址/中转回退/代理热重载后重置了 mpv secondary-sid='no'，恢复双语副字幕轨
+          if (latestState.selectedSecondarySubtitleId) {
+            const secTrack = mergedSubs.find(
+              (t) => t.id === latestState.selectedSecondarySubtitleId
+            );
+            if (secTrack && !secTrack.isExternal) {
+              void engine.selectSecondarySubtitleTrack?.(String(secTrack.mpvId));
             }
           }
         }
@@ -1618,7 +1687,9 @@ export const PlayerPage: React.FC = () => {
     navigate,
     setActivePanel,
     setChapters,
+    setCurrentStreamUrl,
     setReloadToken,
+    stopActiveRelay,
     setPlaybackContext,
     mergeAvailableMediaSources,
     updateTime,
@@ -2627,14 +2698,20 @@ export const PlayerPage: React.FC = () => {
         usePlaybackTimeStore.getState().currentTime ||
         0;
 
-      const rebasedMediaSource = rebaseMediaSourceForServerUrl(mediaSource, best.line.url);
+      const knownLineUrls = getServerAllLines(server).map((l) => l.url);
+      const rebasedMediaSource = rebaseMediaSourceForServerUrl(
+        mediaSource,
+        best.line.url,
+        knownLineUrls
+      );
       const nextUrl = buildStreamUrlForEngine(
         best.line.url,
         item.Id,
         rebasedMediaSource,
         playSessionId || '',
         server.accessToken,
-        engineType
+        engineType,
+        knownLineUrls
       );
 
       diagReqIdRef.current += 1;
@@ -2653,13 +2730,17 @@ export const PlayerPage: React.FC = () => {
       initialTimeRef.current = liveSec;
       hasInitialSeekedRef.current = liveSec <= 0;
       upstreamStreamUrlRef.current = nextUrl;
+      usePlayerStore.setState((state) => ({
+        mediaSource: rebasedMediaSource,
+        streamUrl: nextUrl,
+        availableMediaSources: state.availableMediaSources.map((s) =>
+          s.Id === rebasedMediaSource.Id ? rebasedMediaSource : s
+        ),
+      }));
       beginLoadState();
       syncBridgePlaybackState();
-      if (nextUrl === currentStreamUrlRef.current) {
-        setReloadToken((t) => t + 1);
-      } else {
-        setCurrentStreamUrl(nextUrl);
-      }
+      setCurrentStreamUrl(nextUrl);
+      setReloadToken((t) => t + 1);
 
       showMiniHud({
         icon: 'info',
@@ -2760,6 +2841,8 @@ export const PlayerPage: React.FC = () => {
     isAnyPanelOpen,
     isProxyModalOpen,
     setIsProxyModalOpen,
+    isDanmuServerModalOpen,
+    setIsDanmuServerModalOpen,
     isServerUaModalOpen,
     setIsServerUaModalOpen,
     pendingUaSwitch,
@@ -2799,11 +2882,6 @@ export const PlayerPage: React.FC = () => {
   });
   resetHideTimerRef.current = resetHideTimer;
 
-  // macOS 原生全屏时，mpv 窗口会盖住 WebView；改用独立透明浮层承载 OSD 与弹幕。
-  // 其他平台与非全屏窗口态直接短路跳过大对象构建，彻底消除无谓堆分配与字符串拼接。
-  const canUseMacOsdOverlay = isTauriEnvironment() && IS_MACOS && engineType === 'mpv';
-  const shouldSyncMacOsd = canUseMacOsdOverlay && isFullscreen && !videoError;
-
   // 顶部标题旁画质微标（如 4K · HDR）
   const vStream = mediaSource?.MediaStreams?.find((s) => s.Type === 'Video');
   const specParts: string[] = [];
@@ -2818,8 +2896,13 @@ export const PlayerPage: React.FC = () => {
   );
 
   const livePlayerState = shouldSyncMacOsd ? usePlayerStore.getState() : null;
+  const liveDanmuState = shouldSyncMacOsd ? useDanmuStore.getState() : null;
+  const liveAuthState = shouldSyncMacOsd ? useAuthStore.getState() : null;
+  const canQuickMkvSliceForOverlay =
+    activeSliceStartSecRef.current === null &&
+    Boolean(isMkvMediaRef.current && initialTimeRef.current >= 180);
   const osdSyncPayload: OsdSyncPayload | null =
-    shouldSyncMacOsd && item && livePlayerState
+    shouldSyncMacOsd && item && livePlayerState && liveDanmuState && liveAuthState
       ? {
           title: item.Name,
           subtitle: item.SeriesName
@@ -2915,6 +2998,12 @@ export const PlayerPage: React.FC = () => {
           durationAlert,
           alignmentSuggestion,
           stallSwitchHint,
+          stallNotice,
+          canQuickMkvSlice: canQuickMkvSliceForOverlay,
+          initialTimeSeconds: initialTimeRef.current,
+          redirectHosts: currentRedirectHosts,
+          ledgerResumePrompt,
+          osdSeekSyncTick,
           resolvedTheme,
           storeSnapshot: {
             revision: storeRevisionRef.current,
@@ -2928,6 +3017,17 @@ export const PlayerPage: React.FC = () => {
             skipSegments: livePlayerState.skipSegments,
             skipSettings,
             engineType,
+          },
+          danmuStoreSnapshot: {
+            revision: danmuStoreRevisionRef.current,
+            servers: liveDanmuState.servers,
+            activeServerId: liveDanmuState.activeServerId,
+          },
+          authStoreSnapshot: {
+            revision: authStoreRevisionRef.current,
+            servers: liveAuthState.servers,
+            currentServerId: liveAuthState.currentServerId,
+            globalProxyConfig: liveAuthState.globalProxyConfig,
           },
         }
       : null;
@@ -2969,6 +3069,14 @@ export const PlayerPage: React.FC = () => {
         stallSwitchHint?.visible
           ? `${stallSwitchHint.switching ? 'sw' : 'vis'}:${stallSwitchHint.reason}`
           : '',
+        stallNotice ?? '',
+        canQuickMkvSliceForOverlay ? '1' : '0',
+        currentRedirectHosts.join(','),
+        ledgerResumePrompt
+          ? `${ledgerResumePrompt.itemId}:${ledgerResumePrompt.suggestion.resumeSeconds}:${
+              ledgerResumePrompt.autoApplied ? 1 : 0
+            }`
+          : '',
         autoNextCountdown ?? '',
         showSkipIntro,
         abLoopA ?? '',
@@ -2998,6 +3106,8 @@ export const PlayerPage: React.FC = () => {
         resolvedTheme,
         osdSeekSyncTick,
         storeRevisionRef.current,
+        danmuStoreRevisionRef.current,
+        authStoreRevisionRef.current,
       ].join('|')
     : '';
 
@@ -3013,6 +3123,7 @@ export const PlayerPage: React.FC = () => {
     prevEpisode,
     availableMediaSources,
     applyingOverlayPatchRef,
+    applyingOverlayDanmuPatchRef,
     setFastForwardRate,
     setOverlayOsdVisible,
     setOsdSafeMaxSubPos,
@@ -3033,6 +3144,25 @@ export const PlayerPage: React.FC = () => {
     handleApplyRecommendedDanmakuOffset,
     handleSwitchBestBackupLine,
     handleDismissStallHint,
+    handleApplyLedgerResume,
+    handleDismissLedgerResume: () => setLedgerResumePrompt(null),
+    handleQuickMkvSlice: () => {
+      sliceAttemptedRef.current = true;
+      void startRelayPlayback(undefined, {
+        sliceTargetSec: initialTimeRef.current,
+        allowAfterFirstFrame: true,
+        requireSlice: true,
+      }).then((ok) => {
+        if (!ok) {
+          showMiniHud({
+            icon: 'info',
+            label: '定位失败，继续常规加载',
+          });
+        }
+      });
+    },
+    handlePlayFromStart,
+    handleStartRelay: () => void startRelayPlayback(),
     handleAdjustSubDelay,
     handleToggleFullscreen,
     handleToggleWindowMode,
@@ -3233,8 +3363,18 @@ export const PlayerPage: React.FC = () => {
       onSelectSubtitleTrack: (id: string | null) =>
         osdActionBridgeRef.current.handleSelectSubtitleTrack(id),
       onTogglePin: () => void osdActionBridgeRef.current.handleTogglePin(),
-      onMinimizeWindow: () => getCurrentWindow().minimize().catch(() => {}),
-      onCloseWindow: () => getCurrentWindow().close().catch(() => {}),
+      onMinimizeWindow: () => {
+        if (!isTauriEnvironment()) return;
+        try {
+          void getCurrentWindow().minimize().catch(() => {});
+        } catch {}
+      },
+      onCloseWindow: () => {
+        if (!isTauriEnvironment()) return;
+        try {
+          void getCurrentWindow().close().catch(() => {});
+        } catch {}
+      },
       onToggleWindowMode: () => void osdActionBridgeRef.current.handleToggleWindowMode(),
       onToggleFullscreen: () => void osdActionBridgeRef.current.handleToggleFullscreen(),
       onMarkIntroEnd: () => osdActionBridgeRef.current.handleMarkIntroEnd(),
@@ -3478,6 +3618,8 @@ export const PlayerPage: React.FC = () => {
         onCloseContextMenu={() => setContextMenu((prev) => ({ ...prev, visible: false }))}
         isProxyModalOpen={isProxyModalOpen}
         setIsProxyModalOpen={setIsProxyModalOpen}
+        isDanmuServerModalOpen={isDanmuServerModalOpen}
+        setIsDanmuServerModalOpen={setIsDanmuServerModalOpen}
         isServerUaModalOpen={isServerUaModalOpen}
         setIsServerUaModalOpen={setIsServerUaModalOpen}
         pendingUaSwitch={pendingUaSwitch}

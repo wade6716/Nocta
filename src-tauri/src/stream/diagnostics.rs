@@ -14,8 +14,8 @@ use super::http_client::{
     read_limited_bytes, redact_url_secrets, same_origin,
 };
 use super::mkv_ebml::{
-    classify_cues_coverage, extract_cue_points_max_time_sec, inspect_mkv_head_cues,
-    probe_secondary_seekhead_for_cues, verify_mkv_cues_at_offset,
+    classify_cues_coverage, continue_inspect_mkv_head_cues, extract_cue_points_max_time_sec,
+    inspect_mkv_head_cues, probe_secondary_seekhead_for_cues, verify_mkv_cues_at_offset,
 };
 
 pub(super) fn summarize_diagnostic_outcome(
@@ -327,7 +327,33 @@ pub async fn diagnose_stream_url(
         mid_range_supported = mid_res;
         if head_bytes.len() >= 4 && head_bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
             is_mkv = true;
-            if let Some(info) = inspect_mkv_head_cues(&head_bytes) {
+            if let Some(mut info) = inspect_mkv_head_cues(&head_bytes) {
+                if !info.reached_first_cluster
+                    && info.cues_abs_offset.is_none()
+                    && info.inline_cues_range.is_none()
+                    && mid_range_supported != Some(false)
+                {
+                    if let (Some(skip_off), Some(ts)) = (info.skipped_large_elem_end, total_size) {
+                        if skip_off < ts && skip_off <= 64 * 1024 * 1024 {
+                            let end = skip_off.saturating_add(131_071).min(ts - 1);
+                            let rng = format!("bytes={skip_off}-{end}");
+                            let req = apply_origin_safe_headers(
+                                client.get(current_url.as_str()),
+                                &header_map,
+                                is_same,
+                            )
+                            .header(RANGE, rng);
+                            if let Ok(Ok(r)) =
+                                tokio::time::timeout(Duration::from_secs(6), req.send()).await
+                            {
+                                if r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                                    let cont_bytes = read_limited_bytes(r, 131_072).await;
+                                    continue_inspect_mkv_head_cues(&cont_bytes, skip_off, &mut info);
+                                }
+                            }
+                        }
+                    }
+                }
                 let max_valid_sec = info.duration_sec.map(|d| d * 1.15 + 30.0);
                 let verified: Option<(bool, &'static str, Option<f64>)> =
                     if let Some((start, end)) = info.inline_cues_range.filter(|_| info.inline_cues_complete) {

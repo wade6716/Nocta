@@ -30,6 +30,7 @@ import { useAuthStore } from '../../stores/useAuthStore';
 import { useMediaStore } from '../../stores/useMediaStore';
 import { MusicServerContext, useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 import { MusicEqualizerBars } from '../../components/music/MusicEqualizerBars';
+import { MusicCoverImage } from '../../components/music/MusicCoverImage';
 import { MusicHomeSkeleton } from '../../components/common/Skeletons';
 import { buildServerScopedKey, musicHomeCache } from '../../services/pageCache';
 
@@ -191,6 +192,10 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
     heroAlbum && currentServer
       ? resolveMusicCoverUrl(currentServer.url, heroAlbum, { maxWidth: 900, quality: 90 })
       : '';
+  const heroAmbientCover =
+    heroAlbum && currentServer
+      ? resolveMusicCoverUrl(currentServer.url, heroAlbum, { maxWidth: 160, quality: 50 })
+      : '';
 
   const handlePlayAlbum = async (album: EmbyItem, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -291,11 +296,11 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
           {/* Hero 精选音乐横幅 */}
           {heroAlbum && (
             <div className="preserve-dark relative h-64 sm:h-72 rounded-3xl overflow-hidden border border-white/[0.08] bg-[#141828] shadow-2xl flex items-center p-7 sm:p-9 group">
-              {heroCover && (
-                <img
-                  src={heroCover}
+              {heroAmbientCover && (
+                <MusicCoverImage
+                  src={heroAmbientCover}
                   alt=""
-                  aria-hidden="true"
+                  decorative
                   className="absolute inset-0 w-full h-full object-cover opacity-35 blur-3xl scale-125 pointer-events-none"
                 />
               )}
@@ -306,17 +311,13 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
                   onClick={() => navigate(`/music/album/${heroAlbum.Id}`, { state: { previewItem: heroAlbum } })}
                   className="w-40 h-40 sm:w-48 sm:h-48 rounded-2xl overflow-hidden border border-white/[0.14] shadow-2xl flex-shrink-0 cursor-pointer bg-[#181E30]"
                 >
-                  {heroCover ? (
-                    <img
-                      src={heroCover}
-                      alt={heroAlbum.Name}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-slate-500">
-                      <Disc3 className="w-12 h-12" />
-                    </div>
-                  )}
+                  <MusicCoverImage
+                    src={heroCover}
+                    alt={heroAlbum.Name}
+                    fallbackIcon="disc"
+                    iconClassName="w-12 h-12"
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
+                  />
                 </div>
 
                 <div className="flex-1 min-w-0 space-y-3">
@@ -385,11 +386,13 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
                       }`}
                     >
                       <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-[#141828] flex-shrink-0 flex items-center justify-center">
-                        {coverUrl ? (
-                          <img src={coverUrl} alt={track.Name} className="w-full h-full object-cover" />
-                        ) : (
-                          <Music className="w-5 h-5 text-slate-500" />
-                        )}
+                        <MusicCoverImage
+                          src={coverUrl}
+                          alt={track.Name}
+                          fallbackIcon="music"
+                          iconClassName="w-5 h-5"
+                          loading="lazy"
+                        />
                         <div
                           className={`absolute inset-0 bg-black/45 flex items-center justify-center transition-opacity ${
                             isCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
@@ -448,18 +451,14 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
                       className="group cursor-pointer transition-transform duration-200 hover:-translate-y-1"
                     >
                       <div className="relative aspect-square rounded-2xl overflow-hidden bg-[#141828] border border-white/[0.08] group-hover:border-purple-400/45 shadow-lg shadow-black/40">
-                        {coverUrl ? (
-                          <img
-                            src={coverUrl}
-                            alt={album.Name}
-                            loading="lazy"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-500">
-                            <Disc3 className="w-10 h-10" />
-                          </div>
-                        )}
+                        <MusicCoverImage
+                          src={coverUrl}
+                          alt={album.Name}
+                          fallbackIcon="disc"
+                          iconClassName="w-10 h-10"
+                          loading="lazy"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        />
                         <button
                           type="button"
                           onClick={(e) => handlePlayAlbum(album, e)}
@@ -510,18 +509,14 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
                       className="group cursor-pointer text-center"
                     >
                       <div className="aspect-square rounded-full overflow-hidden bg-[#141828] border border-white/[0.08] group-hover:border-purple-400/50 shadow-lg mx-auto">
-                        {avatarUrl ? (
-                          <img
-                            src={avatarUrl}
-                            alt={artist.Name}
-                            loading="lazy"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-500">
-                            <Mic2 className="w-8 h-8" />
-                          </div>
-                        )}
+                        <MusicCoverImage
+                          src={avatarUrl}
+                          alt={artist.Name}
+                          fallbackIcon="mic"
+                          iconClassName="w-8 h-8"
+                          loading="lazy"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        />
                       </div>
                       <h3 className="mt-2.5 text-sm font-medium text-slate-100 truncate group-hover:text-purple-300 transition">
                         {artist.Name}
@@ -561,18 +556,14 @@ export const MusicHomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isA
                       className="group cursor-pointer transition-transform duration-200 hover:-translate-y-1"
                     >
                       <div className="aspect-square rounded-2xl overflow-hidden bg-[#141828] border border-white/[0.08] group-hover:border-purple-400/45 shadow-lg">
-                        {coverUrl ? (
-                          <img
-                            src={coverUrl}
-                            alt={pl.Name}
-                            loading="lazy"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-500">
-                            <ListMusic className="w-10 h-10" />
-                          </div>
-                        )}
+                        <MusicCoverImage
+                          src={coverUrl}
+                          alt={pl.Name}
+                          fallbackIcon="playlist"
+                          iconClassName="w-10 h-10"
+                          loading="lazy"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        />
                       </div>
                       <h3 className="mt-2.5 text-sm font-medium text-slate-100 truncate group-hover:text-purple-300 transition">
                         {pl.Name}

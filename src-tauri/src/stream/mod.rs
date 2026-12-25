@@ -26,7 +26,8 @@ use self::extent_store::{
 };
 #[cfg(test)]
 use self::http_client::{
-    no_redirect_clients_pool, redact_url_secrets, same_origin, upgrade_socks5_scheme,
+    apply_origin_safe_headers, no_redirect_clients_pool, redact_url_secrets, same_origin,
+    upgrade_socks5_scheme,
 };
 #[cfg(test)]
 use self::local_server::should_keep_alive;
@@ -517,5 +518,133 @@ mod tests {
         assert!(!redacted.contains("secret123"));
         assert!(!redacted.contains("abc123"));
         assert!(redacted.contains("static=true"));
+    }
+
+    #[test]
+    fn test_apply_origin_safe_headers_strips_sensitive_cross_origin_headers() {
+        let mut raw = HashMap::new();
+        raw.insert("Authorization".to_string(), "Bearer tok1".to_string());
+        raw.insert("X-Emby-Token".to_string(), "tok2".to_string());
+        raw.insert("X-MediaBrowser-Token".to_string(), "tok3".to_string());
+        raw.insert("Cookie".to_string(), "sid=abc".to_string());
+        raw.insert("X-Api-Key".to_string(), "k4".to_string());
+        raw.insert("X-Auth-Token".to_string(), "t5".to_string());
+        raw.insert("Proxy-Authorization".to_string(), "Basic dXNlcjpwYXNz".to_string());
+        raw.insert("Host".to_string(), "emby.internal".to_string());
+        raw.insert("Accept".to_string(), "*/*".to_string());
+        let (_ua, headers) = parse_request_headers(Some(raw));
+
+        let client = reqwest::Client::new();
+        let cross_req = apply_origin_safe_headers(client.get("https://cdn.example.com/a.mkv"), &headers, false)
+            .build()
+            .unwrap();
+        for forbidden in [
+            "authorization",
+            "x-emby-token",
+            "x-mediabrowser-token",
+            "cookie",
+            "x-api-key",
+            "x-auth-token",
+            "proxy-authorization",
+            "host",
+        ] {
+            assert!(
+                cross_req.headers().get(forbidden).is_none(),
+                "header `{forbidden}` must be stripped cross-origin"
+            );
+        }
+        assert_eq!(
+            cross_req.headers().get("accept").and_then(|v| v.to_str().ok()),
+            Some("*/*")
+        );
+
+        let same_req = apply_origin_safe_headers(client.get("https://emby.example.com/a.mkv"), &headers, true)
+            .build()
+            .unwrap();
+        assert!(same_req.headers().get("x-emby-token").is_some());
+        assert!(same_req.headers().get("x-mediabrowser-token").is_some());
+    }
+
+    #[test]
+    fn test_tail_cue_scanner_supports_reversed_cue_track_positions_before_cue_time() {
+        // CuePoint (0xBB) with CueTrackPositions (0xB7) BEFORE CueTime (0xB3)
+        let ms: u32 = 1_620_000;
+        let b = ms.to_be_bytes();
+        let reversed_cue = vec![
+            0xBB, 0x8B, // CuePoint len=11
+            0xB7, 0x83, 0xF7, 0x81, 0x01, // CueTrackPositions (5 bytes)
+            0xB3, 0x84, b[0], b[1], b[2], b[3], // CueTime = 1620s (6 bytes)
+        ];
+        let (cnt, max_sec) =
+            extract_cue_points_max_time_sec(&reversed_cue, 1_000_000, false, Some(2000.0));
+        assert_eq!(cnt, 1);
+        assert!((max_sec.unwrap() - 1620.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_parse_mkv_slice_head_handles_attachments_over_2mb() {
+        // EBML + Segment(unknown) + Info + Attachments(>2 MiB) + Cluster
+        let dur_bytes = (1_500_000.0f32).to_be_bytes();
+        let info = vec![
+            0x15, 0x49, 0xA9, 0x66, 0x8E,
+            0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40,
+            0x44, 0x89, 0x84, dur_bytes[0], dur_bytes[1], dur_bytes[2], dur_bytes[3],
+        ];
+        // Attachments payload = 2.5 MiB (encoded with 4-byte VINT: 0x10_28_00_00 -> 0x00280000 = 2_621_440)
+        let attach_len: usize = 2_621_440;
+        let mut mkv = vec![
+            0x1A, 0x45, 0xDF, 0xA3, 0x80,
+            0x18, 0x53, 0x80, 0x67, 0xFF,
+        ];
+        mkv.extend_from_slice(&info);
+        mkv.extend_from_slice(&[0x19, 0x41, 0xA4, 0x69, 0x10, 0x28, 0x00, 0x00]);
+        mkv.resize(mkv.len() + attach_len, 0x00);
+        let cluster_start = mkv.len();
+        mkv.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x90, 0xE7, 0x81, 0x00]);
+
+        let parsed = parse_mkv_slice_head(&mkv).expect("should parse MKV with >2MiB attachments");
+        assert_eq!(parsed.first_cluster_offset, cluster_start as u64);
+        assert!(parsed.head_prefix.len() < 1024);
+        assert!((parsed.duration_sec.unwrap() - 1500.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn test_extent_store_btreemap_out_of_order_coalescing_and_queries() {
+        let mut store = ExtentStore::default();
+        store.write_at(1000, &[2u8; 500]);
+        store.write_at(0, &[1u8; 500]);
+        assert_eq!(store.extent_count(), 2);
+        assert_eq!(store.next_cached_start_after(500, 2000), Some(1000));
+        assert_eq!(store.next_cached_start_after(500, 1000), None);
+        assert_eq!(store.cached_bytes_in_range(250, 1250), 500);
+
+        // 填补中间空洞 [500..1000)，自动衔接前后并合并为单一区间
+        store.write_at(500, &[3u8; 500]);
+        assert_eq!(store.extent_count(), 1);
+        assert_eq!(store.total_cached_bytes(), 1500);
+        assert_eq!(store.cached_bytes_in_range(250, 1250), 1000);
+        assert_eq!(store.read_cached_prefix(498, 4).unwrap(), vec![1, 1, 3, 3]);
+        assert_eq!(store.read_cached_prefix(998, 4).unwrap(), vec![3, 3, 2, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_stop_stream_relay_targeted_token_does_not_bump_generation() {
+        let gen_before = manager::current_relay_generation();
+        stop_stream_relay(Some("stale-old-token".to_string()))
+            .await
+            .expect("targeted stop should succeed");
+        assert_eq!(
+            manager::current_relay_generation(),
+            gen_before,
+            "stop_stream_relay(Some(old)) must not bump RELAY_GENERATION and abort concurrent starts"
+        );
+
+        stop_stream_relay(None)
+            .await
+            .expect("stop-all should succeed");
+        assert!(
+            manager::current_relay_generation() > gen_before,
+            "stop_stream_relay(None) must bump RELAY_GENERATION"
+        );
     }
 }

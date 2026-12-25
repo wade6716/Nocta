@@ -169,52 +169,29 @@ fn ensure_unix_symlink(src: &std::path::Path, dst: &std::path::Path) {
 }
 
 #[cfg(target_os = "macos")]
-fn init_macos_mpv_environment(resource_dir: Option<std::path::PathBuf>) {
+fn init_macos_mpv_environment() {
     use std::path::PathBuf;
 
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()));
 
-    let res_lib = resource_dir.map(|r| r.join("lib")).or_else(|| {
-        exe_dir.as_ref().and_then(|edir| {
-            let bundle_lib = edir
-                .parent()
-                .map(|contents| contents.join("Resources").join("lib"));
-            let dev_lib = edir.join("lib");
-            match bundle_lib {
-                Some(ref path) if path.exists() => Some(path.clone()),
-                _ if dev_lib.exists() => Some(dev_lib),
-                other => other,
-            }
-        })
+    let res_lib = exe_dir.as_ref().and_then(|edir| {
+        let bundle_lib = edir
+            .parent()
+            .map(|contents| contents.join("Resources").join("lib"));
+        let dev_lib = edir.join("lib");
+        match bundle_lib {
+            Some(ref path) if path.exists() => Some(path.clone()),
+            _ if dev_lib.exists() => Some(dev_lib),
+            other => other,
+        }
     });
-
-    let home_lib = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("lib"));
-    if let Some(ref hlib) = home_lib {
-        let _ = std::fs::create_dir_all(hlib);
-    }
 
     if let (Some(ref edir), Some(ref rlib)) = (&exe_dir, &res_lib) {
         if rlib.exists() {
             let exe_lib = edir.join("lib");
             ensure_unix_symlink(rlib, &exe_lib);
-
-            // 将 Resources/lib 下的所有 dylib 软链至 MacOS 目录与 $HOME/lib（兼容只读 DMG 挂载运行与 dyld 默认回退路径）
-            if let Ok(entries) = std::fs::read_dir(rlib) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(name) = path.file_name() {
-                        let name_str = name.to_string_lossy();
-                        if name_str.ends_with(".dylib") {
-                            ensure_unix_symlink(&path, &edir.join(name));
-                            if let Some(ref hlib) = home_lib {
-                                ensure_unix_symlink(&path, &hlib.join(name));
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -241,8 +218,8 @@ fn init_macos_mpv_environment(resource_dir: Option<std::path::PathBuf>) {
         mpv_candidates.push(PathBuf::from(sys_path));
     }
 
-    // 预先尝试 dlopen 加载 libmpv-wrapper 与 libmpv（带 RTLD_GLOBAL），
-    // 使得符号进入全局符号表，即便后续子模块发起无路径的 dlopen 也能命中内存缓存
+    // 预先通过绝对路径 dlopen 加载 libmpv-wrapper 与 libmpv（带 RTLD_GLOBAL），
+    // 使得符号进入全局符号表且严禁批量污染 $HOME/lib 下的传递依赖 dylib。
     if let Some(ref rlib) = res_lib {
         let wrapper_path = rlib.join("libmpv-wrapper.dylib");
         if wrapper_path.exists() {
@@ -272,14 +249,22 @@ fn init_macos_mpv_environment(resource_dir: Option<std::path::PathBuf>) {
                 ensure_unix_symlink(&found_mpv, &rlib.join("libmpv.2.dylib"));
             }
         }
-        // 当 App 直接在只读 DMG 中运行时，MacOS 目录不可写，dlopen("libmpv.dylib") 会自动回退检索 $HOME/lib/libmpv.dylib
-        if let Some(ref hlib) = home_lib {
-            ensure_unix_symlink(&found_mpv, &hlib.join("libmpv.dylib"));
-            ensure_unix_symlink(&found_mpv, &hlib.join("libmpv.2.dylib"));
+        // 仅当只读 DMG 等环境导致 Contents/MacOS/libmpv.dylib 不存在时，才精准回退软链单个 libmpv.dylib，
+        // 绝不将 Resources/lib 下数十个传递依赖 .dylib 批量写入 $HOME/lib。
+        let exe_has_mpv = exe_dir
+            .as_ref()
+            .map(|edir| edir.join("libmpv.dylib").exists())
+            .unwrap_or(false);
+        if !exe_has_mpv {
+            if let Some(home_lib) = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("lib")) {
+                if std::fs::create_dir_all(&home_lib).is_ok() {
+                    ensure_unix_symlink(&found_mpv, &home_lib.join("libmpv.dylib"));
+                }
+            }
         }
     }
 
-    // 配置 Vulkan MoltenVK ICD 路径，确保 macOS GUI 模式下 vo=gpu-next (macvk) 能正常初始化
+    // 仅在 tauri::Builder 启动多线程之前单次设置 Vulkan MoltenVK ICD 路径，避免多线程 env::set_var 竞态
     if std::env::var_os("VK_ICD_FILENAMES").is_none() {
         let mut icd_candidates: Vec<PathBuf> = Vec::new();
         if let Some(ref rlib) = res_lib {
@@ -377,7 +362,7 @@ pub fn run() {
     init_windows_dll_directories();
 
     #[cfg(target_os = "macos")]
-    init_macos_mpv_environment(None);
+    init_macos_mpv_environment();
 
     tauri::Builder::default()
         .manage(updater::UpdaterState::default())
@@ -395,7 +380,6 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             {
-                init_macos_mpv_environment(app.path().resource_dir().ok());
                 if let Some(main_win) = app.get_webview_window("main") {
                     if let Ok(ns_win) = main_win.ns_window() {
                         let ns_win_addr = ns_win as usize;
@@ -416,6 +400,14 @@ pub fn run() {
             media_session::init_audio_output_monitor(app.handle());
             proxy::init_app_handle(app.handle());
             image_proxy::init_image_cache_dir(app.path().app_cache_dir().ok());
+            {
+                let prune_app = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("nocta-subtitle-prune".to_string())
+                    .spawn(move || {
+                        system::prune_temp_subtitles_dir(&prune_app);
+                    });
+            }
 
             Ok(())
         })

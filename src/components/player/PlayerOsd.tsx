@@ -198,7 +198,7 @@ const SkipSegmentRow: React.FC<SkipSegmentRowProps> = ({
       <div className="flex items-center gap-1.5 min-w-0">
         <span className="text-[11px] font-medium text-white/65 shrink-0">{label}</span>
         {hint && (
-          <span className="text-[10px] font-mono tabular-nums text-white/85 bg-white/10 border border-white/15 px-1.5 py-0.2 rounded truncate">
+          <span className="text-[10px] font-mono tabular-nums text-white/85 bg-white/10 border border-white/15 px-1.5 py-0.5 rounded truncate">
             {hint}
           </span>
         )}

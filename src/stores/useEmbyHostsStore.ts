@@ -23,6 +23,7 @@ interface PersistedEmbyHostsPayload {
 export interface ServerIdentityLike {
   id: string;
   url: string;
+  primaryUrl?: string;
   username: string;
 }
 
@@ -298,7 +299,7 @@ export const useEmbyHostsStore = create<EmbyHostsState>((set, get) => ({
     for (const srv of servers) {
       const entries = state.hostsByServerId[srv.id];
       if (!entries || entries.length === 0) continue;
-      const syncKey = normalizeEmbyServerSyncKey(srv.url, srv.username);
+      const syncKey = normalizeEmbyServerSyncKey(srv.primaryUrl || srv.url, srv.username);
       result[syncKey] = mergeCollectedHostLists(result[syncKey] || [], entries);
     }
     return result;
@@ -311,8 +312,13 @@ export const useEmbyHostsStore = create<EmbyHostsState>((set, get) => ({
       mode === 'replace' ? {} : { ...state.hostsByServerId };
 
     for (const srv of servers) {
-      const syncKey = normalizeEmbyServerSyncKey(srv.url, srv.username);
-      const remoteEntries = remoteMap[syncKey];
+      const primaryKey = normalizeEmbyServerSyncKey(srv.primaryUrl || srv.url, srv.username);
+      const fallbackActiveKey =
+        srv.primaryUrl && srv.url !== srv.primaryUrl
+          ? normalizeEmbyServerSyncKey(srv.url, srv.username)
+          : '';
+      const remoteEntries =
+        remoteMap[primaryKey] || (fallbackActiveKey ? remoteMap[fallbackActiveKey] : undefined);
       if (!remoteEntries || remoteEntries.length === 0) continue;
 
       if (mode === 'replace') {

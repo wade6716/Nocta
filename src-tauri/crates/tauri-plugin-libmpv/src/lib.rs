@@ -89,13 +89,34 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                             &window_label
                         );
 
-                        if let Err(e) = app_handle_clone.mpv().destroy(&window_label) {
-                            log::error!(
-                                "Failed to destroy mpv for '{}': {}. Still closing.",
-                                &window_label,
-                                e
-                            );
-                        }
+                        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<()>>();
+                        let destroy_app = app_handle_clone.clone();
+                        let destroy_label = window_label.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let res = destroy_app.mpv().destroy(&destroy_label);
+                            let _ = done_tx.send(res);
+                        });
+
+                        let wait_label = window_label.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            match done_rx.recv_timeout(std::time::Duration::from_millis(800)) {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    log::error!(
+                                        "Failed to destroy mpv for '{}': {}. Still closing.",
+                                        &wait_label,
+                                        e
+                                    );
+                                }
+                                Err(_) => {
+                                    log::warn!(
+                                        "Timed out waiting for mpv destroy on '{}' after 800ms. Closing window anyway.",
+                                        &wait_label
+                                    );
+                                }
+                            }
+                        })
+                        .await;
 
                         if let Some(window) = app_handle_clone.get_webview_window(&window_label) {
                             if let Err(e) = window.close() {

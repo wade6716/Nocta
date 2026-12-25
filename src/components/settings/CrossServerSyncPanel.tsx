@@ -75,6 +75,7 @@ export const CrossServerSyncPanel: React.FC = () => {
   const clearAllRecords = usePlaybackSyncStore((s) => s.clearAllRecords);
 
   const [ledgerExpanded, setLedgerExpanded] = useState(false);
+  const [confirmClearLedger, setConfirmClearLedger] = useState(false);
 
   const sortedRecords = useMemo(
     () => Object.values(records).sort((a, b) => b.updatedAt - a.updatedAt),
@@ -198,20 +199,42 @@ export const CrossServerSyncPanel: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {sortedRecords.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (confirm('确定清空全部本地观影进度记录吗？若开启了云同步也会同步清理。')) {
-                      clearAllRecords();
-                    }
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 text-[11px] transition cursor-pointer inline-flex items-center gap-1"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>清空账本</span>
-                </button>
-              )}
+              {sortedRecords.length > 0 &&
+                (confirmClearLedger ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearAllRecords();
+                        setConfirmClearLedger(false);
+                        window.dispatchEvent(
+                          new CustomEvent('nocta:toast', {
+                            detail: { message: '已清空本地观影进度账本', type: 'info' },
+                          })
+                        );
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-red-500/80 hover:bg-red-500 text-white text-[11px] font-medium transition cursor-pointer"
+                    >
+                      确认清空
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearLedger(false)}
+                      className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-gray-300 text-[11px] transition cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearLedger(true)}
+                    className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 text-[11px] transition cursor-pointer inline-flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>清空账本</span>
+                  </button>
+                ))}
               <button
                 type="button"
                 onClick={() => setLedgerExpanded((v) => !v)}

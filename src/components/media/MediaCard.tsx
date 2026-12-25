@@ -116,13 +116,21 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
       ? String(yearValue)
       : fallbackTypeLabel);
 
+  const resolveTargetServer = () => {
+    const auth = useAuthStore.getState();
+    if (item.ServerId) {
+      return auth.servers.find((s) => s.id === item.ServerId) || auth.getCurrentServer();
+    }
+    return auth.getCurrentServer();
+  };
+
   const handleMouseEnter = () => {
-    const srv = useAuthStore.getState().getCurrentServer();
+    const srv = resolveTargetServer();
     scheduleDetailHoverPrefetch(srv, item);
   };
 
   const handleMouseLeave = () => {
-    const srv = useAuthStore.getState().getCurrentServer();
+    const srv = resolveTargetServer();
     cancelDetailHoverPrefetch(srv?.id, item.Id);
   };
 
@@ -298,7 +306,7 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
 
         {/* Up Next 16:9 底部抗亮图三段柔和暗角 + 剩余时长 + 内嵌圆角浮轨 */}
         {isBackdrop && (remainingLabel || progressPercent > 0) && (
-          <div className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/82 via-black/38 to-transparent pointer-events-none z-10" />
+          <div className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/[0.82] via-black/[0.38] to-transparent pointer-events-none z-10" />
         )}
         {isBackdrop && remainingLabel && (
           <div

@@ -88,6 +88,8 @@ export function useMacOsdOverlaySync({
 
   const lastSyncedKeyRef = useRef<string | null>(null);
   const lastSyncedStoreRevisionRef = useRef<number>(-1);
+  const lastSyncedDanmuRevisionRef = useRef<number>(-1);
+  const lastSyncedAuthRevisionRef = useRef<number>(-1);
   const shouldOpenOverlay = Boolean(canUseMacOsdOverlay && isFullscreen && !videoError);
 
   const buildOutgoingSyncPayload = (
@@ -99,10 +101,25 @@ export function useMacOsdOverlaySync({
     if (includeStore && payload.storeSnapshot) {
       lastSyncedStoreRevisionRef.current = rev;
     }
+
+    const danmuRev = payload.danmuStoreSnapshot?.revision ?? 0;
+    const includeDanmu = forceFullStore || danmuRev !== lastSyncedDanmuRevisionRef.current;
+    if (includeDanmu && payload.danmuStoreSnapshot) {
+      lastSyncedDanmuRevisionRef.current = danmuRev;
+    }
+
+    const authRev = payload.authStoreSnapshot?.revision ?? 0;
+    const includeAuth = forceFullStore || authRev !== lastSyncedAuthRevisionRef.current;
+    if (includeAuth && payload.authStoreSnapshot) {
+      lastSyncedAuthRevisionRef.current = authRev;
+    }
+
     return {
       ...payload,
       currentTime: liveTimeRef.current ?? payload.currentTime,
       storeSnapshot: includeStore ? payload.storeSnapshot : undefined,
+      danmuStoreSnapshot: includeDanmu ? payload.danmuStoreSnapshot : undefined,
+      authStoreSnapshot: includeAuth ? payload.authStoreSnapshot : undefined,
     };
   };
 
@@ -128,6 +145,8 @@ export function useMacOsdOverlaySync({
     if (!osdOverlayActive) {
       lastSyncedKeyRef.current = null;
       lastSyncedStoreRevisionRef.current = -1;
+      lastSyncedDanmuRevisionRef.current = -1;
+      lastSyncedAuthRevisionRef.current = -1;
       return;
     }
 

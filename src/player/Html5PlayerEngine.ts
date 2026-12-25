@@ -33,6 +33,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
   private mediaBitrateBps = 8_000_000;
   private activeSubtitleTrackEl: HTMLTrackElement | null = null;
   private activeSubtitleBlobUrl: string | null = null;
+  private loadEpoch = 0;
+  private pendingReadyCleanup: (() => void) | null = null;
 
   get state(): PlayerState {
     return this._state;
@@ -166,8 +168,17 @@ export class Html5PlayerEngine implements IPlayerEngine {
     };
   }
 
+  private clearPendingReadyListener() {
+    if (this.pendingReadyCleanup) {
+      this.pendingReadyCleanup();
+      this.pendingReadyCleanup = null;
+    }
+  }
+
   async load(options: PlayerLoadOptions): Promise<void> {
     if (!this.video) return;
+    const epoch = ++this.loadEpoch;
+    this.clearPendingReadyListener();
 
     this.mediaBitrateBps =
       options.bufferConfig?.mediaBitrateBps && options.bufferConfig.mediaBitrateBps > 0
@@ -186,22 +197,29 @@ export class Html5PlayerEngine implements IPlayerEngine {
     this.video.volume = Math.min(1, Math.max(0, this._volume / 100));
 
     if (options.initialTime && options.initialTime > 0) {
+      const targetVideo = this.video;
+      const targetTime = options.initialTime;
       const onFirstReady = () => {
-        if (!this.video) return;
-        this.video.currentTime = options.initialTime!;
-        this._currentTime = options.initialTime!;
-        this.video.removeEventListener('canplay', onFirstReady);
-        this.video.removeEventListener('loadedmetadata', onFirstReady);
+        this.clearPendingReadyListener();
+        if (!this.video || this.video !== targetVideo || epoch !== this.loadEpoch) return;
+        this.video.currentTime = targetTime;
+        this._currentTime = targetTime;
       };
-      this.video.addEventListener('canplay', onFirstReady, { once: true });
-      this.video.addEventListener('loadedmetadata', onFirstReady, { once: true });
+      targetVideo.addEventListener('canplay', onFirstReady, { once: true });
+      targetVideo.addEventListener('loadedmetadata', onFirstReady, { once: true });
+      this.pendingReadyCleanup = () => {
+        targetVideo.removeEventListener('canplay', onFirstReady);
+        targetVideo.removeEventListener('loadedmetadata', onFirstReady);
+      };
     }
 
     try {
       await this.video.play();
+      if (epoch !== this.loadEpoch || !this.video) return;
       this._paused = false;
       this.setState('playing');
     } catch {
+      if (epoch !== this.loadEpoch || !this.video) return;
       // 允许自动播放受限静音或点击后再播放
       this._paused = true;
       this.setState('paused');
@@ -366,6 +384,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
   }
 
   async destroy(): Promise<void> {
+    this.loadEpoch += 1;
+    this.clearPendingReadyListener();
     this.stopSpeedPolling();
     this.clearSubtitleTrackElement();
     this.seekGuard = null;

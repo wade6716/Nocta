@@ -47,7 +47,7 @@ export const UpNextOverlay: React.FC<UpNextOverlayProps> = ({
           >
             <FastForward className="w-3.5 h-3.5 text-[#1D1D1F] group-hover:text-white dark:text-white dark:group-hover:text-[#1D1D1F] transition" />
             <span>跳过片头</span>
-            <kbd className="px-1.5 py-0.2 rounded bg-black/[0.06] group-hover:bg-white/20 text-[10px] font-mono text-[#48484A] group-hover:text-white dark:bg-white/10 dark:group-hover:bg-black/15 dark:text-white/80 dark:group-hover:text-[#1D1D1F]">
+            <kbd className="px-1.5 py-0.5 rounded bg-black/[0.06] group-hover:bg-white/20 text-[10px] font-mono text-[#48484A] group-hover:text-white dark:bg-white/10 dark:group-hover:bg-black/15 dark:text-white/80 dark:group-hover:text-[#1D1D1F]">
               L
             </kbd>
           </button>

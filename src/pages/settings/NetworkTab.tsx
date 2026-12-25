@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { RefreshCw } from 'lucide-react';
+import { Eye, EyeOff, RefreshCw } from 'lucide-react';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { InfoHint } from '../../components/common/InfoHint';
 import { ProxyConfig, ProxyType } from '../../api/http';
+
+const VALID_PROXY_SCHEME_RE = /^(https?|socks5h?):\/\/[^\s/$.?#].[^\s]*$/i;
 
 export const NetworkTab: React.FC = () => {
   const {
@@ -24,31 +26,105 @@ export const NetworkTab: React.FC = () => {
   const currentEmbyServer = embyServers.find((s) => s.id === currentServerId) || embyServers[0] || null;
   // 代理配置表单状态（同步外部云同步带来的全局代理变更）
   const [proxyType, setProxyType] = useState<ProxyType>(globalProxyConfig.type || 'system');
-  const [proxyUrl, setProxyUrl] = useState(globalProxyConfig.serverUrl || 'http://127.0.0.1:7890');
+  const [proxyUrl, setProxyUrl] = useState(globalProxyConfig.serverUrl || '');
+  const [proxyUsername, setProxyUsername] = useState(globalProxyConfig.username || '');
+  const [proxyPassword, setProxyPassword] = useState(globalProxyConfig.password || '');
+  const [showProxyPassword, setShowProxyPassword] = useState(false);
+  const [proxyFormError, setProxyFormError] = useState<string | null>(null);
+
   useEffect(() => {
     setProxyType(globalProxyConfig.type || 'system');
-    if (globalProxyConfig.serverUrl) {
-      setProxyUrl(globalProxyConfig.serverUrl);
-    }
-  }, [globalProxyConfig.type, globalProxyConfig.serverUrl]);
+    setProxyUrl(globalProxyConfig.serverUrl || '');
+    setProxyUsername(globalProxyConfig.username || '');
+    setProxyPassword(globalProxyConfig.password || '');
+  }, [
+    globalProxyConfig.type,
+    globalProxyConfig.serverUrl,
+    globalProxyConfig.username,
+    globalProxyConfig.password,
+  ]);
+
   const [proxyTesting, setProxyTesting] = useState(false);
   const [proxyTestResult, setProxyTestResult] = useState<{ ok: boolean; latency?: number; error?: string } | null>(null);
   type ProxyTestTarget = 'google' | 'emby' | 'custom';
   const [proxyTestTarget, setProxyTestTarget] = useState<ProxyTestTarget>('google');
   const [customProxyTestUrl, setCustomProxyTestUrl] = useState('');
 
-  // 保存全局代理
-  const handleSaveProxy = (newType: ProxyType, newUrl?: string) => {
-    setProxyType(newType);
+  const isManualLike = (t: ProxyType) => t === 'manual' || t === 'http' || t === 'socks5';
+
+  const isSameProxyConfig = (a: ProxyConfig, b: ProxyConfig): boolean =>
+    (a.type || 'system') === (b.type || 'system') &&
+    (a.serverUrl || '') === (b.serverUrl || '') &&
+    (a.server || '') === (b.server || '') &&
+    (a.port ?? null) === (b.port ?? null) &&
+    (a.username || '') === (b.username || '') &&
+    (a.password || '') === (b.password || '');
+
+  const buildCandidateProxyConfig = (
+    newType: ProxyType,
+    overrides?: { serverUrl?: string; username?: string; password?: string }
+  ): ProxyConfig | null => {
+    const rawUrl = (overrides?.serverUrl ?? proxyUrl).trim();
+    const rawUser = (overrides?.username ?? proxyUsername).trim();
+    const rawPass = overrides?.password ?? proxyPassword;
+
+    if (isManualLike(newType)) {
+      if (!rawUrl || !VALID_PROXY_SCHEME_RE.test(rawUrl)) {
+        setProxyFormError('代理地址须以 http://、https://、socks5:// 或 socks5h:// 开头');
+        return null;
+      }
+      setProxyUrl(rawUrl);
+    }
+    setProxyFormError(null);
+
+    const effectiveServerUrl = isManualLike(newType)
+      ? rawUrl
+      : globalProxyConfig.serverUrl || undefined;
+    const effectiveUser = isManualLike(newType)
+      ? rawUser || undefined
+      : globalProxyConfig.username || undefined;
+    const effectivePass = isManualLike(newType)
+      ? rawPass || undefined
+      : globalProxyConfig.password || undefined;
+
     const cfg: ProxyConfig = {
       type: newType,
-      serverUrl: newType === 'manual' || newType === 'http' || newType === 'socks5' ? newUrl || proxyUrl : undefined,
+      ...(effectiveServerUrl ? { serverUrl: effectiveServerUrl } : {}),
+      ...(effectiveUser ? { username: effectiveUser } : {}),
+      ...(effectivePass ? { password: effectivePass } : {}),
     };
-    updateGlobalProxyConfig(cfg);
+    return cfg;
   };
 
-  // 测试代理
+  // 保存全局代理（结构无变更时不落盘、不抬高 LWW 时间戳也不触发云同步）
+  const handleSaveProxy = (
+    newType: ProxyType,
+    overrides?: { serverUrl?: string; username?: string; password?: string; silentToast?: boolean }
+  ): ProxyConfig | null => {
+    setProxyType(newType);
+    const cfg = buildCandidateProxyConfig(newType, overrides);
+    if (!cfg) return null;
+
+    if (!isSameProxyConfig(globalProxyConfig, cfg)) {
+      updateGlobalProxyConfig(cfg);
+    }
+    return cfg;
+  };
+
+  // 测试代理（仅表单相对已保存状态有改动时才落盘，避免无变更点击测试触发云同步）
   const handleTestProxy = async () => {
+    const committedCfg = buildCandidateProxyConfig(proxyType);
+    if (!committedCfg) {
+      setProxyTestResult({
+        ok: false,
+        error: '代理地址格式无效，请以 http://、https://、socks5:// 或 socks5h:// 开头',
+      });
+      return;
+    }
+    if (!isSameProxyConfig(globalProxyConfig, committedCfg)) {
+      updateGlobalProxyConfig(committedCfg);
+    }
+
     let target = 'https://www.google.com/generate_204';
     if (proxyTestTarget === 'emby') {
       if (!currentEmbyServer) {
@@ -68,16 +144,7 @@ export const NetworkTab: React.FC = () => {
     setProxyTesting(true);
     setProxyTestResult(null);
     try {
-      const res = await testProxyConnection(
-        {
-          type: proxyType,
-          serverUrl:
-            proxyType === 'manual' || proxyType === 'http' || proxyType === 'socks5'
-              ? proxyUrl
-              : undefined,
-        },
-        target
-      );
+      const res = await testProxyConnection(committedCfg, target);
       setProxyTestResult(res);
     } catch (err: any) {
       setProxyTestResult({ ok: false, error: err?.message || '测试失败' });
@@ -129,23 +196,106 @@ export const NetworkTab: React.FC = () => {
                 </div>
               </div>
 
-              {proxyType === 'manual' && (
-                <div className="space-y-2 pt-2">
-                  <label className="text-xs text-gray-300 block">代理服务器地址与端口 (如 HTTP / SOCKS5)</label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={proxyUrl}
-                      onChange={(e) => setProxyUrl(e.target.value)}
-                      placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
-                      className="flex-1 px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary font-mono"
-                    />
-                    <button
-                      onClick={() => handleSaveProxy('manual', proxyUrl)}
-                      className="px-4 py-2 bg-primary hover:bg-primary/90 text-white rounded-xl text-xs font-medium transition cursor-pointer"
-                    >
-                      保存
-                    </button>
+              {(proxyType === 'manual' || proxyType === 'http' || proxyType === 'socks5') && (
+                <div className="space-y-3 pt-2">
+                  <div className="space-y-2">
+                    <label className="text-xs text-gray-300 block">
+                      代理服务器地址与端口 (如 HTTP / SOCKS5)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={proxyUrl}
+                        onChange={(e) => {
+                          setProxyUrl(e.target.value);
+                          if (proxyFormError) setProxyFormError(null);
+                        }}
+                        onBlur={() => handleSaveProxy(proxyType, { serverUrl: proxyUrl })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveProxy(proxyType, { serverUrl: proxyUrl });
+                          }
+                        }}
+                        placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
+                        className="flex-1 px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const saved = handleSaveProxy(proxyType, { serverUrl: proxyUrl });
+                          if (saved) {
+                            window.dispatchEvent(
+                              new CustomEvent('nocta:toast', {
+                                detail: { message: '代理配置已保存', type: 'success' },
+                              })
+                            );
+                          }
+                        }}
+                        className="px-4 py-2 bg-primary hover:bg-primary/90 text-white rounded-xl text-xs font-medium transition cursor-pointer"
+                      >
+                        保存
+                      </button>
+                    </div>
+                    {proxyFormError && (
+                      <p className="text-[11px] text-red-400">{proxyFormError}</p>
+                    )}
+                  </div>
+
+                  {/* 可选代理认证凭据 */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[11px] text-gray-400 block mb-1">
+                        代理用户名（可选）
+                      </label>
+                      <input
+                        type="text"
+                        value={proxyUsername}
+                        onChange={(e) => setProxyUsername(e.target.value)}
+                        onBlur={() => handleSaveProxy(proxyType, { username: proxyUsername })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveProxy(proxyType, { username: proxyUsername });
+                          }
+                        }}
+                        placeholder="若无需认证请留空"
+                        className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-gray-400 block mb-1">
+                        代理密码（可选）
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showProxyPassword ? 'text' : 'password'}
+                          value={proxyPassword}
+                          onChange={(e) => setProxyPassword(e.target.value)}
+                          onBlur={() => handleSaveProxy(proxyType, { password: proxyPassword })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleSaveProxy(proxyType, { password: proxyPassword });
+                            }
+                          }}
+                          placeholder="若无需认证请留空"
+                          className="w-full pl-3 pr-9 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-primary"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowProxyPassword((v) => !v)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white transition cursor-pointer"
+                          title={showProxyPassword ? '隐藏密码' : '显示密码'}
+                        >
+                          {showProxyPassword ? (
+                            <EyeOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}

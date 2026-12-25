@@ -7,6 +7,7 @@ import {
   History,
   Layers,
   Loader2,
+  MessageSquareText,
   Play,
   Star,
   X,
@@ -58,6 +59,10 @@ import { CastRail } from '../components/media/CastRail';
 import { MediaRail } from '../components/media/MediaRail';
 import { MediaCard } from '../components/media/MediaCard';
 import { DetailAboutSection } from '../components/media/DetailAboutSection';
+import {
+  MEDIA_USER_DATA_CHANGED_EVENT,
+  type MediaUserDataChangedDetail,
+} from '../components/common/MediaContextMenu';
 import {
   consumePrefetchedItemDetail,
   preloadPlayerPageChunk,
@@ -218,6 +223,12 @@ export const DetailPage: React.FC = () => {
   const [selectedSeasonId, setSelectedSeasonId] = useState<string | null>(
     bootSnap.selectedSeasonId
   );
+  const selectedSeasonIdRef = useRef<string | null>(bootSnap.selectedSeasonId);
+  selectedSeasonIdRef.current = selectedSeasonId;
+  const danmakuBindings = usePlayerStore((s) => s.danmakuBindings);
+  const seriesDanmakuBindings = usePlayerStore((s) => s.seriesDanmakuBindings);
+  const itemOffsets = usePlayerStore((s) => s.itemOffsets);
+  const seriesOffsets = usePlayerStore((s) => s.seriesOffsets);
   const [episodes, setEpisodes] = useState<EmbyItem[]>(bootSnap.episodes);
   const [episodesLoading, setEpisodesLoading] = useState(bootSnap.episodesLoading);
   const [similarItems, setSimilarItems] = useState<EmbyItem[]>(bootSnap.similarItems);
@@ -394,6 +405,38 @@ export const DetailPage: React.FC = () => {
     };
   }, [itemId, currentServer?.id, playbackDirtyRevision]);
 
+  // 响应右键菜单乐观更新（已看/收藏/清除进度），立即原地更新本页与分集列表
+  useEffect(() => {
+    const onUserDataChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<MediaUserDataChangedDetail>).detail;
+      if (!detail || (detail.serverId && currentServer && detail.serverId !== currentServer.id)) {
+        return;
+      }
+      const patchIfMatch = (target: EmbyItem | null): EmbyItem | null => {
+        if (!target) return target;
+        const matched =
+          target.Id === detail.itemId ||
+          (detail.secondaryItemId && target.Id === detail.secondaryItemId);
+        if (!matched) return target;
+        return {
+          ...target,
+          UserData: {
+            ...(target.UserData || {}),
+            ...detail.patch,
+          },
+        };
+      };
+      setItem((prev) => patchIfMatch(prev));
+      setSeriesItem((prev) => patchIfMatch(prev));
+      setSelectedEpisode((prev) => patchIfMatch(prev));
+      setEpisodes((prev) =>
+        prev.map((ep) => patchIfMatch(ep) || ep)
+      );
+    };
+    window.addEventListener(MEDIA_USER_DATA_CHANGED_EVENT, onUserDataChanged);
+    return () => window.removeEventListener(MEDIA_USER_DATA_CHANGED_EVENT, onUserDataChanged);
+  }, [currentServer]);
+
   const fetchEpisodeFullDetail = async (ep: EmbyItem) => {
     if (!currentServer) return;
     const reqId = ++episodeDetailReqIdRef.current;
@@ -483,6 +526,14 @@ export const DetailPage: React.FC = () => {
       seasonIdHint?: string,
       seasonNumberHint?: number
     ): EmbyItem | undefined => {
+      // 后台 SWR 刷新或 playbackDirtyRevision 触发刷新时，优先保留用户当前选中的季，避免跳回第 1 季
+      if (isBackgroundRefresh) {
+        const preservedId = selectedSeasonIdRef.current || existingCache?.selectedSeasonId;
+        if (preservedId) {
+          const preserved = seasonList.find((s) => s.Id === preservedId);
+          if (preserved) return preserved;
+        }
+      }
       const effectiveSeasonId = seasonHint.seasonId || seasonIdHint;
       if (effectiveSeasonId) {
         const byId = seasonList.find((s) => s.Id === effectiveSeasonId);
@@ -834,7 +885,11 @@ export const DetailPage: React.FC = () => {
     } catch (err: any) {
       applyFavoriteToStateAndCache(prevFav);
       console.error('[DetailPage] 切换收藏状态失败:', err);
-      alert(`操作失败: ${err?.message || '请检查服务器连接'}`);
+      window.dispatchEvent(
+        new CustomEvent('nocta:toast', {
+          detail: { message: `操作失败: ${err?.message || '请检查服务器连接'}`, type: 'error' },
+        })
+      );
     } finally {
       setTogglingFavorite(false);
     }
@@ -869,7 +924,11 @@ export const DetailPage: React.FC = () => {
       setPlaybackContext(session);
       navigate(`/player/${targetItem.Id}`);
     } catch (err: any) {
-      alert(`无法起播: ${err.message}`);
+      window.dispatchEvent(
+        new CustomEvent('nocta:toast', {
+          detail: { message: `无法起播: ${err?.message || '请检查服务器连接'}`, type: 'error' },
+        })
+      );
     } finally {
       setStartingPlay(false);
     }
@@ -947,12 +1006,17 @@ export const DetailPage: React.FC = () => {
         }
 
         if (!found) {
-          alert(
-            `当前服务器暂未找到 ${
-              watchLedgerSuggestion.nextEpisodeTag ||
-              watchLedgerSuggestion.recordEpisodeTag ||
-              '该集'
-            }`
+          window.dispatchEvent(
+            new CustomEvent('nocta:toast', {
+              detail: {
+                message: `当前服务器暂未找到 ${
+                  watchLedgerSuggestion.nextEpisodeTag ||
+                  watchLedgerSuggestion.recordEpisodeTag ||
+                  '该集'
+                }`,
+                type: 'warning',
+              },
+            })
           );
           return;
         }
@@ -968,7 +1032,14 @@ export const DetailPage: React.FC = () => {
         await startPlayback(found, undefined, resumeSec);
       } catch (err: any) {
         if (loadReqIdRef.current === capturedReqId) {
-          alert(`无法加载目标季分集: ${err?.message || '未知错误'}`);
+          window.dispatchEvent(
+            new CustomEvent('nocta:toast', {
+              detail: {
+                message: `无法加载目标季分集: ${err?.message || '未知错误'}`,
+                type: 'error',
+              },
+            })
+          );
         }
       } finally {
         if (loadReqIdRef.current === capturedReqId) {
@@ -1008,6 +1079,27 @@ export const DetailPage: React.FC = () => {
   const displayTitle = isEpisodeWithSeries
     ? seriesItem?.Name || item.SeriesName || item.Name
     : item.Name;
+
+  // 纯本地读取已缓存弹幕绑定/偏移状态（零网络请求）
+  const localDanmakuStatus = useMemo(() => {
+    const activeId = activePlayableItem?.Id || item.Id;
+    const parentSeriesId = item.Type === 'Series' ? item.Id : item.SeriesId;
+    const itemBinding = activeId ? danmakuBindings[activeId] : undefined;
+    const seriesBinding = parentSeriesId ? seriesDanmakuBindings[parentSeriesId] : undefined;
+    const boundTitle = itemBinding?.animeTitle || seriesBinding?.animeTitle || null;
+
+    const itemOffset = activeId !== undefined ? itemOffsets[activeId] : undefined;
+    const seriesOffset = parentSeriesId !== undefined ? seriesOffsets[parentSeriesId] : undefined;
+    const effectiveOffset =
+      typeof itemOffset === 'number' && itemOffset !== 0
+        ? itemOffset
+        : typeof seriesOffset === 'number' && seriesOffset !== 0
+        ? seriesOffset
+        : null;
+
+    if (!boundTitle && effectiveOffset === null) return null;
+    return { boundTitle, offset: effectiveOffset };
+  }, [activePlayableItem?.Id, item.Id, item.Type, item.SeriesId, danmakuBindings, seriesDanmakuBindings, itemOffsets, seriesOffsets]);
   const displayYear =
     seriesItem?.ProductionYear ||
     seriesItem?.PremiereDate?.slice(0, 4) ||
@@ -1193,15 +1285,15 @@ export const DetailPage: React.FC = () => {
               className={`absolute inset-0 w-full h-full object-cover object-center pointer-events-none transition-opacity duration-500 ${
                 isPosterBackdropFallback
                   ? 'opacity-30 blur-2xl scale-110'
-                  : 'opacity-58 scale-[1.02]'
+                  : 'opacity-[0.58] scale-[1.02]'
               }`}
             />
           )}
 
           {/* 光学三层暗角遮罩 */}
-          <div className="absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/55 via-black/18 to-transparent pointer-events-none" />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/88 via-black/48 via-42% to-transparent dark:from-[#0A0A0C] dark:via-[#0A0A0C]/55 dark:via-42% dark:to-transparent pointer-events-none" />
-          <div className="absolute inset-0 bg-gradient-to-r from-black/85 via-black/52 via-55% to-transparent pointer-events-none" />
+          <div className="absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/55 via-black/[0.18] to-transparent pointer-events-none" />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/[0.88] via-black/[0.48] via-[42%] to-transparent dark:from-[#0A0A0C] dark:via-[#0A0A0C]/55 dark:via-[42%] dark:to-transparent pointer-events-none" />
+          <div className="absolute inset-0 bg-gradient-to-r from-black/85 via-black/[0.52] via-[55%] to-transparent pointer-events-none" />
 
           {/* Hero 前景内容（顶部留白避让悬浮顶栏） */}
           <div
@@ -1220,6 +1312,30 @@ export const DetailPage: React.FC = () => {
               <ArrowLeft className="w-3.5 h-3.5 group-hover:-translate-x-0.5 transition-transform" />
               <span>返回</span>
             </button>
+
+            {localDanmakuStatus && (
+              <div
+                className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/35 backdrop-blur-xl border border-white/[0.14] text-[11px] text-white/90"
+                title={
+                  localDanmakuStatus.boundTitle
+                    ? `已绑定弹幕库：${localDanmakuStatus.boundTitle}`
+                    : '已保存本地弹幕时间轴偏移'
+                }
+              >
+                <MessageSquareText className="w-3.5 h-3.5 text-[#F472B6] shrink-0" />
+                {localDanmakuStatus.boundTitle && (
+                  <span className="truncate max-w-[200px]">
+                    已绑定弹幕库 · {localDanmakuStatus.boundTitle}
+                  </span>
+                )}
+                {localDanmakuStatus.offset !== null && (
+                  <span className="font-mono tabular-nums text-white/80">
+                    已保存偏移 {localDanmakuStatus.offset > 0 ? '+' : ''}
+                    {localDanmakuStatus.offset.toFixed(1)}s
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 均衡双栏 Hero：左海报定锚 + 右侧一体化信息流 */}
@@ -1496,7 +1612,7 @@ export const DetailPage: React.FC = () => {
                           <span>{compactLabel}</span>
                           {idx === 0 && (
                             <span
-                              className={`px-1.5 py-0.2 rounded-full text-[10px] font-sans font-bold leading-4 ${
+                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-sans font-bold leading-4 ${
                                 isSelected
                                   ? 'bg-[#1D1D1F]/10 text-[#1D1D1F]'
                                   : 'bg-white/15 text-white'

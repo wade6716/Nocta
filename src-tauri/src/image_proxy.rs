@@ -334,12 +334,67 @@ pub fn compute_image_cache_key(target_url: &str, is_tagged: bool) -> String {
     sha256_hex(target_url.as_bytes())
 }
 
-fn is_cacheable_image_content_type(content_type: &str) -> bool {
-    let lower = content_type.trim().to_ascii_lowercase();
-    if lower.starts_with("text/html") || lower.starts_with("application/xhtml") {
+fn is_valid_image_magic(body: &[u8]) -> bool {
+    if body.len() >= 3 && body[0] == 0xFF && body[1] == 0xD8 && body[2] == 0xFF {
+        return true; // JPEG
+    }
+    if body.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true; // PNG
+    }
+    if body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WEBP" {
+        return true; // WebP
+    }
+    if body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a") {
+        return true; // GIF
+    }
+    if body.len() >= 12
+        && &body[4..8] == b"ftyp"
+        && matches!(
+            &body[8..12],
+            b"avif" | b"avis" | b"mif1" | b"msf1" | b"heic" | b"heix"
+        )
+    {
+        return true; // AVIF / HEIF
+    }
+    if body.len() >= 14 && body.starts_with(b"BM") {
+        return true; // BMP
+    }
+    if body.len() >= 4
+        && (body[0..4] == [0x00, 0x00, 0x01, 0x00] || body[0..4] == [0x00, 0x00, 0x02, 0x00])
+    {
+        return true; // ICO / CUR
+    }
+    let head = &body[..body.len().min(512)];
+    let head_no_bom = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let head_str = String::from_utf8_lossy(head_no_bom);
+    let trimmed = head_str.trim_start().to_ascii_lowercase();
+    if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+        return true; // SVG
+    }
+    false
+}
+
+fn is_cacheable_image_response(content_type: &str, body: &[u8]) -> bool {
+    if body.is_empty() {
         return false;
     }
-    true
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("image/") {
+        return true;
+    }
+    if mime.starts_with("text/html")
+        || mime.starts_with("application/xhtml")
+        || mime.starts_with("application/json")
+        || mime.starts_with("text/plain")
+    {
+        return false;
+    }
+    is_valid_image_magic(body)
 }
 
 fn encode_disk_cache_blob(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
@@ -368,10 +423,11 @@ fn decode_disk_cache_blob(raw: &[u8]) -> Option<(String, Vec<u8>)> {
         return None;
     }
     let ct = std::str::from_utf8(&raw[10..body_offset]).ok()?.to_string();
-    if !is_cacheable_image_content_type(&ct) {
+    let body = &raw[body_offset..expected_total];
+    if !is_cacheable_image_response(&ct, body) {
         return None;
     }
-    Some((ct, raw[body_offset..expected_total].to_vec()))
+    Some((ct, body.to_vec()))
 }
 
 fn disk_cache_sharded_path(dir: &Path, key_hex: &str) -> PathBuf {
@@ -427,7 +483,7 @@ fn read_disk_cache_sync(dir: &Path, key_hex: &str) -> Option<(String, Vec<u8>)> 
 }
 
 fn write_disk_cache_sync(dir: &Path, key_hex: &str, content_type: &str, body: &[u8]) -> Option<u64> {
-    if !is_cacheable_image_content_type(content_type) {
+    if !is_cacheable_image_response(content_type, body) {
         return None;
     }
     let blob = encode_disk_cache_blob(content_type, body)?;
@@ -537,7 +593,7 @@ impl Drop for PruneRunningGuard {
 }
 
 fn schedule_disk_write_and_prune(key_hex: String, content_type: String, body: Arc<Vec<u8>>) {
-    if !is_cacheable_image_content_type(&content_type) {
+    if !is_cacheable_image_response(&content_type, &body) {
         return;
     }
     let Some(dir) = current_disk_cache_dir() else {
@@ -659,6 +715,7 @@ fn build_error_response(status: u16, message: &str) -> tauri::http::Response<Vec
     tauri::http::Response::builder()
         .status(status)
         .header("Content-Type", "text/plain; charset=utf-8")
+        .header("X-Content-Type-Options", "nosniff")
         .header("Access-Control-Allow-Origin", "*")
         .header("Cache-Control", "no-store")
         .body(message.as_bytes().to_vec())
@@ -678,6 +735,7 @@ fn build_image_ok_response(
     tauri::http::Response::builder()
         .status(200)
         .header("Content-Type", content_type)
+        .header("X-Content-Type-Options", "nosniff")
         .header("Access-Control-Allow-Origin", "*")
         .header("Cache-Control", cache_control)
         .body(body)
@@ -728,7 +786,11 @@ async fn fetch_image_upstream(
         .map_err(|err| (502, err))?;
 
     let mut resp_result = primary_client.get(target_url).send().await;
-    if resp_result.is_err() && effective_proxy.is_some() && !policy.force_proxy {
+    if resp_result.is_err()
+        && effective_proxy.is_some()
+        && !policy.force_proxy
+        && policy.allow_direct_fallback
+    {
         if let Ok(direct_client) = get_or_build_image_client(None, &final_ua) {
             resp_result = direct_client.get(target_url).send().await;
         }
@@ -768,7 +830,7 @@ async fn fetch_image_upstream(
         return Err((status_code, snippet));
     }
 
-    if body.is_empty() || !is_cacheable_image_content_type(&content_type) {
+    if !is_cacheable_image_response(&content_type, &body) {
         return Err((
             502,
             format!("上游返回非图片或空响应 ({content_type}, {} bytes)", body.len()),
@@ -863,7 +925,7 @@ pub fn handle_image_protocol_request(
             Ok(guard) => {
                 let res = fetch_image_upstream(&target_url, explicit_ua, is_tagged).await;
                 if let Ok(ref img) = res {
-                    if !img.body.is_empty() && is_cacheable_image_content_type(&img.content_type) {
+                    if is_cacheable_image_response(&img.content_type, &img.body) {
                         if let Ok(mut mem) = mem_cache().lock() {
                             mem.insert(cache_key.clone(), img.clone());
                         }
@@ -1060,5 +1122,29 @@ mod tests {
         assert!(read_disk_cache_sync(&tmp_dir, &k1).is_some());
         assert!(read_disk_cache_sync(&tmp_dir, &k2).is_none());
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_image_cache_rejects_json_text_and_validates_magic_bytes() {
+        assert!(!is_cacheable_image_response("application/json", br#"{"error":"rate limit"}"#));
+        assert!(!is_cacheable_image_response("text/plain", b"not an image"));
+        assert!(!is_cacheable_image_response("text/html; charset=utf-8", b"<html>blocked</html>"));
+        assert!(!is_cacheable_image_response("application/octet-stream", b"random junk bytes"));
+        assert!(is_cacheable_image_response("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(is_cacheable_image_response(
+            "application/octet-stream",
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]
+        ));
+        assert!(is_cacheable_image_response(
+            "application/octet-stream",
+            b"RIFF\x00\x00\x00\x00WEBP"
+        ));
+        assert!(is_cacheable_image_response("application/octet-stream", b"<svg xmlns='http://www.w3.org/2000/svg'/>"));
+
+        let ok_resp = build_image_ok_response("image/webp", vec![1, 2, 3], true);
+        assert_eq!(
+            ok_resp.headers().get("X-Content-Type-Options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
     }
 }

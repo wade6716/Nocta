@@ -36,13 +36,18 @@ import {
   type MediaUserDataChangedDetail,
 } from '../components/common/MediaContextMenu';
 import { resolveSearchGridColumns, useVirtualPosterGrid } from '../hooks/useVirtualWindow';
+import {
+  readStorageRaw,
+  removeStorageKey,
+  writeStorageRaw,
+} from '../utils/storageAdapter';
 
 const HISTORY_STORAGE_KEY = 'emby_search_history';
 const MAX_HISTORY_COUNT = 15;
 
 function loadSearchHistory(): string[] {
   try {
-    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    const raw = readStorageRaw(HISTORY_STORAGE_KEY);
     return raw ? JSON.parse(raw) : [];
   } catch {
     return [];
@@ -51,7 +56,7 @@ function loadSearchHistory(): string[] {
 
 function saveSearchHistory(history: string[]) {
   try {
-    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(0, MAX_HISTORY_COUNT)));
+    writeStorageRaw(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(0, MAX_HISTORY_COUNT)));
   } catch {}
 }
 
@@ -344,9 +349,7 @@ export const SearchPage: React.FC<{ isActive?: boolean }> = React.memo(({ isActi
 
   const handleClearHistory = () => {
     setHistory([]);
-    try {
-      localStorage.removeItem(HISTORY_STORAGE_KEY);
-    } catch {}
+    removeStorageKey(HISTORY_STORAGE_KEY);
   };
 
   const serversRef = useRef(servers);

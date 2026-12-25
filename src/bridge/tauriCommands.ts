@@ -58,8 +58,10 @@ export interface SmbTestResultDto {
   ok: boolean;
   file_exists: boolean;
   latency: number;
-  error?: string;
+  error?: string | null;
 }
+
+export type MkvCuesStatusDto = 'valid' | 'partial' | 'missing' | 'broken';
 
 export interface DiagnoseStreamRequestDto {
   url: string;
@@ -91,9 +93,9 @@ export interface StreamDiagnosticReportDto {
   hops: DiagnosticHopDto[];
   midRangeSupported?: boolean | null;
   totalSize?: number | null;
-  isMkv?: boolean;
+  isMkv: boolean;
   hasMkvCues?: boolean | null;
-  mkvCuesStatus?: string | null;
+  mkvCuesStatus?: MkvCuesStatusDto | null;
   mkvCuesCoverageSec?: number | null;
 }
 
@@ -149,7 +151,7 @@ export interface PreloadStatusDto {
   token: string;
   itemId: string;
   itemName: string;
-  episodeNumber?: number;
+  episodeNumber?: number | null;
   status: 'idle' | 'probing' | 'downloading' | 'ready' | 'active' | 'released' | 'cancelled' | 'error';
   totalSize: number;
   targetBytes: number;
@@ -160,12 +162,32 @@ export interface PreloadStatusDto {
   skippedIntro: boolean;
   cappedByMemory: boolean;
   memoryReleased: boolean;
+  error?: string | null;
+}
+
+export interface NormalizedPreloadStatusDto extends Omit<PreloadStatusDto, 'episodeNumber' | 'error'> {
+  episodeNumber?: number;
   error?: string;
 }
 
 export interface ActivatedPreloadDto {
   localUrl: string;
-  status: PreloadStatusDto;
+  status: NormalizedPreloadStatusDto;
+}
+
+function normalizePreloadStatusDto(raw: PreloadStatusDto): NormalizedPreloadStatusDto {
+  return {
+    ...raw,
+    episodeNumber: typeof raw.episodeNumber === 'number' ? raw.episodeNumber : undefined,
+    error: raw.error ?? undefined,
+  };
+}
+
+function sanitizeOptionalUnsignedInt(value: number | null | undefined, max: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return Math.min(max, Math.floor(value));
 }
 
 export interface StreamSpeedTestRequestDto {
@@ -292,9 +314,13 @@ export const syncCommands = {
   async smbTest(
     payload: SmbConfigPayloadDto,
     fileName?: string
-  ): Promise<SmbTestResultDto> {
+  ): Promise<Omit<SmbTestResultDto, 'error'> & { error?: string }> {
     assertTauriEnv('sync_smb_test');
-    return invoke<SmbTestResultDto>('sync_smb_test', { payload, fileName });
+    const res = await invoke<SmbTestResultDto>('sync_smb_test', { payload, fileName });
+    return {
+      ...res,
+      error: res.error ?? undefined,
+    };
   },
   async smbRead(payload: SmbConfigPayloadDto, fileName: string): Promise<string> {
     assertTauriEnv('sync_smb_read');
@@ -343,7 +369,7 @@ export const systemCommands = {
   async saveTempSubtitle(bytes: Uint8Array, fileName: string): Promise<string> {
     assertTauriEnv('save_temp_subtitle');
     const options: InvokeOptions = {
-      headers: { 'x-subtitle-filename': fileName },
+      headers: { 'x-subtitle-filename': encodeURIComponent(fileName) },
     };
     return invoke<string>('save_temp_subtitle', bytes, options);
   },
@@ -352,27 +378,44 @@ export const systemCommands = {
 export const streamCommands = {
   async startNextEpisodePreload(
     request: StartPreloadRequestDto
-  ): Promise<PreloadStatusDto> {
+  ): Promise<NormalizedPreloadStatusDto> {
     assertTauriEnv('start_next_episode_preload');
-    return invoke<PreloadStatusDto>('start_next_episode_preload', { request });
+    const sanitizedRequest: StartPreloadRequestDto = {
+      ...request,
+      episodeNumber: sanitizeOptionalUnsignedInt(request.episodeNumber, 0xffff_ffff),
+      bitrateBps: sanitizeOptionalUnsignedInt(request.bitrateBps, Number.MAX_SAFE_INTEGER) ?? null,
+    };
+    const raw = await invoke<PreloadStatusDto>('start_next_episode_preload', {
+      request: sanitizedRequest,
+    });
+    return normalizePreloadStatusDto(raw);
   },
   async activatePreloadedEpisode(
     token: string,
     itemId: string
   ): Promise<ActivatedPreloadDto | null> {
     if (!isTauriEnv()) return null;
-    return invoke<ActivatedPreloadDto | null>('activate_preloaded_episode', {
-      token,
-      itemId,
-    });
+    const raw = await invoke<{ localUrl: string; status: PreloadStatusDto } | null>(
+      'activate_preloaded_episode',
+      {
+        token,
+        itemId,
+      }
+    );
+    if (!raw) return null;
+    return {
+      localUrl: raw.localUrl,
+      status: normalizePreloadStatusDto(raw.status),
+    };
   },
   async releaseActivePreloadMemory(token: string | null): Promise<void> {
     if (!isTauriEnv()) return;
     await invoke<void>('release_active_preload_memory', { token });
   },
-  async getPreloadStatus(token: string | null): Promise<PreloadStatusDto | null> {
+  async getPreloadStatus(token: string | null): Promise<NormalizedPreloadStatusDto | null> {
     if (!isTauriEnv()) return null;
-    return invoke<PreloadStatusDto | null>('get_preload_status', { token });
+    const raw = await invoke<PreloadStatusDto | null>('get_preload_status', { token });
+    return raw ? normalizePreloadStatusDto(raw) : null;
   },
   async cancelNextEpisodePreload(token: string | null): Promise<void> {
     if (!isTauriEnv()) return;

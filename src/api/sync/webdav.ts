@@ -6,6 +6,21 @@ import {
   httpClient,
   isTauriEnvironment,
 } from '../http';
+import { uint8ArrayToBase64 } from '../../utils/crypto';
+
+/**
+ * 强类型远端配置文件缺失错误（仅在目标文件明确 404 / NoSuchKey / ERROR_FILE_NOT_FOUND 时抛出），
+ * 用于与网关错误/路径异常彻底隔离，防止误判为远端为空而执行未合并全量覆盖上传。
+ */
+export class SyncRemoteFileNotFoundError extends Error {
+  readonly code = 'SYNC_REMOTE_FILE_NOT_FOUND' as const;
+
+  constructor(message = '远程配置文件尚未生成或不存在') {
+    super(message);
+    this.name = 'SyncRemoteFileNotFoundError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
 
 export interface WebDavConfig {
   url: string; // e.g. "https://dav.jianguoyun.com/dav/nocta/"
@@ -44,7 +59,7 @@ export class WebDavSyncDriver {
   private getAuthHeader(): Record<string, string> {
     if (this.config.username || this.config.password) {
       const raw = `${this.config.username || ''}:${this.config.password || ''}`;
-      const token = btoa(unescape(encodeURIComponent(raw)));
+      const token = uint8ArrayToBase64(new TextEncoder().encode(raw));
       return { Authorization: `Basic ${token}` };
     }
     return {};
@@ -148,15 +163,45 @@ export class WebDavSyncDriver {
     return { res };
   }
 
-  private async ensureDirectory(fileName?: string): Promise<void> {
+  private getParentDirectoryUrl(dirUrl: string): string | null {
     try {
-      await this.request(
-        (forceHttps) => this.getDirectoryUrl(fileName, forceHttps),
-        { method: 'MKCOL' }
-      );
+      const parsed = new URL(dirUrl);
+      const cleanPath = parsed.pathname.replace(/\/+$/, '');
+      const lastSlash = cleanPath.lastIndexOf('/');
+      if (lastSlash <= 0) return null;
+      const parentPath = cleanPath.slice(0, lastSlash);
+      if (!parentPath) return null;
+      return `${parsed.origin}${parentPath}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private async ensureDirectoryRecursive(
+    buildDirUrl: (forceHttps: boolean) => string,
+    depth = 0
+  ): Promise<void> {
+    if (depth >= 8) return;
+    try {
+      const { res } = await this.request(buildDirUrl, { method: 'MKCOL' });
+      if (res.status === 409) {
+        const currentDir = buildDirUrl(false);
+        const parentSample = this.getParentDirectoryUrl(currentDir);
+        if (!parentSample || parentSample === currentDir) return;
+        await this.ensureDirectoryRecursive(
+          (forceHttps) =>
+            this.getParentDirectoryUrl(buildDirUrl(forceHttps)) || buildDirUrl(forceHttps),
+          depth + 1
+        );
+        await this.request(buildDirUrl, { method: 'MKCOL' });
+      }
     } catch (e) {
       console.warn('[WebDAV MKCOL ignore]', e);
     }
+  }
+
+  private async ensureDirectory(fileName?: string): Promise<void> {
+    await this.ensureDirectoryRecursive((forceHttps) => this.getDirectoryUrl(fileName, forceHttps));
   }
 
   async testConnection(fileName?: string): Promise<SyncDriverTestResult> {
@@ -238,7 +283,7 @@ export class WebDavSyncDriver {
     );
 
     if (res.status === 404) {
-      throw new Error('WebDAV 远程配置文件尚未生成或不存在');
+      throw new SyncRemoteFileNotFoundError('WebDAV 远程配置文件尚未生成或不存在');
     }
     if (res.status === 401 || res.status === 403) {
       throw new Error(`WebDAV 认证失败 (HTTP ${res.status})，请检查账号密码`);

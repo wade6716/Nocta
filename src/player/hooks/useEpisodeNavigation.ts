@@ -11,6 +11,7 @@ import {
   type EmbyMediaSource,
 } from '../../api/embyClient';
 import type { SavedServer } from '../../stores/useAuthStore';
+import { getServerAllLines } from '../../utils/serverLines';
 import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
 import type { usePlayerStore } from '../../stores/usePlayerStore';
 import {
@@ -43,7 +44,9 @@ export interface UseEpisodeNavigationOptions {
   navigate: NavigateFunction;
   setActivePanel: React.Dispatch<React.SetStateAction<ActivePanelType>>;
   setChapters: React.Dispatch<React.SetStateAction<EmbyChapter[]>>;
+  setCurrentStreamUrl: React.Dispatch<React.SetStateAction<string | null>>;
   setReloadToken: React.Dispatch<React.SetStateAction<number>>;
+  stopActiveRelay: () => void;
   setPlaybackContext: SetPlaybackContextFn;
   mergeAvailableMediaSources: (sources: EmbyMediaSource[]) => void;
   updateTime: (time: number, duration?: number) => void;
@@ -117,7 +120,9 @@ export function useEpisodeNavigation(
     navigate,
     setActivePanel,
     setChapters,
+    setCurrentStreamUrl,
     setReloadToken,
+    stopActiveRelay,
     setPlaybackContext,
     mergeAvailableMediaSources,
     updateTime,
@@ -326,6 +331,7 @@ export function useEpisodeNavigation(
         if (reqId !== episodeSwitchReqIdRef.current) return;
 
         if (preloaded) {
+          stopActiveRelay();
           upstreamStreamUrlRef.current = preloaded.session.streamUrl;
           const targetStart = Math.max(
             preloaded.session.initialTime,
@@ -342,9 +348,8 @@ export function useEpisodeNavigation(
             streamUrl: preloaded.localStreamUrl,
             initialTime: targetStart,
           });
-          if (preloaded.localStreamUrl === currentStreamUrl) {
-            setReloadToken((t) => t + 1);
-          }
+          setCurrentStreamUrl(preloaded.localStreamUrl);
+          setReloadToken((t) => t + 1);
           navigate(`/player/${preloaded.session.item.Id}`, { replace: true });
           return;
         }
@@ -356,6 +361,7 @@ export function useEpisodeNavigation(
         );
         if (reqId !== episodeSwitchReqIdRef.current) return;
 
+        stopActiveRelay();
         upstreamStreamUrlRef.current = session.streamUrl;
         hasInitialSeekedRef.current = session.initialTime <= 0;
         initialTimeRef.current = session.initialTime;
@@ -364,9 +370,8 @@ export function useEpisodeNavigation(
         setChapters(session.item.Chapters || []);
         updateTime(session.initialTime, 0);
         setPlaybackContext(session);
-        if (session.streamUrl === currentStreamUrl) {
-          setReloadToken((t) => t + 1);
-        }
+        setCurrentStreamUrl(session.streamUrl);
+        setReloadToken((t) => t + 1);
         navigate(`/player/${session.item.Id}`, { replace: true });
       } catch (err: any) {
         if (reqId !== episodeSwitchReqIdRef.current) return;
@@ -389,7 +394,9 @@ export function useEpisodeNavigation(
       setVideoErrorState,
       setActivePanel,
       setChapters,
+      setCurrentStreamUrl,
       setReloadToken,
+      stopActiveRelay,
       setStallNotice,
       setStallReport,
       syncBridgePlaybackState,
@@ -510,7 +517,8 @@ export function useEpisodeNavigation(
         resolvedMs,
         resolvedPlaySessionId,
         currentServer.accessToken,
-        engineType
+        engineType,
+        getServerAllLines(currentServer).map((l) => l.url)
       );
       upstreamStreamUrlRef.current = sUrl;
       const { audioTracks: aTracks, subtitleTracks: sTracks } = mapStreamTracks(
@@ -520,6 +528,7 @@ export function useEpisodeNavigation(
         currentServer.accessToken
       );
 
+      stopActiveRelay();
       preserveInitialTimeOnceRef.current = true;
       setPlaybackContext({
         item: targetItem,
@@ -531,9 +540,8 @@ export function useEpisodeNavigation(
         subtitleTracks: sTracks,
         initialTime: liveSec,
       });
-      if (sUrl === currentStreamUrl) {
-        setReloadToken((t) => t + 1);
-      }
+      setCurrentStreamUrl(sUrl);
+      setReloadToken((t) => t + 1);
       if (targetItem.Id !== item.Id) {
         navigate(`/player/${targetItem.Id}`, { replace: true });
       }
@@ -554,7 +562,9 @@ export function useEpisodeNavigation(
       resetDeltaSeekSession,
       beginLoadState,
       setPlaybackContext,
+      setCurrentStreamUrl,
       setReloadToken,
+      stopActiveRelay,
       setStallNotice,
       setStallReport,
       showMiniHud,

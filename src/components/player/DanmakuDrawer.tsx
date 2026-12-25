@@ -38,7 +38,13 @@ import {
   RawDanmuComment,
 } from '../../api/danmuClient';
 import { MpvDanmakuBridge } from './MpvDanmakuBridge';
-import { usePlayerStore, DanmakuColorMode } from '../../stores/usePlayerStore';
+import { parseDanmuCommentAttr } from '../../api/danmuMatchPolicy';
+import {
+  usePlayerStore,
+  DanmakuColorMode,
+  getSeriesDanmakuBindingKey,
+  resolveSeriesDanmakuBinding,
+} from '../../stores/usePlayerStore';
 import { DanmuServerEntry, useDanmuStore } from '../../stores/useDanmuStore';
 import { DanmuServerModal } from '../danmu/DanmuServerModal';
 import { InfoHint } from '../common/InfoHint';
@@ -58,9 +64,12 @@ interface DanmuNodeSearchStat {
 interface DanmakuDrawerProps {
   isOpen: boolean;
   onClose: () => void;
+  isServerModalOpen?: boolean;
+  onServerModalOpenChange?: (open: boolean) => void;
   bridge: MpvDanmakuBridge;
   itemId: string;
   seriesId?: string;
+  seasonNumber?: number;
   itemTitle?: string;
   seriesName?: string;
   episodeNumber?: number;
@@ -102,9 +111,12 @@ function formatSec(sec?: number): string {
 export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   isOpen,
   onClose,
+  isServerModalOpen: controlledServerModalOpen,
+  onServerModalOpenChange,
   bridge,
   itemId,
   seriesId,
+  seasonNumber,
   itemTitle = '',
   seriesName = '',
   episodeNumber,
@@ -123,7 +135,16 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   onReAutoMatch,
 }) => {
   const [activeTab, setActiveTab] = useState<'match' | 'time' | 'style' | 'list'>('match');
-  const [isServerModalOpen, setIsServerModalOpen] = useState(false);
+  const [internalServerModalOpen, setInternalServerModalOpen] = useState(false);
+  const isServerModalOpen =
+    controlledServerModalOpen !== undefined ? controlledServerModalOpen : internalServerModalOpen;
+  const setIsServerModalOpen = (next: boolean) => {
+    if (onServerModalOpenChange) {
+      onServerModalOpenChange(next);
+    } else {
+      setInternalServerModalOpen(next);
+    }
+  };
 
   // Danmu servers store
   const danmuServers = useDanmuStore((s) => s.servers);
@@ -161,6 +182,9 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   const [directUrl, setDirectUrl] = useState('');
   const [loadingUrl, setLoadingUrl] = useState(false);
   const [bindSuccessToast, setBindSuccessToast] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const errorTimerRef = useRef<number | null>(null);
 
   // List filter state
   const [listQuery, setListQuery] = useState('');
@@ -178,9 +202,15 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   const bindDanmaku = usePlayerStore((s) => s.bindDanmaku);
   const unbindDanmaku = usePlayerStore((s) => s.unbindDanmaku);
   const bindSeriesDanmaku = usePlayerStore((s) => s.bindSeriesDanmaku);
+  const unbindSeriesDanmaku = usePlayerStore((s) => s.unbindSeriesDanmaku);
 
   const currentBinding = danmakuBindings[itemId];
-  const currentSeriesBinding = seriesId ? seriesDanmakuBindings[seriesId] : undefined;
+  const seriesBindingKey = seriesId ? getSeriesDanmakuBindingKey(seriesId, seasonNumber) : undefined;
+  const resolvedSeriesBinding = useMemo(
+    () => resolveSeriesDanmakuBinding(seriesDanmakuBindings, seriesId, seasonNumber),
+    [seriesDanmakuBindings, seriesId, seasonNumber]
+  );
+  const currentSeriesBinding = resolvedSeriesBinding?.binding;
   const currentOffset =
     itemOffsets[itemId] ?? (seriesId ? seriesOffsets[seriesId] : undefined) ?? 0;
   const [newBlockedWord, setNewBlockedWord] = useState('');
@@ -192,10 +222,13 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
     }
   }, [defaultKeyword]);
 
-  // 关闭抽屉时重置自动滚动锁，确保下次重新打开仍可平滑滚回匹配集
+  // 关闭抽屉时重置自动滚动锁并同步关闭嵌套节点弹窗，避免下次打开残留模态状态
   useEffect(() => {
     if (!isOpen) {
       autoScrolledKeyRef.current = null;
+      if (isServerModalOpen) {
+        setIsServerModalOpen(false);
+      }
     }
   }, [isOpen]);
 
@@ -424,17 +457,33 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
     parsedEpisodes,
   ]);
 
-  // 弹幕列表索引与检索（将 currentTime 量化为 5 秒分桶，避免播放时每秒多次触发全量重排）
+  // 弹幕列表索引与检索（将 currentTime 量化为 5 秒分桶，避免播放时每秒多次触发全量重排；同步尊重已禁用的来源平台）
   const nearTimeBucket = nearCurrentOnly ? Math.floor(currentTime / 5) * 5 : 0;
+  const disabledDanmuSourcesKey = disabledDanmuSources.join('\u0000');
   const parsedDanmuList = useMemo(() => {
     if (!isOpen || activeTab !== 'list' || rawComments.length === 0) return [];
     const q = listQuery.trim().toLowerCase();
+    const disabledSet = disabledDanmuSourcesKey
+      ? new Set(
+          disabledDanmuSourcesKey
+            .split('\u0000')
+            .map((s) => normalizeDanmuPlatform(s))
+            .filter(Boolean) as string[]
+        )
+      : null;
     const list: { cid: number; time: number; text: string }[] = [];
 
     for (let i = 0; i < rawComments.length; i++) {
       const c = rawComments[i];
       if (!c.m || !c.p) continue;
-      const t = parseFloat(c.p.split(',')[0]) || 0;
+      let t: number;
+      if (disabledSet && disabledSet.size > 0) {
+        const parsed = parseDanmuCommentAttr(c.p);
+        if (parsed.sourceTag && disabledSet.has(parsed.sourceTag)) continue;
+        t = parsed.time;
+      } else {
+        t = parseFloat(c.p.split(',')[0]) || 0;
+      }
       if (nearCurrentOnly && Math.abs(t - nearTimeBucket) > 120) continue;
       if (q && !c.m.toLowerCase().includes(q)) continue;
       list.push({ cid: c.cid || i, time: t, text: c.m });
@@ -442,7 +491,15 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
 
     list.sort((a, b) => a.time - b.time);
     return list.slice(0, 200);
-  }, [isOpen, activeTab, rawComments, listQuery, nearCurrentOnly, nearTimeBucket]);
+  }, [
+    isOpen,
+    activeTab,
+    rawComments,
+    listQuery,
+    nearCurrentOnly,
+    nearTimeBucket,
+    disabledDanmuSourcesKey,
+  ]);
 
   const filteredSearchResults = useMemo(() => {
     if (filterNodeId === 'ALL') return searchResults;
@@ -452,6 +509,8 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   useEffect(() => {
     return () => {
       searchReqIdRef.current += 1;
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
     };
   }, []);
 
@@ -465,8 +524,23 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   };
 
   const showToast = (msg: string) => {
+    setActionError(null);
     setBindSuccessToast(msg);
-    setTimeout(() => setBindSuccessToast(null), 3500);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setBindSuccessToast(null);
+      toastTimerRef.current = null;
+    }, 3500);
+  };
+
+  const showError = (msg: string) => {
+    setBindSuccessToast(null);
+    setActionError(msg);
+    if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
+    errorTimerRef.current = window.setTimeout(() => {
+      setActionError(null);
+      errorTimerRef.current = null;
+    }, 5000);
   };
 
   // Manual multi-node concurrent search anime
@@ -572,7 +646,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
       }
     } catch (err: any) {
       if (reqId !== animeLoadReqIdRef.current) return;
-      alert(`获取分集失败: ${err.message}`);
+      showError(`获取分集失败: ${err?.message || '请稍后重试'}`);
     } finally {
       if (reqId === animeLoadReqIdRef.current) {
         setLoadingEpisodes(false);
@@ -580,7 +654,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
     }
   };
 
-  // Load comments from specific episode & bind to current itemId + seriesId
+  // Load comments from specific episode & bind to current itemId + season-scoped seriesBindingKey
   const handleSelectEpisodeAndBind = async (ep: {
     episodeId: number | string;
     episodeTitle: string;
@@ -609,9 +683,9 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
         danmuServerBaseUrl: targetServer.baseUrl,
       });
 
-      // Persist series continuation binding so next episodes auto-match seamlessly from the same node
-      if (seriesId && selectedAnime.episodes && selectedAnime.episodes.length > 0) {
-        bindSeriesDanmaku(seriesId, {
+      // Persist season-scoped series continuation binding so next episodes of this season auto-match seamlessly
+      if (seriesId && seriesBindingKey && selectedAnime.episodes && selectedAnime.episodes.length > 0) {
+        bindSeriesDanmaku(seriesBindingKey, {
           seriesId,
           animeId: selectedAnime.animeId,
           animeTitle: selectedAnime.animeTitle,
@@ -631,11 +705,11 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
 
       showToast(
         seriesId
-          ? `已绑定《${selectedAnime.animeTitle}》${ep.episodeTitle}（同剧后续分集将自动延续）`
+          ? `已绑定《${selectedAnime.animeTitle}》${ep.episodeTitle}（本季后续分集将自动延续）`
           : `已成功绑定《${selectedAnime.animeTitle}》${ep.episodeTitle}`
       );
     } catch (err: any) {
-      alert(`加载弹幕失败: ${err.message}`);
+      showError(`加载弹幕失败: ${err?.message || '请检查弹幕节点连接'}`);
     } finally {
       setBindingEpisodeId(null);
     }
@@ -644,7 +718,15 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   // Unbind current episode
   const handleUnbind = () => {
     unbindDanmaku(itemId);
-    showToast('已解除绑定，恢复自动匹配');
+    showToast('已解除本集绑定，恢复自动匹配');
+    onReAutoMatch?.();
+  };
+
+  // Unbind current season's series continuation binding
+  const handleUnbindSeries = () => {
+    if (!resolvedSeriesBinding) return;
+    unbindSeriesDanmaku(resolvedSeriesBinding.key);
+    showToast('已解除同剧延续绑定，恢复自动匹配');
     onReAutoMatch?.();
   };
 
@@ -665,7 +747,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
       setDirectUrl('');
       showToast('已成功提取网页弹幕');
     } catch (err: any) {
-      alert(`解析网页弹幕失败: ${err.message}`);
+      showError(`解析网页弹幕失败: ${err?.message || '请确认链接有效'}`);
     } finally {
       setLoadingUrl(false);
     }
@@ -756,6 +838,23 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
           <div className="mx-4 mt-3 p-2.5 bg-emerald-500/[0.12] dark:bg-green-500/15 border border-emerald-600/25 dark:border-green-500/30 rounded-xl text-xs text-[#047857] dark:text-green-300 flex items-center space-x-2 animate-fadeIn">
             <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-[#047857] dark:text-green-400" />
             <span className="truncate">{bindSuccessToast}</span>
+          </div>
+        )}
+
+        {/* Inline Error Feedback */}
+        {actionError && (
+          <div className="mx-4 mt-3 p-2.5 bg-red-500/15 border border-red-500/30 rounded-xl text-xs text-red-300 flex items-center justify-between gap-2 animate-fadeIn">
+            <div className="flex items-center space-x-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 text-red-400" />
+              <span className="truncate">{actionError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="p-0.5 rounded hover:bg-white/10 text-red-300/80 hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 
@@ -857,8 +956,19 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                       <span>平台: {currentBinding.sourcePlatform || 'Danmu API'}</span>
                     </div>
 
-                    <div className="pt-2 flex items-center justify-end">
+                    <div className="pt-2 flex items-center justify-end gap-2">
+                      {currentSeriesBinding && (
+                        <button
+                          type="button"
+                          onClick={handleUnbindSeries}
+                          className="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded-lg text-xs font-medium transition flex items-center space-x-1 cursor-pointer"
+                        >
+                          <Unlink className="w-3 h-3" />
+                          <span>解除同剧延续</span>
+                        </button>
+                      )}
                       <button
+                        type="button"
                         onClick={handleUnbind}
                         className="px-2.5 py-1 bg-red-500/15 hover:bg-red-500/25 text-red-400 rounded-lg text-xs font-medium transition flex items-center space-x-1 cursor-pointer"
                       >
@@ -874,6 +984,21 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                     </div>
                     {sourceCommentCount > 0 && (
                       <div className="text-xs text-gray-400">已载入 {sourceCommentCount} 条弹幕</div>
+                    )}
+                    {currentSeriesBinding && (
+                      <div className="pt-2 flex items-center justify-between gap-2 border-t border-white/5">
+                        <span className="text-[11px] text-gray-400 truncate">
+                          延续番剧：《{currentSeriesBinding.animeTitle}》
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleUnbindSeries}
+                          className="px-2.5 py-1 bg-red-500/15 hover:bg-red-500/25 text-red-400 rounded-lg text-xs font-medium transition flex items-center space-x-1 cursor-pointer shrink-0"
+                        >
+                          <Unlink className="w-3 h-3" />
+                          <span>解除同剧延续</span>
+                        </button>
+                      </div>
                     )}
                   </div>
                 )}

@@ -8,6 +8,7 @@ import {
   resolveMusicCoverUrl,
 } from '../../api/embyMusicClient';
 import { MusicEqualizerBars } from './MusicEqualizerBars';
+import { MusicCoverImage } from './MusicCoverImage';
 import { useVirtualList } from '../../hooks/useVirtualWindow';
 
 export const MusicQueueDrawer: React.FC = () => {
@@ -30,6 +31,18 @@ export const MusicQueueDrawer: React.FC = () => {
     enabled: isQueueOpen && shouldVirtualize,
     scrollContainerRef: listRef,
   });
+
+  useEffect(() => {
+    if (!isQueueOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setQueueOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isQueueOpen, setQueueOpen]);
 
   useEffect(() => {
     if (!isQueueOpen || currentIndex < 0 || queue.length === 0) return;
@@ -120,11 +133,13 @@ export const MusicQueueDrawer: React.FC = () => {
                   }`}
                 >
                   <div className="w-10 h-10 rounded-lg overflow-hidden bg-[#161D2F] border border-white/[0.08] flex-shrink-0 flex items-center justify-center relative">
-                    {coverUrl ? (
-                      <img src={coverUrl} alt={track.Name} className="w-full h-full object-cover" />
-                    ) : (
-                      <Music className="w-4 h-4 text-slate-500" />
-                    )}
+                    <MusicCoverImage
+                      src={coverUrl}
+                      alt={track.Name}
+                      fallbackIcon="music"
+                      iconClassName="w-4 h-4"
+                      loading="lazy"
+                    />
                     {isCurrent && (
                       <div className="preserve-dark absolute inset-0 bg-black/50 flex items-center justify-center">
                         <MusicEqualizerBars playing={isPlaying} />

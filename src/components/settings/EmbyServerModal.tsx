@@ -197,6 +197,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
   const [showPassword, setShowPassword] = useState(false);
   // 列表中明文展开查看密码的服务器 ID（同时只展开一个）
   const [revealedId, setRevealedId] = useState<string | null>(null);
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   // 列表中正在测速的服务器 ID
   const [testingId, setTestingId] = useState<string | null>(null);
   // 保存后的提示（例如离线保存成功）
@@ -257,6 +258,7 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
     if (!isOpen) {
       setUaRiskPrompt(null);
       setConfirmedCustomUa(null);
+      setConfirmingDeleteId(null);
       return;
     }
 
@@ -689,16 +691,21 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
   };
 
   const handleDelete = (server: SavedServer) => {
-    if (!confirm(`确定要删除服务器「${server.name}」吗？删除后需要重新登录该服务器。`)) return;
     if (server.id === currentServerId) {
       clearMediaCache();
     }
     removeServer(server.id);
+    setConfirmingDeleteId(null);
     if (editingId === server.id) {
       setIsEditing(false);
       setEditingId(null);
       setEditingSnapshot(null);
     }
+    window.dispatchEvent(
+      new CustomEvent('nocta:toast', {
+        detail: { message: `已删除服务器「${server.name}」`, type: 'info' },
+      })
+    );
   };
 
   const statusOf = (server: SavedServer): { tone: Tone; label: string } => {
@@ -883,13 +890,33 @@ export const EmbyServerModal: React.FC<EmbyServerModalProps> = ({
                             >
                               <Edit2 className="w-3.5 h-3.5" />
                             </button>
-                            <button
-                              onClick={() => handleDelete(s)}
-                              title="删除服务器"
-                              className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400 transition"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            {confirmingDeleteId === s.id ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDelete(s)}
+                                  className="px-2 py-1 rounded-lg bg-red-500/80 hover:bg-red-500 text-white text-[11px] font-medium transition cursor-pointer"
+                                >
+                                  确认删除
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmingDeleteId(null)}
+                                  className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-gray-300 text-[11px] transition cursor-pointer"
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmingDeleteId(s.id)}
+                                title="删除服务器"
+                                className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400 transition"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       </div>

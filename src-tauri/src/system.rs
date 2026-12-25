@@ -55,15 +55,45 @@ pub fn open_directory_in_file_manager(dir: &Path) -> Result<(), String> {
     }
 }
 
+fn sanitize_backup_filename(raw: &str) -> String {
+    let last_seg = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut cleaned: String = last_seg
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_') {
+        "nocta-backup.json".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 将备份数据内容保存到系统下载文件夹（Downloads）或备用用户目录，
 /// 并自动避免同名文件覆盖，默认直接自动打开下载目录。
 #[tauri::command]
 pub async fn save_backup_file(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     content: String,
     filename: Option<String>,
     reveal: Option<bool>,
 ) -> Result<BackupSaveResult, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口允许导出备份文件".to_string());
+    }
+
     let download_dir = app
         .path()
         .download_dir()
@@ -75,7 +105,10 @@ pub async fn save_backup_file(
         fs::create_dir_all(&download_dir).map_err(|e| format!("创建下载目录失败: {}", e))?;
     }
 
-    let base_name = filename.unwrap_or_else(|| "nocta-backup.json".to_string());
+    let base_name = filename
+        .as_deref()
+        .map(sanitize_backup_filename)
+        .unwrap_or_else(|| "nocta-backup.json".to_string());
     
     // 分解基本名称与扩展名以支持避免覆盖重名
     let (stem, ext) = match base_name.rfind('.') {
@@ -130,7 +163,10 @@ fn validate_external_http_url(raw: &str) -> Result<String, String> {
 
 /// 跨平台使用系统默认浏览器打开外部 http/https 链接（解决 Tauri WKWebView 忽略 target="_blank" 问题）
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
+pub fn open_external_url(window: tauri::WebviewWindow, url: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅主窗口允许打开外部链接".to_string());
+    }
     let safe_url = validate_external_http_url(&url)?;
 
     #[cfg(target_os = "macos")]
@@ -250,16 +286,69 @@ fn sanitize_temp_subtitle_filename(file_name: &str) -> String {
     format!("{}.{}", truncated_stem, raw_ext)
 }
 
-/// 将前端经由统一代理策略拉取的 Emby 外挂字幕原始字节异步写入系统临时目录（nocta-subtitles），
+fn percent_decode_header_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn resolve_temp_subtitles_dir(app: &tauri::AppHandle) -> PathBuf {
+    app.path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("nocta-cache"))
+        .join("nocta-subtitles")
+}
+
+/// 应用启动时清理上次会话遗留的临时外挂字幕缓存文件
+pub fn prune_temp_subtitles_dir(app: &tauri::AppHandle) {
+    let dir = resolve_temp_subtitles_dir(app);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// 将前端经由统一代理策略拉取的 Emby 外挂字幕原始字节异步写入应用缓存目录（app_cache_dir/nocta-subtitles），
 /// 返回本机绝对路径供 libmpv 的 `sub-add` 直接加载，彻底规避 mpv 侧代理/中转/TLS/请求头不一致导致外挂字幕不显示。
 #[tauri::command]
-pub async fn save_temp_subtitle(request: tauri::ipc::Request<'_>) -> Result<String, String> {
-    let file_name = request
+pub async fn save_temp_subtitle(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let raw_file_name = request
         .headers()
         .get("x-subtitle-filename")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("subtitle.srt")
-        .to_string();
+        .unwrap_or("subtitle.srt");
+    let decoded_file_name = percent_decode_header_value(raw_file_name);
 
     let content = match request.body() {
         tauri::ipc::InvokeBody::Raw(bytes) => {
@@ -274,10 +363,10 @@ pub async fn save_temp_subtitle(request: tauri::ipc::Request<'_>) -> Result<Stri
         _ => return Err("预期接收原始二进制字幕字节流".to_string()),
     };
 
-    let safe_name = sanitize_temp_subtitle_filename(&file_name);
+    let safe_name = sanitize_temp_subtitle_filename(&decoded_file_name);
+    let dir = resolve_temp_subtitles_dir(&app);
 
     tokio::task::spawn_blocking(move || {
-        let dir = std::env::temp_dir().join("nocta-subtitles");
         if !dir.exists() {
             fs::create_dir_all(&dir).map_err(|e| format!("创建临时字幕目录失败: {}", e))?;
         }
@@ -293,7 +382,10 @@ pub async fn save_temp_subtitle(request: tauri::ipc::Request<'_>) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_temp_subtitle_filename, validate_external_http_url};
+    use super::{
+        percent_decode_header_value, sanitize_backup_filename, sanitize_temp_subtitle_filename,
+        validate_external_http_url,
+    };
 
     #[test]
     fn validates_external_http_urls_strictly() {
@@ -328,5 +420,23 @@ mod tests {
         assert!(sanitized.ends_with(".vtt"));
         assert!(!sanitized.starts_with('.'));
         assert!(sanitized.len() <= 120);
+    }
+
+    #[test]
+    fn percent_decodes_subtitle_header_and_sanitizes_backup_filename() {
+        let encoded = "%E4%B8%AD%E6%96%87%20sub_5.ass";
+        let decoded = percent_decode_header_value(encoded);
+        assert_eq!(decoded, "中文 sub_5.ass");
+        assert!(sanitize_temp_subtitle_filename(&decoded).ends_with(".ass"));
+
+        assert_eq!(
+            sanitize_backup_filename("../../evil/nocta-backup.json"),
+            "nocta-backup.json"
+        );
+        assert_eq!(sanitize_backup_filename(".."), "nocta-backup.json");
+        assert_eq!(
+            sanitize_backup_filename(r"C:\Windows\System32\bad..file.json"),
+            "bad_file.json"
+        );
     }
 }

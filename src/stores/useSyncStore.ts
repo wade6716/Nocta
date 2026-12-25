@@ -3,7 +3,12 @@ import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 
 import { create } from 'zustand';
 import { formatHttpErrorMessage } from '../api/http';
-import { WebDavConfig, WebDavSyncDriver, SyncDriverTestResult } from '../api/sync/webdav';
+import {
+  WebDavConfig,
+  WebDavSyncDriver,
+  SyncDriverTestResult,
+  SyncRemoteFileNotFoundError,
+} from '../api/sync/webdav';
 import { S3Config, S3SyncDriver } from '../api/sync/s3';
 import { SmbConfig, SmbSyncDriver } from '../api/sync/smb';
 import {
@@ -36,6 +41,7 @@ export interface SyncState {
   lastSyncTime: number | null;
   lastSyncStatus: 'success' | 'error' | 'idle' | 'syncing';
   lastSyncMessage: string | null;
+  lastSyncDiffSummary: string | null;
 
   // Actions
   updateSyncConfig: (partial: Partial<Omit<SyncState, 'webdav' | 's3' | 'smb'>>) => void;
@@ -52,6 +58,28 @@ const SYNC_CONFIG_KEY = 'nocta_sync_configuration_v1';
 const AUTO_SYNC_DEBOUNCE_MS = 4000;
 const AUTO_SYNC_FAST_DEBOUNCE_MS = 300;
 const AUTO_SYNC_TRAILING_MS = 1200;
+const MAX_FUTURE_CLOCK_SKEW_MS = 300_000;
+
+function clampSyncTimestamp(...candidates: Array<number | undefined | null>): number {
+  const now = Date.now();
+  const maxAllowed = now + MAX_FUTURE_CLOCK_SKEW_MS;
+  let best = now;
+  for (const ts of candidates) {
+    if (typeof ts === 'number' && Number.isFinite(ts) && ts > best) {
+      best = Math.min(ts, maxAllowed);
+    }
+  }
+  return best;
+}
+
+function isSmbTargetFileNotFoundError(err: unknown): boolean {
+  const msg = formatHttpErrorMessage(err, '').trim();
+  return (
+    msg === '远程配置文件不存在' ||
+    msg === 'ERROR_FILE_NOT_FOUND' ||
+    msg.startsWith('ERROR_FILE_NOT_FOUND:')
+  );
+}
 
 const HIGH_PRIORITY_SYNC_REASONS = new Set([
   'emby_server_upsert',
@@ -127,6 +155,7 @@ function loadInitialSyncState() {
         lastSyncTime: parsed.lastSyncTime ?? null,
         lastSyncStatus: parsed.lastSyncStatus ?? 'idle',
         lastSyncMessage: parsed.lastSyncMessage ?? null,
+        lastSyncDiffSummary: parsed.lastSyncDiffSummary ?? null,
       };
     }
   } catch (e) {
@@ -145,6 +174,7 @@ function loadInitialSyncState() {
     lastSyncTime: null,
     lastSyncStatus: 'idle' as const,
     lastSyncMessage: null,
+    lastSyncDiffSummary: null,
   };
 }
 
@@ -162,6 +192,7 @@ function persistSyncState(state: Partial<SyncState>) {
       lastSyncTime: state.lastSyncTime,
       lastSyncStatus: state.lastSyncStatus,
       lastSyncMessage: state.lastSyncMessage,
+      lastSyncDiffSummary: state.lastSyncDiffSummary,
     };
     writeStorageRaw(SYNC_CONFIG_KEY, JSON.stringify(payload));
   } catch (e) {
@@ -347,14 +378,22 @@ export const useSyncStore = create<SyncState>((set, get) => {
           await driver.upload(JSON.stringify(payload, null, 2));
 
           const msg = '本地配置已成功上传并覆盖远端备份';
+          const diffSummary = '单向覆盖上传至远端';
           const now = Date.now();
           set({
             isSyncing: false,
             lastSyncTime: now,
             lastSyncStatus: 'success',
             lastSyncMessage: msg,
+            lastSyncDiffSummary: diffSummary,
           });
-          persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+          persistSyncState({
+            ...get(),
+            lastSyncTime: now,
+            lastSyncStatus: 'success',
+            lastSyncMessage: msg,
+            lastSyncDiffSummary: diffSummary,
+          });
           syncSucceeded = true;
           return { success: true, message: msg };
         }
@@ -369,14 +408,22 @@ export const useSyncStore = create<SyncState>((set, get) => {
           const stats = applyConfigToStores(remoteData, 'replace');
 
           const msg = `已从远端拉取并全量还原配置 (${stats.serverCount} 个服务器, ${stats.danmuServerCount} 个弹幕节点, ${stats.bindingCount} 个弹幕绑定)`;
-          const now = Math.max(Date.now(), remotePayload.exportedAt || 0);
+          const diffSummary = '单向全量还原至本地';
+          const now = clampSyncTimestamp(remotePayload.exportedAt);
           set({
             isSyncing: false,
             lastSyncTime: now,
             lastSyncStatus: 'success',
             lastSyncMessage: msg,
+            lastSyncDiffSummary: diffSummary,
           });
-          persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+          persistSyncState({
+            ...get(),
+            lastSyncTime: now,
+            lastSyncStatus: 'success',
+            lastSyncMessage: msg,
+            lastSyncDiffSummary: diffSummary,
+          });
           syncSucceeded = true;
           return { success: true, message: msg };
         }
@@ -385,12 +432,11 @@ export const useSyncStore = create<SyncState>((set, get) => {
         let remoteRaw: string | null = null;
         try {
           remoteRaw = await driver.download();
-        } catch (e: any) {
-          // 如果远端文件不存在 (404)，则执行初次全量推送
+        } catch (e: unknown) {
+          // 仅在目标配置文件明确 404 / NoSuchKey / SMB ERROR_FILE_NOT_FOUND 时视作远端尚未初始化，严禁宽泛子串匹配误覆写
           if (
-            e?.message?.includes('不存在') ||
-            e?.message?.includes('404') ||
-            e?.message?.includes('NoSuchKey')
+            e instanceof SyncRemoteFileNotFoundError ||
+            (state.provider === 'smb' && isSmbTargetFileNotFoundError(e))
           ) {
             remoteRaw = null;
           } else {
@@ -405,14 +451,22 @@ export const useSyncStore = create<SyncState>((set, get) => {
           await driver.upload(JSON.stringify(payload, null, 2));
 
           const msg = '远端尚无配置文件，已自动完成首次全量上传';
+          const diffSummary = '首次初始化上传';
           const now = Date.now();
           set({
             isSyncing: false,
             lastSyncTime: now,
             lastSyncStatus: 'success',
             lastSyncMessage: msg,
+            lastSyncDiffSummary: diffSummary,
           });
-          persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+          persistSyncState({
+            ...get(),
+            lastSyncTime: now,
+            lastSyncStatus: 'success',
+            lastSyncMessage: msg,
+            lastSyncDiffSummary: diffSummary,
+          });
           syncSucceeded = true;
           return { success: true, message: msg };
         }
@@ -429,6 +483,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
         let anyLocalChanged = false;
         let anyRemoteChanged = false;
         let uploadedExportedAt = 0;
+        let latestDiffSummaryText = '无变更';
         let finalStats = {
           serverCount: 0,
           danmuServerCount: 0,
@@ -447,6 +502,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
             lastSyncTime: currentLastSyncTime,
             source: 'cloud_sync',
           });
+          latestDiffSummaryText = report.diffSummary.summaryText;
 
           // 仅在本地确有变化时以 replace 模式单次落盘，避免二次合并复活已删条目
           const stats = report.localChanged
@@ -480,6 +536,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
                 lastSyncTime: currentLastSyncTime,
                 source: 'cloud_sync',
               });
+              latestDiffSummaryText = report.diffSummary.summaryText;
               if (report.localChanged) {
                 finalStats = applyConfigToStores(report.merged, 'replace', {
                   skipMediaCacheClear: !report.serversOrProxyChanged,
@@ -529,14 +586,21 @@ export const useSyncStore = create<SyncState>((set, get) => {
           ? `已从远端同步最新配置到本地 ${summary}`
           : `智能同步完成：已双向合并并写回远端 ${summary}`;
 
-        const now = Math.max(Date.now(), initialRemotePayload.exportedAt || 0, uploadedExportedAt);
+        const now = clampSyncTimestamp(initialRemotePayload.exportedAt, uploadedExportedAt);
         set({
           isSyncing: false,
           lastSyncTime: now,
           lastSyncStatus: 'success',
           lastSyncMessage: msg,
+          lastSyncDiffSummary: latestDiffSummaryText,
         });
-        persistSyncState({ ...get(), lastSyncTime: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+        persistSyncState({
+          ...get(),
+          lastSyncTime: now,
+          lastSyncStatus: 'success',
+          lastSyncMessage: msg,
+          lastSyncDiffSummary: latestDiffSummaryText,
+        });
         syncSucceeded = true;
         return { success: true, message: msg };
       } catch (err: unknown) {
@@ -586,10 +650,7 @@ if (!isOsdOverlayWindow()) {
     );
   });
 
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('pagehide', flushPendingAutoSync);
-    window.addEventListener('beforeunload', flushPendingAutoSync);
-  }
+  // 仅保留 visibilitychange(hidden) 刷新同步；移除 beforeunload/pagehide 异步 PUT 防止窗口销毁截断远端同步文件
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {

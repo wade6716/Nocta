@@ -5,13 +5,18 @@ import {
   buildServerScopedKey,
   clearAllPageCaches,
   detailPageCache,
+  getPageCacheClearEpoch,
   libraryPageCache,
   musicBrowseCache,
   musicDetailCache,
   musicHomeCache,
+  registerPageCacheClearHook,
 } from '../src/services/pageCache.ts';
 
-test('MemoryLruCache returns fresh hits and marks expired entries as stale (SWR)', async () => {
+test('MemoryLruCache returns fresh hits and marks expired entries as stale (SWR) deterministically', (t) => {
+  let fakeNow = 1_000_000;
+  t.mock.method(Date, 'now', () => fakeNow);
+
   const cache = new MemoryLruCache(4, 30);
   cache.set('k1', { title: 'Movie A' });
 
@@ -20,11 +25,23 @@ test('MemoryLruCache returns fresh hits and marks expired entries as stale (SWR)
   assert.equal(immediate.isStale, false);
   assert.deepEqual(immediate.data, { title: 'Movie A' });
 
-  await new Promise((r) => setTimeout(r, 45));
+  // Boundary: exactly at TTL (30ms) is still fresh
+  fakeNow += 30;
+  const atBoundary = cache.get('k1');
+  assert.ok(atBoundary);
+  assert.equal(atBoundary.isStale, false);
+
+  // 1ms past TTL is deterministically stale without relying on real wall-clock timers
+  fakeNow += 1;
   const expired = cache.get('k1');
   assert.ok(expired);
   assert.equal(expired.isStale, true);
   assert.deepEqual(expired.data, { title: 'Movie A' });
+
+  // Per-call ttlMs override can still view entry as fresh
+  const withLongerTtl = cache.get('k1', 100);
+  assert.ok(withLongerTtl);
+  assert.equal(withLongerTtl.isStale, false);
 });
 
 test('MemoryLruCache evicts least recently used entry when exceeding maxEntries', () => {
@@ -74,11 +91,23 @@ test('clearAllPageCaches resets every page cache bucket', () => {
     detail: { Id: 'a1', Name: 'Album', Type: 'MusicAlbum' },
   });
 
-  clearAllPageCaches();
+  const epochBefore = getPageCacheClearEpoch();
+  let hookCalls = 0;
+  const unregister = registerPageCacheClearHook(() => {
+    hookCalls += 1;
+  });
 
-  assert.equal(detailPageCache.size, 0);
-  assert.equal(libraryPageCache.size, 0);
-  assert.equal(musicHomeCache.size, 0);
-  assert.equal(musicBrowseCache.size, 0);
-  assert.equal(musicDetailCache.size, 0);
+  try {
+    clearAllPageCaches();
+
+    assert.equal(detailPageCache.size, 0);
+    assert.equal(libraryPageCache.size, 0);
+    assert.equal(musicHomeCache.size, 0);
+    assert.equal(musicBrowseCache.size, 0);
+    assert.equal(musicDetailCache.size, 0);
+    assert.equal(getPageCacheClearEpoch(), epochBefore + 1);
+    assert.equal(hookCalls, 1);
+  } finally {
+    unregister();
+  }
 });

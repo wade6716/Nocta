@@ -169,7 +169,7 @@ export const ServerSwitcherDropdown: React.FC<ServerSwitcherDropdownProps> = Rea
                           {server.name}
                         </span>
                         {server.username && (
-                          <span className="text-[10px] text-[#6E6E73] dark:text-gray-400 px-1.5 py-0.2 bg-black/[0.05] dark:bg-white/5 rounded">
+                          <span className="text-[10px] text-[#6E6E73] dark:text-gray-400 px-1.5 py-0.5 bg-black/[0.05] dark:bg-white/5 rounded">
                             {server.username}
                           </span>
                         )}
@@ -204,32 +204,38 @@ export const ServerSwitcherDropdown: React.FC<ServerSwitcherDropdownProps> = Rea
           </div>
 
           {/* 底部快捷操作 */}
-          <div className="border-t border-white/10 pt-1.5 mt-1 grid grid-cols-2 gap-1 text-xs">
-            {onOpenAddModal && (
-              <button
-                onClick={() => {
-                  setIsOpen(false);
-                  onOpenAddModal();
-                }}
-                className="flex items-center justify-center space-x-1.5 py-2 px-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white transition cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5 text-primary" />
-                <span>添加服务器</span>
-              </button>
-            )}
-            {onOpenManageModal && (
-              <button
-                onClick={() => {
-                  setIsOpen(false);
-                  onOpenManageModal();
-                }}
-                className="flex items-center justify-center space-x-1.5 py-2 px-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white transition cursor-pointer"
-              >
-                <Settings className="w-3.5 h-3.5 text-gray-400" />
-                <span>管理服务器</span>
-              </button>
-            )}
-          </div>
+          {(onOpenAddModal || onOpenManageModal) && (
+            <div
+              className={`border-t border-white/10 pt-1.5 mt-1 grid ${
+                onOpenAddModal && onOpenManageModal ? 'grid-cols-2' : 'grid-cols-1'
+              } gap-1 text-xs`}
+            >
+              {onOpenAddModal && (
+                <button
+                  onClick={() => {
+                    setIsOpen(false);
+                    onOpenAddModal();
+                  }}
+                  className="flex items-center justify-center space-x-1.5 py-2 px-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white transition cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5 text-primary" />
+                  <span>添加服务器</span>
+                </button>
+              )}
+              {onOpenManageModal && (
+                <button
+                  onClick={() => {
+                    setIsOpen(false);
+                    onOpenManageModal();
+                  }}
+                  className="flex items-center justify-center space-x-1.5 py-2 px-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white transition cursor-pointer"
+                >
+                  <Settings className="w-3.5 h-3.5 text-gray-400" />
+                  <span>管理服务器</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

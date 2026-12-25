@@ -14,6 +14,8 @@ export interface UsePlayerKeyboardAndGesturesOptions<TPanel extends string> {
   isAnyPanelOpen: boolean;
   isProxyModalOpen: boolean;
   setIsProxyModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  isDanmuServerModalOpen: boolean;
+  setIsDanmuServerModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   isServerUaModalOpen: boolean;
   setIsServerUaModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   pendingUaSwitch: string | null;
@@ -65,6 +67,8 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
     isAnyPanelOpen,
     isProxyModalOpen,
     setIsProxyModalOpen,
+    isDanmuServerModalOpen,
+    setIsDanmuServerModalOpen,
     isServerUaModalOpen,
     setIsServerUaModalOpen,
     pendingUaSwitch,
@@ -253,11 +257,18 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
       }
 
       // 模态确认/配置弹窗开启时屏蔽所有播放器快捷键，避免 Space / 方向键 / F 等劫持弹窗按钮或误触发控制
-      if (pendingUaSwitch !== null || isServerUaModalOpen || isProxyModalOpen) {
+      if (
+        pendingUaSwitch !== null ||
+        isServerUaModalOpen ||
+        isProxyModalOpen ||
+        isDanmuServerModalOpen
+      ) {
         if (e.code === 'Escape') {
           e.preventDefault();
           if (pendingUaSwitch !== null) {
             setPendingUaSwitch(null);
+          } else if (isDanmuServerModalOpen) {
+            setIsDanmuServerModalOpen(false);
           } else if (isServerUaModalOpen) {
             setIsServerUaModalOpen(false);
           } else if (isProxyModalOpen) {
@@ -420,7 +431,10 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (
-        (pendingUaSwitch !== null || isServerUaModalOpen || isProxyModalOpen) &&
+        (pendingUaSwitch !== null ||
+          isServerUaModalOpen ||
+          isProxyModalOpen ||
+          isDanmuServerModalOpen) &&
         !longPressTimerRef.current &&
         !longPressActiveRef.current
       ) {
@@ -469,6 +483,7 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
     isFullscreen,
     activePanel,
     isProxyModalOpen,
+    isDanmuServerModalOpen,
     isServerUaModalOpen,
     pendingUaSwitch,
     contextMenu.visible,
@@ -480,6 +495,7 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
     setContextMenu,
     setFastForwardRate,
     setIsProxyModalOpen,
+    setIsDanmuServerModalOpen,
     setIsServerUaModalOpen,
     setPendingUaSwitch,
   ]);

@@ -204,6 +204,61 @@ export function hasConflictingProviderIds(
   );
 }
 
+function parseChineseSeasonNumeral(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n > 0 && n <= 99 ? n : undefined;
+  }
+  const digitMap: Record<string, number> = {
+    一: 1,
+    二: 2,
+    两: 2,
+    三: 3,
+    四: 4,
+    五: 5,
+    六: 6,
+    七: 7,
+    八: 8,
+    九: 9,
+  };
+  if (trimmed === '十') return 10;
+  if (trimmed.length === 1 && digitMap[trimmed] !== undefined) {
+    return digitMap[trimmed];
+  }
+  const tenMatch = trimmed.match(/^([一二两三四五六七八九])?十([一二三四五六七八九])?$/);
+  if (tenMatch) {
+    const tens = tenMatch[1] ? digitMap[tenMatch[1]] : 1;
+    const ones = tenMatch[2] ? digitMap[tenMatch[2]] : 0;
+    const val = tens * 10 + ones;
+    return val > 0 && val <= 99 ? val : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * 从剧集标题尾部提取显式季号（如 "第2季" / "第二季" / "Season 2" / "S02"），
+ * 用于独立刮削分季动画（ParentIndexNumber === 1）避免第二季与第一季互相覆盖。
+ */
+export function extractSeasonNumberFromTitle(title?: string | null): number | undefined {
+  if (!title) return undefined;
+  const clean = title
+    .normalize('NFKC')
+    .trim()
+    .replace(/\s*[(\[（【]\s*(?:19|20)\d{2}\s*[)\]）】]\s*$/g, '')
+    .trim();
+  const zhMatch = clean.match(/第\s*([0-9一二两三四五六七八九十]+)\s*季\s*$/i);
+  if (zhMatch) {
+    return parseChineseSeasonNumeral(zhMatch[1]);
+  }
+  const enMatch = clean.match(/(?:\s+season\s*(\d{1,2})|\s+s0*(\d{1,2}))\s*$/i);
+  if (enMatch) {
+    const num = Number(enMatch[1] || enMatch[2]);
+    return Number.isInteger(num) && num > 0 && num <= 99 ? num : undefined;
+  }
+  return undefined;
+}
+
 /**
  * 归一化媒体标题用于无 ProviderIds 时的本地跨服匹配
  */
@@ -508,11 +563,24 @@ export function buildWatchRecordFromItem(params: {
   });
   if (!key) return null;
 
-  const seasonNumber =
+  const rawSeasonNumber =
     mediaKind === 'Episode'
       ? typeof params.item.ParentIndexNumber === 'number' && Number.isFinite(params.item.ParentIndexNumber)
         ? Math.floor(params.item.ParentIndexNumber)
         : 1
+      : undefined;
+  const titleSeasonNumber =
+    mediaKind === 'Episode'
+      ? extractSeasonNumberFromTitle(title) ??
+        extractSeasonNumberFromTitle(originalTitle) ??
+        extractSeasonNumberFromTitle(params.item.SeriesName)
+      : undefined;
+  // 若 Emby 将第二季及以上拆分为独立 Series（ParentIndexNumber === 1），优先保留标题中的显式季号
+  const seasonNumber =
+    mediaKind === 'Episode'
+      ? rawSeasonNumber === 1 && titleSeasonNumber && titleSeasonNumber > 1
+        ? titleSeasonNumber
+        : rawSeasonNumber
       : undefined;
   const episodeNumber =
     mediaKind === 'Episode' &&
@@ -1018,11 +1086,14 @@ export function evaluatePlayerResumeSuggestion(params: {
   if (record.played) return null;
 
   if (type === 'Episode') {
-    const curSeason =
+    const rawCurSeason =
       typeof currentItem.ParentIndexNumber === 'number' &&
       Number.isFinite(currentItem.ParentIndexNumber)
         ? currentItem.ParentIndexNumber
         : 1;
+    const titleSeason = extractSeasonNumberFromTitle(currentItem.SeriesName);
+    const curSeason =
+      rawCurSeason === 1 && titleSeason && titleSeason > 1 ? titleSeason : rawCurSeason;
     const recSeason = record.seasonNumber ?? 1;
     const recEp = record.episodeNumber;
     if (recEp === undefined || curSeason !== recSeason) return null;

@@ -1,6 +1,7 @@
 #import <CoreAudio/CoreAudio.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 
 extern void nocta_on_macos_audio_output_changed(
     bool previous_removed,
@@ -9,11 +10,17 @@ extern void nocta_on_macos_audio_output_changed(
     const char *current_name
 );
 
+// 所有全局状态与 CoreAudio 属性回调严格串行化在 g_audio_route_queue 上，消除 ARC / 标量并发竞态
+static dispatch_queue_t g_audio_route_queue = nil;
 static AudioDeviceID g_last_device_id = kAudioObjectUnknown;
 static BOOL g_last_was_headphone = NO;
 static NSString *g_last_device_name = nil;
 static UInt32 g_last_data_source = 0;
-static BOOL g_listener_installed = NO;
+static BOOL g_last_jack_connected = NO;
+static AudioDeviceID g_observed_device_id = kAudioObjectUnknown;
+static AudioObjectPropertyListenerBlock g_data_source_block = nil;
+static AudioObjectPropertyListenerBlock g_jack_connected_block = nil;
+static AudioObjectPropertyListenerBlock g_default_device_block = nil;
 
 static NSString *nocta_get_device_name(AudioDeviceID deviceId) {
     if (deviceId == kAudioObjectUnknown) return @"";
@@ -62,6 +69,26 @@ static UInt32 nocta_get_output_data_source(AudioDeviceID deviceId) {
     return 0;
 }
 
+static BOOL nocta_query_jack_connected(AudioDeviceID deviceId, BOOL *outHasProperty) {
+    if (outHasProperty) *outHasProperty = NO;
+    if (deviceId == kAudioObjectUnknown) return NO;
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyJackIsConnected,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    if (!AudioObjectHasProperty(deviceId, &addr)) {
+        return NO;
+    }
+    UInt32 connected = 0;
+    UInt32 size = sizeof(connected);
+    if (AudioObjectGetPropertyData(deviceId, &addr, 0, NULL, &size, &connected) == noErr) {
+        if (outHasProperty) *outHasProperty = YES;
+        return connected != 0;
+    }
+    return NO;
+}
+
 static AudioDeviceID nocta_get_default_output_device(void) {
     AudioDeviceID deviceId = kAudioObjectUnknown;
     UInt32 size = sizeof(deviceId);
@@ -103,7 +130,23 @@ static BOOL nocta_is_device_present(AudioDeviceID targetId) {
     return found;
 }
 
-static BOOL nocta_is_headphone_device(AudioDeviceID deviceId, UInt32 dataSource) {
+static BOOL nocta_name_indicates_headset_or_dac(NSString *name) {
+    if (!name || name.length == 0) return NO;
+    NSString *lower = [name lowercaseString];
+    NSArray<NSString *> *keywords = @[
+        @"headphone", @"headset", @"earphone", @"earbud", @"airpods",
+        @"dac", @"dongle", @"usb-c", @"type-c", @"usb audio",
+        @"耳机", @"头戴", @"耳麦", @"小尾巴"
+    ];
+    for (NSString *kw in keywords) {
+        if ([lower containsString:kw]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL nocta_is_headphone_device(AudioDeviceID deviceId, UInt32 dataSource, NSString *deviceName) {
     if (deviceId == kAudioObjectUnknown) return NO;
     UInt32 transport = nocta_get_device_transport(deviceId);
     if (transport == kAudioDeviceTransportTypeBluetooth ||
@@ -114,75 +157,142 @@ static BOOL nocta_is_headphone_device(AudioDeviceID deviceId, UInt32 dataSource)
     if (dataSource == 'hdpn') {
         return YES;
     }
+    BOOL hasJackProp = NO;
+    BOOL jackConnected = nocta_query_jack_connected(deviceId, &hasJackProp);
+    BOOL isJackEligibleTransport =
+        (transport == kAudioDeviceTransportTypeBuiltIn ||
+         transport == kAudioDeviceTransportTypeUSB);
+    if (isJackEligibleTransport && hasJackProp && jackConnected && dataSource != 'ispk') {
+        return YES;
+    }
+    if (transport == kAudioDeviceTransportTypeUSB) {
+        if (hasJackProp) {
+            return jackConnected;
+        }
+        return nocta_name_indicates_headset_or_dac(deviceName);
+    }
     return NO;
 }
 
-static OSStatus nocta_data_source_listener(
-    AudioObjectID inObjectID,
-    UInt32 inNumberAddresses,
-    const AudioObjectPropertyAddress *inAddresses,
-    void *inClientData
-) {
-    (void)inNumberAddresses;
-    (void)inAddresses;
-    (void)inClientData;
-
-    if (inObjectID != g_last_device_id) {
-        return noErr;
+static void nocta_handle_device_output_property_change(AudioDeviceID deviceId) {
+    if (deviceId != g_last_device_id) {
+        return;
     }
 
-    UInt32 newSource = nocta_get_output_data_source(inObjectID);
-    if (newSource == g_last_data_source) {
-        return noErr;
+    UInt32 newSource = nocta_get_output_data_source(deviceId);
+    BOOL hasJackProp = NO;
+    BOOL newJackConnected = nocta_query_jack_connected(deviceId, &hasJackProp);
+
+    BOOL sourceChanged = (newSource != g_last_data_source);
+    BOOL jackChanged = hasJackProp && (newJackConnected != g_last_jack_connected);
+    if (!sourceChanged && !jackChanged) {
+        return;
     }
 
-    BOOL wasHeadphone = (g_last_data_source == 'hdpn');
-    BOOL isNowSpeaker = (newSource == 'ispk');
+    BOOL prevWasHeadphone = g_last_was_headphone || (g_last_data_source == 'hdpn');
+    BOOL switchedToSpeaker = (newSource == 'ispk');
+    BOOL jackUnplugged = jackChanged && g_last_jack_connected && !newJackConnected;
+
+    NSString *prevName = g_last_device_name ?: @"Headphones";
+    NSString *newName = nocta_get_device_name(deviceId);
+
     g_last_data_source = newSource;
-    g_last_was_headphone = nocta_is_headphone_device(inObjectID, newSource);
+    g_last_jack_connected = newJackConnected;
+    g_last_was_headphone = nocta_is_headphone_device(deviceId, newSource, newName);
+    g_last_device_name = newName;
 
-    if (wasHeadphone && isNowSpeaker) {
-        NSString *name = nocta_get_device_name(inObjectID);
-        g_last_device_name = name;
+    if (prevWasHeadphone && (switchedToSpeaker || jackUnplugged)) {
         nocta_on_macos_audio_output_changed(
             true,
             true,
-            "Headphones",
-            [name UTF8String]
+            [prevName UTF8String],
+            [newName UTF8String]
         );
     }
-
-    return noErr;
 }
 
-static void nocta_attach_data_source_listener(AudioDeviceID oldId, AudioDeviceID newId) {
-    AudioObjectPropertyAddress addr = {
+static void nocta_detach_device_listeners(void) {
+    if (g_observed_device_id == kAudioObjectUnknown) {
+        return;
+    }
+    if (g_data_source_block != nil) {
+        AudioObjectPropertyAddress dsAddr = {
+            kAudioDevicePropertyDataSource,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        AudioObjectRemovePropertyListenerBlock(
+            g_observed_device_id,
+            &dsAddr,
+            g_audio_route_queue,
+            g_data_source_block
+        );
+        g_data_source_block = nil;
+    }
+    if (g_jack_connected_block != nil) {
+        AudioObjectPropertyAddress jackAddr = {
+            kAudioDevicePropertyJackIsConnected,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        AudioObjectRemovePropertyListenerBlock(
+            g_observed_device_id,
+            &jackAddr,
+            g_audio_route_queue,
+            g_jack_connected_block
+        );
+        g_jack_connected_block = nil;
+    }
+    g_observed_device_id = kAudioObjectUnknown;
+}
+
+static void nocta_attach_device_listeners(AudioDeviceID newId) {
+    nocta_detach_device_listeners();
+    if (newId == kAudioObjectUnknown) {
+        return;
+    }
+
+    AudioObjectPropertyAddress dsAddr = {
         kAudioDevicePropertyDataSource,
-        kAudioDevicePropertyScopeOutput,
+        kAudioObjectPropertyScopeOutput,
         kAudioObjectPropertyElementMain
     };
-    if (oldId != kAudioObjectUnknown) {
-        AudioObjectRemovePropertyListener(oldId, &addr, nocta_data_source_listener, NULL);
+    if (AudioObjectHasProperty(newId, &dsAddr)) {
+        AudioDeviceID capturedId = newId;
+        g_data_source_block = ^(__unused UInt32 inNumberAddresses, __unused const AudioObjectPropertyAddress *inAddresses) {
+            @autoreleasepool {
+                nocta_handle_device_output_property_change(capturedId);
+            }
+        };
+        if (AudioObjectAddPropertyListenerBlock(newId, &dsAddr, g_audio_route_queue, g_data_source_block) != noErr) {
+            g_data_source_block = nil;
+        }
     }
-    if (newId != kAudioObjectUnknown && AudioObjectHasProperty(newId, &addr)) {
-        AudioObjectAddPropertyListener(newId, &addr, nocta_data_source_listener, NULL);
+
+    AudioObjectPropertyAddress jackAddr = {
+        kAudioDevicePropertyJackIsConnected,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectHasProperty(newId, &jackAddr)) {
+        AudioDeviceID capturedId = newId;
+        g_jack_connected_block = ^(__unused UInt32 inNumberAddresses, __unused const AudioObjectPropertyAddress *inAddresses) {
+            @autoreleasepool {
+                nocta_handle_device_output_property_change(capturedId);
+            }
+        };
+        if (AudioObjectAddPropertyListenerBlock(newId, &jackAddr, g_audio_route_queue, g_jack_connected_block) != noErr) {
+            g_jack_connected_block = nil;
+        }
     }
+
+    g_observed_device_id = newId;
 }
 
-static OSStatus nocta_default_device_listener(
-    AudioObjectID inObjectID,
-    UInt32 inNumberAddresses,
-    const AudioObjectPropertyAddress *inAddresses,
-    void *inClientData
-) {
-    (void)inObjectID;
-    (void)inNumberAddresses;
-    (void)inAddresses;
-    (void)inClientData;
-
+static void nocta_handle_default_device_changed(void) {
     AudioDeviceID newId = nocta_get_default_output_device();
     if (newId == g_last_device_id) {
-        return noErr;
+        return;
     }
 
     AudioDeviceID prevId = g_last_device_id;
@@ -192,11 +302,14 @@ static OSStatus nocta_default_device_listener(
     BOOL prevRemoved = (prevId != kAudioObjectUnknown) && !nocta_is_device_present(prevId);
     UInt32 newSource = nocta_get_output_data_source(newId);
     NSString *newName = nocta_get_device_name(newId);
+    BOOL hasJackProp = NO;
+    BOOL newJackConnected = nocta_query_jack_connected(newId, &hasJackProp);
 
-    nocta_attach_data_source_listener(prevId, newId);
+    nocta_attach_device_listeners(newId);
     g_last_device_id = newId;
     g_last_data_source = newSource;
-    g_last_was_headphone = nocta_is_headphone_device(newId, newSource);
+    g_last_jack_connected = newJackConnected;
+    g_last_was_headphone = nocta_is_headphone_device(newId, newSource, newName);
     g_last_device_name = newName;
 
     if (prevId != kAudioObjectUnknown) {
@@ -207,29 +320,43 @@ static OSStatus nocta_default_device_listener(
             [newName UTF8String]
         );
     }
-
-    return noErr;
 }
 
 void nocta_start_macos_audio_route_monitor(void) {
-    if (g_listener_installed) return;
-    g_listener_installed = YES;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_audio_route_queue = dispatch_queue_create("com.nocta.audio-route", DISPATCH_QUEUE_SERIAL);
+        dispatch_sync(g_audio_route_queue, ^{
+            @autoreleasepool {
+                g_last_device_id = nocta_get_default_output_device();
+                g_last_data_source = nocta_get_output_data_source(g_last_device_id);
+                g_last_device_name = nocta_get_device_name(g_last_device_id);
+                BOOL hasJack = NO;
+                g_last_jack_connected = nocta_query_jack_connected(g_last_device_id, &hasJack);
+                g_last_was_headphone = nocta_is_headphone_device(
+                    g_last_device_id,
+                    g_last_data_source,
+                    g_last_device_name
+                );
+                nocta_attach_device_listeners(g_last_device_id);
 
-    g_last_device_id = nocta_get_default_output_device();
-    g_last_data_source = nocta_get_output_data_source(g_last_device_id);
-    g_last_was_headphone = nocta_is_headphone_device(g_last_device_id, g_last_data_source);
-    g_last_device_name = nocta_get_device_name(g_last_device_id);
-    nocta_attach_data_source_listener(kAudioObjectUnknown, g_last_device_id);
-
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectAddPropertyListener(
-        kAudioObjectSystemObject,
-        &addr,
-        nocta_default_device_listener,
-        NULL
-    );
+                AudioObjectPropertyAddress addr = {
+                    kAudioHardwarePropertyDefaultOutputDevice,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain
+                };
+                g_default_device_block = ^(__unused UInt32 inNumberAddresses, __unused const AudioObjectPropertyAddress *inAddresses) {
+                    @autoreleasepool {
+                        nocta_handle_default_device_changed();
+                    }
+                };
+                AudioObjectAddPropertyListenerBlock(
+                    kAudioObjectSystemObject,
+                    &addr,
+                    g_audio_route_queue,
+                    g_default_device_block
+                );
+            }
+        });
+    });
 }

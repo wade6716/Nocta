@@ -15,7 +15,6 @@ import {
 } from '../../api/danmuClient';
 import { rankMatchingEpisodes } from '../../api/danmuMatchPolicy';
 import {
-  computeDanmakuHeatmapAndPeaks,
   DanmakuAlignmentSuggestion,
   DanmakuPeakPhrase,
   suggestDanmakuOffsetAlignment,
@@ -28,7 +27,7 @@ import {
 import { MpvDanmakuBridge } from '../../components/player/MpvDanmakuBridge';
 import type { SavedServer } from '../../stores/useAuthStore';
 import { DanmuServerEntry, useDanmuStore } from '../../stores/useDanmuStore';
-import { usePlayerStore } from '../../stores/usePlayerStore';
+import { resolveSeriesDanmakuBinding, usePlayerStore } from '../../stores/usePlayerStore';
 import { getOrFetchSeriesDetailForLedger } from '../../services/watchHistoryRecorder';
 
 function resolveBindingServer(
@@ -90,6 +89,8 @@ interface UseDanmakuSessionParams {
   effectiveDuration: number;
   bridge: MpvDanmakuBridge;
   activeDanmuServer: DanmuServerEntry;
+  /** macOS 原生全屏 OSD 浮层激活时暂停主窗口 Worker 格式化，避免双窗口重复解析 */
+  pauseTransform?: boolean;
 }
 
 /**
@@ -102,6 +103,7 @@ export function useDanmakuSession({
   effectiveDuration,
   bridge,
   activeDanmuServer,
+  pauseTransform = false,
 }: UseDanmakuSessionParams) {
   const danmakuSettings = usePlayerStore((s) => s.danmakuSettings);
   const itemOffsets = usePlayerStore((s) => s.itemOffsets);
@@ -111,6 +113,10 @@ export function useDanmakuSession({
 
   const [rawComments, setRawComments] = useState<RawDanmuComment[]>([]);
   const [formattedComments, setFormattedComments] = useState<FormattedDanmakuItem[]>([]);
+  const [danmakuHeatmap, setDanmakuHeatmap] = useState<number[]>([]);
+  const [danmakuPeakPhrases, setDanmakuPeakPhrases] = useState<Array<DanmakuPeakPhrase | null>>(
+    []
+  );
   const [matchedTitle, setMatchedTitle] = useState<string>('');
   const [sourceDuration, setSourceDuration] = useState<number | undefined>();
   const [danmuSources, setDanmuSources] = useState<DanmuCommentSourceBreakdown[]>([]);
@@ -121,6 +127,7 @@ export function useDanmakuSession({
 
   const danmakuReqIdRef = useRef(0);
   const transformReqIdRef = useRef(0);
+  const heatmapReqIdRef = useRef(0);
   const isMountedRef = useRef(true);
   const activeItemIdRef = useRef<string | undefined>(item?.Id);
   const currentServerRef = useRef<SavedServer | null | undefined>(currentServer);
@@ -141,11 +148,13 @@ export function useDanmakuSession({
     >
   >({});
   const effectiveDurationRef = useRef(effectiveDuration);
+  const showHeatmapRef = useRef(danmakuSettings.showHeatmap);
 
   activeItemIdRef.current = item?.Id;
   currentServerRef.current = currentServer;
   effectiveDurationRef.current = effectiveDuration;
-  const serverKey = `${activeDanmuServer.id}::${activeDanmuServer.baseUrl}`;
+  showHeatmapRef.current = danmakuSettings.showHeatmap;
+  const serverKey = `${activeDanmuServer.id}::${activeDanmuServer.baseUrl}::${activeDanmuServer.preferredPlatform || ''}`;
   const activeServerKeyRef = useRef(serverKey);
   activeServerKeyRef.current = serverKey;
 
@@ -174,6 +183,7 @@ export function useDanmakuSession({
       isMountedRef.current = false;
       danmakuReqIdRef.current += 1;
       transformReqIdRef.current += 1;
+      heatmapReqIdRef.current += 1;
       if (danmuToastTimerRef.current) {
         window.clearTimeout(danmuToastTimerRef.current);
       }
@@ -196,6 +206,8 @@ export function useDanmakuSession({
       : item?.SeriesId
       ? seriesOffsets[item.SeriesId]
       : 0) || 0;
+  const savedOffsetRef = useRef(savedOffset);
+  savedOffsetRef.current = savedOffset;
 
   // Danmaku bridge offset lifecycle（拆分 offset 赋值与卸载 reset，避免调偏移将倍速重置回 1.0x）
   useEffect(() => {
@@ -212,9 +224,13 @@ export function useDanmakuSession({
   const blockedWordsKey = danmakuSettings.blockedWords.join('\u0000');
   const disabledDanmuSourcesKey = disabledDanmuSources.join('\u0000');
   useEffect(() => {
+    if (pauseTransform) return;
     if (rawComments.length === 0) {
       transformReqIdRef.current += 1;
+      heatmapReqIdRef.current += 1;
       setFormattedComments([]);
+      setDanmakuHeatmap([]);
+      setDanmakuPeakPhrases([]);
       return;
     }
     const blockedWords = blockedWordsKey ? blockedWordsKey.split('\u0000') : [];
@@ -222,6 +238,9 @@ export function useDanmakuSession({
       ? disabledDanmuSourcesKey.split('\u0000')
       : [];
     const seq = ++transformReqIdRef.current;
+    const heatSeq = ++heatmapReqIdRef.current;
+    const liveDur = effectiveDurationRef.current;
+    const wantHeatmap = showHeatmapRef.current && liveDur > 0;
     void runDanmakuTransformAsync({
       rawComments,
       options: {
@@ -237,12 +256,20 @@ export function useDanmakuSession({
         disabledSources,
         mergeDuplicates: danmakuSettings.mergeDuplicates,
       },
+      durationSeconds: liveDur,
+      computeHeatmap: wantHeatmap,
     }).then((res) => {
+      if (res.superseded) return;
       if (seq === transformReqIdRef.current) {
         setFormattedComments(res.formattedComments);
       }
+      if (heatSeq === heatmapReqIdRef.current && wantHeatmap) {
+        setDanmakuHeatmap(res.heatmap || []);
+        setDanmakuPeakPhrases(res.peakPhrases || []);
+      }
     });
   }, [
+    pauseTransform,
     rawComments,
     disabledDanmuSourcesKey,
     blockedWordsKey,
@@ -257,16 +284,53 @@ export function useDanmakuSession({
     danmakuSettings.mergeDuplicates,
   ]);
 
-  // 进度条高能弹幕密度曲线 + 高能热词气泡数据
-  const { heatmap: danmakuHeatmap, peakPhrases: danmakuPeakPhrases } = useMemo<{
-    heatmap: number[];
-    peakPhrases: Array<DanmakuPeakPhrase | null>;
-  }>(() => {
-    if (!danmakuSettings.showHeatmap || rawComments.length === 0 || effectiveDuration <= 0) {
-      return { heatmap: [], peakPhrases: [] };
+  // 独立于 formattedComments 的热力图/高能热词异步计算（开关 showHeatmap 或视频时长就绪时绝不触发 Canvas 重建）
+  const roundedEffectiveDuration = Math.round(effectiveDuration);
+  useEffect(() => {
+    if (pauseTransform) return;
+    if (!danmakuSettings.showHeatmap || rawComments.length === 0 || roundedEffectiveDuration <= 0) {
+      heatmapReqIdRef.current += 1;
+      setDanmakuHeatmap([]);
+      setDanmakuPeakPhrases([]);
+      return;
     }
-    return computeDanmakuHeatmapAndPeaks(rawComments, effectiveDuration, 100);
-  }, [rawComments, effectiveDuration, danmakuSettings.showHeatmap]);
+    const blockedWords = blockedWordsKey ? blockedWordsKey.split('\u0000') : [];
+    const disabledSources = disabledDanmuSourcesKey
+      ? disabledDanmuSourcesKey.split('\u0000')
+      : [];
+    const heatSeq = ++heatmapReqIdRef.current;
+    void runDanmakuTransformAsync({
+      rawComments,
+      options: {
+        colorMode: danmakuSettings.colorMode,
+        blockScroll: danmakuSettings.blockScroll,
+        blockTop: danmakuSettings.blockTop,
+        blockBottom: danmakuSettings.blockBottom,
+        blockColor: danmakuSettings.blockColor,
+        blockedWords,
+        disabledSources,
+      },
+      durationSeconds: effectiveDurationRef.current,
+      computeHeatmap: true,
+      heatmapOnly: true,
+    }).then((res) => {
+      if (res.superseded || heatSeq !== heatmapReqIdRef.current) return;
+      setDanmakuHeatmap(res.heatmap || []);
+      setDanmakuPeakPhrases(res.peakPhrases || []);
+    });
+  }, [
+    pauseTransform,
+    rawComments,
+    roundedEffectiveDuration,
+    danmakuSettings.showHeatmap,
+    disabledDanmuSourcesKey,
+    blockedWordsKey,
+    danmakuSettings.colorMode,
+    danmakuSettings.blockScroll,
+    danmakuSettings.blockTop,
+    danmakuSettings.blockBottom,
+    danmakuSettings.blockColor,
+  ]);
 
   // 智能时长偏差对齐建议（综合 v2.1 服务端波峰互相关 suggestedOffset、源站时长、影片时长与 Emby 片头章节）
   const alignmentSuggestion = useMemo<DanmakuAlignmentSuggestion | null>(() => {
@@ -294,9 +358,12 @@ export function useDanmakuSession({
   useEffect(() => {
     danmakuReqIdRef.current += 1;
     transformReqIdRef.current += 1;
+    heatmapReqIdRef.current += 1;
     loadedKeyRef.current = null;
     setRawComments([]);
     setFormattedComments([]);
+    setDanmakuHeatmap([]);
+    setDanmakuPeakPhrases([]);
     setMatchedTitle('');
     setSourceDuration(undefined);
     setDanmuSources([]);
@@ -326,19 +393,31 @@ export function useDanmakuSession({
         : undefined;
 
       const applyAlignmentAlert = (dur?: number, serverOffset?: number) => {
+        const currentSavedOffset = savedOffsetRef.current;
         if (
           typeof serverOffset === 'number' &&
           Number.isFinite(serverOffset) &&
           Math.abs(serverOffset) >= 2 &&
           Math.abs(serverOffset) <= 180
         ) {
-          const sign = serverOffset > 0 ? '+' : '';
-          setDurationAlert(`检测到弹幕波峰偏移 ${sign}${Math.round(serverOffset * 2) / 2} 秒，可一键校准`);
+          const recommendedOffset = Math.round(serverOffset * 2) / 2;
+          if (Math.abs(recommendedOffset - currentSavedOffset) <= 1.5) {
+            setDurationAlert(null);
+            return;
+          }
+          const sign = recommendedOffset > 0 ? '+' : '';
+          setDurationAlert(`检测到弹幕波峰偏移 ${sign}${recommendedOffset} 秒，可一键校准`);
           return;
         }
         if (dur && embyDurationSec > 0) {
-          const diff = Math.round(Math.abs(dur - embyDurationSec));
+          const rawDiff = dur - embyDurationSec;
+          const diff = Math.round(Math.abs(rawDiff));
           if (diff > 15) {
+            const recommendedOffset = Math.round(rawDiff * 2) / 2;
+            if (Math.abs(recommendedOffset - currentSavedOffset) <= 1.5) {
+              setDurationAlert(null);
+              return;
+            }
             setDurationAlert(`弹幕与视频时长相差 ${diff} 秒，可在弹幕「校准」中一键对齐`);
             return;
           }
@@ -386,9 +465,14 @@ export function useDanmakuSession({
         }
       }
 
-      // 优先检查同剧集番剧绑定延续（无需每集手动重复搜番）
-      const seriesBinding =
-        !forceAuto && item.SeriesId ? seriesDanmakuBindings[item.SeriesId] : undefined;
+      // 优先检查同剧集（按季隔离）番剧绑定延续（无需每集手动重复搜番）
+      const seriesBinding = !forceAuto
+        ? resolveSeriesDanmakuBinding(
+            seriesDanmakuBindings,
+            item.SeriesId,
+            item.ParentIndexNumber
+          )?.binding
+        : undefined;
       if (seriesBinding && seriesBinding.episodes?.length > 0 && item.IndexNumber !== undefined) {
         const boundSeriesServer = resolveBindingServer(seriesBinding, activeDanmuServer);
         const matchedEp = rankMatchingEpisodes(seriesBinding.episodes, parseDanmuEpisodeInfo, {
@@ -675,20 +759,32 @@ export function useDanmakuSession({
       }
       const embyDurationSec =
         ticksToSeconds(item?.RunTimeTicks || 0) || effectiveDurationRef.current;
+      const currentSavedOffset = savedOffsetRef.current;
       if (
         typeof meta?.suggestedOffset === 'number' &&
         Number.isFinite(meta.suggestedOffset) &&
         Math.abs(meta.suggestedOffset) >= 2 &&
         Math.abs(meta.suggestedOffset) <= 180
       ) {
-        const sign = meta.suggestedOffset > 0 ? '+' : '';
-        setDurationAlert(
-          `检测到弹幕波峰偏移 ${sign}${Math.round(meta.suggestedOffset * 2) / 2} 秒，可一键校准`
-        );
+        const recommendedOffset = Math.round(meta.suggestedOffset * 2) / 2;
+        if (Math.abs(recommendedOffset - currentSavedOffset) <= 1.5) {
+          setDurationAlert(null);
+        } else {
+          const sign = recommendedOffset > 0 ? '+' : '';
+          setDurationAlert(
+            `检测到弹幕波峰偏移 ${sign}${recommendedOffset} 秒，可一键校准`
+          );
+        }
       } else if (sDur && embyDurationSec > 0) {
-        const diff = Math.round(Math.abs(sDur - embyDurationSec));
+        const rawDiff = sDur - embyDurationSec;
+        const diff = Math.round(Math.abs(rawDiff));
         if (diff > 15) {
-          setDurationAlert(`弹幕与视频时长相差 ${diff} 秒，可在弹幕「校准」中一键对齐`);
+          const recommendedOffset = Math.round(rawDiff * 2) / 2;
+          if (Math.abs(recommendedOffset - currentSavedOffset) <= 1.5) {
+            setDurationAlert(null);
+          } else {
+            setDurationAlert(`弹幕与视频时长相差 ${diff} 秒，可在弹幕「校准」中一键对齐`);
+          }
         } else {
           setDurationAlert(null);
         }

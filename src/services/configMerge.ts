@@ -11,6 +11,7 @@ import {
   type DanmakuBinding,
   type DanmakuSettings,
   type PlayerPreferences,
+  type SeriesDanmakuBinding,
   type SkipSegments,
   type SkipSettings,
   type VideoLayoutConfig,
@@ -18,6 +19,7 @@ import {
 import {
   DEFAULT_STREAM_SPEED_TEST_CONFIG,
   getActiveServerLine,
+  getServerAllLines,
   getServerPrimaryUrl,
   mergeBackupLines,
   normalizeStreamSpeedTestConfig,
@@ -63,7 +65,9 @@ export interface NoctaConfigData {
   engineType: 'mpv' | 'html5';
   videoLayouts: Record<string, VideoLayoutConfig>;
   itemOffsets: Record<string, number>;
+  seriesOffsets?: Record<string, number>;
   danmakuBindings: Record<string, DanmakuBinding>;
+  seriesDanmakuBindings?: Record<string, SeriesDanmakuBinding>;
   skipSegments: Record<string, SkipSegments>;
   skipSettings: SkipSettings;
   playerPreferences?: Partial<PlayerPreferences>;
@@ -93,11 +97,120 @@ export interface MergeConfigContext {
   now?: number;
 }
 
+export interface MergeSectionDiffCounts {
+  added: number;
+  updated: number;
+  removed: number;
+}
+
+export interface MergeDiffSummary {
+  local: MergeSectionDiffCounts;
+  remote: MergeSectionDiffCounts;
+  summaryText: string;
+}
+
 export interface MergeConfigReport {
   merged: NoctaConfigData;
   localChanged: boolean;
   remoteChanged: boolean;
   serversOrProxyChanged: boolean;
+  diffSummary: MergeDiffSummary;
+}
+
+export function scrubDanmuBaseUrlToken(rawUrl?: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (!cleanPath || cleanPath === '/') {
+      return parsed.origin;
+    }
+    const apiMasked = cleanPath.replace(/\/([^/]+)\/api(\/(?:config|v2\b).*)?$/i, '/****/api$2');
+    if (apiMasked !== cleanPath) {
+      return `${parsed.origin}${apiMasked}`;
+    }
+    const segments = cleanPath.split('/').filter(Boolean);
+    if (segments.length > 0) {
+      segments[segments.length - 1] = '****';
+      return `${parsed.origin}/${segments.join('/')}`;
+    }
+    return parsed.origin;
+  } catch {
+    return trimmed.replace(/\/[^/]+$/, '/****');
+  }
+}
+
+export function scrubProxyServerUrlCredentials(rawUrl?: string): string | undefined {
+  if (!rawUrl) return rawUrl;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return rawUrl;
+  try {
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+    const parsed = new URL(hasScheme ? trimmed : `http://${trimmed}`);
+    if (!parsed.username && !parsed.password) {
+      return rawUrl;
+    }
+    parsed.username = '';
+    parsed.password = '';
+    const cleaned = parsed.toString().replace(/\/+$/, '');
+    return hasScheme ? cleaned : cleaned.replace(/^http:\/\//i, '');
+  } catch {
+    return rawUrl;
+  }
+}
+
+function isRedactedDanmuBaseUrl(url?: string): boolean {
+  if (!url) return false;
+  return /\/\*+(?:\/|$)/.test(url.trim());
+}
+
+function normalizeProxyEndpointSignature(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+    const parsed = new URL(hasScheme ? trimmed : `http://${trimmed}`);
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString().replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function preserveRedactedProxyConfig(
+  winner: ProxyConfig | undefined,
+  loser: ProxyConfig | undefined,
+  winnerRedacted?: boolean
+): ProxyConfig | undefined {
+  if (!winner || !winnerRedacted || !loser) return winner;
+  const sameEndpoint =
+    winner.type === loser.type &&
+    (winner.server || '').trim().toLowerCase() === (loser.server || '').trim().toLowerCase() &&
+    (winner.port ?? undefined) === (loser.port ?? undefined) &&
+    normalizeProxyEndpointSignature(winner.serverUrl) ===
+      normalizeProxyEndpointSignature(loser.serverUrl);
+  if (!sameEndpoint) return winner;
+
+  const next: ProxyConfig = { ...winner };
+  if (!next.password && loser.password) {
+    next.password = loser.password;
+  }
+  if (
+    loser.serverUrl &&
+    next.serverUrl &&
+    loser.serverUrl !== next.serverUrl &&
+    scrubProxyServerUrlCredentials(loser.serverUrl) === next.serverUrl
+  ) {
+    next.serverUrl = loser.serverUrl;
+  }
+  return next;
 }
 
 export function getEmbyServerSemanticKey(
@@ -335,6 +448,19 @@ export function mergeSingleEmbyServer(
     (r.primaryLastSpeedTestAt || 0) >= (existing.primaryLastSpeedTestAt || 0);
 
   const canonicalId = options?.canonicalId || pickCanonicalId(existing.id, r.id);
+  const rawMergedProxyConfig =
+    cfgMaxTs > 0 ? cfgWinner.proxyConfig : cfgWinner.proxyConfig ?? cfgLoser.proxyConfig;
+  const cfgWinnerRedacted = useRemoteCfg
+    ? Boolean(options?.remoteRedacted)
+    : Boolean(options?.localRedacted);
+  const cfgLoserRedacted = useRemoteCfg
+    ? Boolean(options?.localRedacted)
+    : Boolean(options?.remoteRedacted);
+  const resolvedProxyConfig = preserveRedactedProxyConfig(
+    rawMergedProxyConfig,
+    cfgLoserRedacted ? undefined : cfgLoser.proxyConfig,
+    cfgWinnerRedacted
+  );
 
   const merged = reconcileServerLines<SavedServer>({
     ...cfgLoser,
@@ -353,8 +479,7 @@ export function mergeSingleEmbyServer(
         : cfgWinner.userAgent !== undefined
         ? cfgWinner.userAgent
         : cfgLoser.userAgent,
-    proxyConfig:
-      cfgMaxTs > 0 ? cfgWinner.proxyConfig : cfgWinner.proxyConfig ?? cfgLoser.proxyConfig,
+    proxyConfig: resolvedProxyConfig,
     directLibrary:
       cfgMaxTs > 0
         ? cfgWinner.directLibrary
@@ -614,6 +739,8 @@ function mergeDanmuServerLists(
   remoteServers: DanmuServerEntry[],
   options: {
     legacyPreferRemote: boolean;
+    localRedacted?: boolean;
+    remoteRedacted?: boolean;
     localTombstones?: DeletedItemTombstone[];
     remoteTombstones?: DeletedItemTombstone[];
     now: number;
@@ -626,22 +753,36 @@ function mergeDanmuServerLists(
   const mergedList: DanmuServerEntry[] = [];
   const indexById = new Map<string, number>();
   const indexByKey = new Map<string, number>();
+  const indexByRedactedKey = new Map<string, number>();
   const idRemap = new Map<string, string>();
+
+  const registerDanmuIndexes = (entry: DanmuServerEntry, idx: number) => {
+    if (entry.id) indexById.set(entry.id, idx);
+    indexByKey.set(getDanmuServerSemanticKey(entry), idx);
+    const scrubbedKey = scrubDanmuBaseUrlToken(entry.baseUrl).toLowerCase();
+    if (scrubbedKey) indexByRedactedKey.set(scrubbedKey, idx);
+  };
 
   for (const s of localServers || []) {
     const idx = mergedList.length;
     mergedList.push({ ...s });
-    if (s.id) indexById.set(s.id, idx);
-    indexByKey.set(getDanmuServerSemanticKey(s), idx);
+    registerDanmuIndexes(s, idx);
   }
 
   for (const r of remoteServers || []) {
     const rKey = getDanmuServerSemanticKey(r);
+    const rScrubbedKey = scrubDanmuBaseUrlToken(r.baseUrl).toLowerCase();
     let matchedIdx: number | undefined;
     if (r.id && indexById.has(r.id)) {
       matchedIdx = indexById.get(r.id);
     } else if (indexByKey.has(rKey)) {
       matchedIdx = indexByKey.get(rKey);
+    } else if (
+      (options.remoteRedacted || options.localRedacted || isRedactedDanmuBaseUrl(r.baseUrl)) &&
+      rScrubbedKey &&
+      indexByRedactedKey.has(rScrubbedKey)
+    ) {
+      matchedIdx = indexByRedactedKey.get(rScrubbedKey);
     }
 
     if (matchedIdx !== undefined) {
@@ -653,19 +794,54 @@ function mergeDanmuServerLists(
       const useRemote = shouldUseRemote(localAt, remoteAt, options.legacyPreferRemote);
       const winner = useRemote ? r : existing;
       const loser = useRemote ? existing : r;
+      const winnerRedacted = useRemote ? Boolean(options.remoteRedacted) : Boolean(options.localRedacted);
+      const loserRedacted = useRemote ? Boolean(options.localRedacted) : Boolean(options.remoteRedacted);
       const maxTs = Math.max(localAt, remoteAt);
       const canonicalId = pickCanonicalId(existing.id, r.id, 'default-local');
+
+      let resolvedBaseUrl = winner.baseUrl;
+      let resolvedToken = maxTs > 0 ? winner.token : winner.token || loser.token;
+      let secretPreserved = false;
+
+      // 脱敏备份防护：绝不用脱敏后的 **** 路径令牌或空 token 覆盖本机有效弹幕凭据
+      if (winnerRedacted && !loserRedacted) {
+        if (
+          (isRedactedDanmuBaseUrl(resolvedBaseUrl) || !resolvedBaseUrl) &&
+          loser.baseUrl &&
+          !isRedactedDanmuBaseUrl(loser.baseUrl)
+        ) {
+          resolvedBaseUrl = loser.baseUrl;
+          secretPreserved = true;
+        }
+        if (!resolvedToken && loser.token) {
+          resolvedToken = loser.token;
+          secretPreserved = true;
+        }
+      } else if (!winnerRedacted && !loserRedacted) {
+        if (
+          isRedactedDanmuBaseUrl(resolvedBaseUrl) &&
+          loser.baseUrl &&
+          !isRedactedDanmuBaseUrl(loser.baseUrl)
+        ) {
+          resolvedBaseUrl = loser.baseUrl;
+        }
+      }
 
       const merged: DanmuServerEntry = {
         ...loser,
         ...winner,
         id: canonicalId,
+        baseUrl: resolvedBaseUrl,
         // 保留本机运行态测速状态，避免远端旧离线状态污染本机 UI
         status: existing.status ?? r.status,
         latency: existing.latency ?? r.latency,
         errorMessage: existing.errorMessage ?? r.errorMessage,
-        token: maxTs > 0 ? winner.token : winner.token || loser.token,
-        updatedAt: maxTs > 0 ? maxTs : undefined,
+        token: resolvedToken,
+        updatedAt: secretPreserved
+          ? (loser.updatedAt || (maxTs > 0 ? maxTs : undefined))
+          : maxTs > 0
+          ? maxTs
+          : undefined,
       };
 
       if (prevId && prevId !== merged.id) {
@@ -684,13 +860,11 @@ function mergeDanmuServerLists(
       }
 
       mergedList[matchedIdx] = merged;
-      if (merged.id) indexById.set(merged.id, matchedIdx);
-      indexByKey.set(nextKey, matchedIdx);
+      registerDanmuIndexes(merged, matchedIdx);
     } else {
       const idx = mergedList.length;
       mergedList.push({ ...r });
-      if (r.id) indexById.set(r.id, idx);
-      indexByKey.set(rKey, idx);
+      registerDanmuIndexes(r, idx);
     }
   }
 
@@ -961,13 +1135,15 @@ export function mergeConfigDataWithReport(
     now,
   });
 
-  // 2. 弹幕 API 节点合并（LWW + 规范 ID 收敛 + 删除墓碑）
+  // 2. 弹幕 API 节点合并（LWW + 规范 ID 收敛 + 删除墓碑 + 脱敏保护）
   const {
     danmuServers: mergedDanmuServers,
     tombstones: mergedDanmuTombstones,
     idRemap: danmuIdRemap,
   } = mergeDanmuServerLists(local.danmuServers || [], remote.danmuServers || [], {
     legacyPreferRemote,
+    localRedacted: local.secretsRedacted,
+    remoteRedacted: remote.secretsRedacted,
     localTombstones: local.tombstones?.danmuServers,
     remoteTombstones: remote.tombstones?.danmuServers,
     now,
@@ -976,7 +1152,7 @@ export function mergeConfigDataWithReport(
   const localMapTs = sanitizeMapEntryTimestamps(local.mapEntryUpdatedAt, now);
   const remoteMapTs = sanitizeMapEntryTimestamps(remote.mapEntryUpdatedAt, now);
 
-  // 3. 弹幕绑定记录合并（按 boundAt LWW + 解绑删除时间戳防复活）
+  // 3. 弹幕绑定记录合并（按 boundAt LWW + 解绑删除时间戳防复活 + 脱敏 baseUrl 保护）
   const bindingsResult = mergeTimestampedRecordWithDeletes(
     local.danmakuBindings,
     remote.danmakuBindings,
@@ -985,8 +1161,61 @@ export function mergeConfigDataWithReport(
     remoteMapTs.danmakuBindings,
     now
   );
+  if (remote.secretsRedacted && !local.secretsRedacted) {
+    for (const [k, entry] of Object.entries(bindingsResult.merged)) {
+      const localEntry = local.danmakuBindings?.[k];
+      if (
+        localEntry?.danmuServerBaseUrl &&
+        !isRedactedDanmuBaseUrl(localEntry.danmuServerBaseUrl) &&
+        (!entry.danmuServerBaseUrl ||
+          (isRedactedDanmuBaseUrl(entry.danmuServerBaseUrl) &&
+            scrubDanmuBaseUrlToken(localEntry.danmuServerBaseUrl).toLowerCase() ===
+              scrubDanmuBaseUrlToken(entry.danmuServerBaseUrl).toLowerCase()))
+      ) {
+        bindingsResult.merged[k] = {
+          ...entry,
+          danmuServerBaseUrl: localEntry.danmuServerBaseUrl,
+        };
+      }
+    }
+  }
 
-  // 4 & 5. 视频时间偏移与画面排版偏好合并（逐条目 LWW + 重置删除防复活）
+  // 3.5 剧集级弹幕绑定合并（按 boundAt LWW + 删除时间戳防复活 + 脱敏 baseUrl 保护）
+  const hasSeriesBindings =
+    local.seriesDanmakuBindings !== undefined ||
+    remote.seriesDanmakuBindings !== undefined ||
+    Boolean(localMapTs.seriesDanmakuBindings) ||
+    Boolean(remoteMapTs.seriesDanmakuBindings);
+  const seriesBindingsResult = hasSeriesBindings
+    ? mergeTimestampedRecordWithDeletes(
+        local.seriesDanmakuBindings,
+        remote.seriesDanmakuBindings,
+        (entry) => entry.boundAt || 0,
+        localMapTs.seriesDanmakuBindings,
+        remoteMapTs.seriesDanmakuBindings,
+        now
+      )
+    : null;
+  if (seriesBindingsResult && remote.secretsRedacted && !local.secretsRedacted) {
+    for (const [k, entry] of Object.entries(seriesBindingsResult.merged)) {
+      const localEntry = local.seriesDanmakuBindings?.[k];
+      if (
+        localEntry?.danmuServerBaseUrl &&
+        !isRedactedDanmuBaseUrl(localEntry.danmuServerBaseUrl) &&
+        (!entry.danmuServerBaseUrl ||
+          (isRedactedDanmuBaseUrl(entry.danmuServerBaseUrl) &&
+            scrubDanmuBaseUrlToken(localEntry.danmuServerBaseUrl).toLowerCase() ===
+              scrubDanmuBaseUrlToken(entry.danmuServerBaseUrl).toLowerCase()))
+      ) {
+        seriesBindingsResult.merged[k] = {
+          ...entry,
+          danmuServerBaseUrl: localEntry.danmuServerBaseUrl,
+        };
+      }
+    }
+  }
+
+  // 4 & 5. 视频/剧集时间偏移与画面排版偏好合并（逐条目 LWW + 重置删除防复活）
   const offsetsResult = mergeLwwRecord(
     local.itemOffsets,
     remote.itemOffsets,
@@ -995,6 +1224,21 @@ export function mergeConfigDataWithReport(
     legacyPreferRemote,
     now
   );
+  const hasSeriesOffsets =
+    local.seriesOffsets !== undefined ||
+    remote.seriesOffsets !== undefined ||
+    Boolean(localMapTs.seriesOffsets) ||
+    Boolean(remoteMapTs.seriesOffsets);
+  const seriesOffsetsResult = hasSeriesOffsets
+    ? mergeLwwRecord(
+        local.seriesOffsets,
+        remote.seriesOffsets,
+        localMapTs.seriesOffsets,
+        remoteMapTs.seriesOffsets,
+        legacyPreferRemote,
+        now
+      )
+    : null;
   const layoutsResult = mergeLwwRecord(
     local.videoLayouts,
     remote.videoLayouts,
@@ -1021,8 +1265,14 @@ export function mergeConfigDataWithReport(
   if (Object.keys(offsetsResult.timestamps).length > 0) {
     mergedMapEntryTs.itemOffsets = offsetsResult.timestamps;
   }
+  if (seriesOffsetsResult && Object.keys(seriesOffsetsResult.timestamps).length > 0) {
+    mergedMapEntryTs.seriesOffsets = seriesOffsetsResult.timestamps;
+  }
   if (Object.keys(bindingsResult.deleteTimestamps).length > 0) {
     mergedMapEntryTs.danmakuBindings = bindingsResult.deleteTimestamps;
+  }
+  if (seriesBindingsResult && Object.keys(seriesBindingsResult.deleteTimestamps).length > 0) {
+    mergedMapEntryTs.seriesDanmakuBindings = seriesBindingsResult.deleteTimestamps;
   }
   if (Object.keys(skipSegmentsResult.deleteTimestamps).length > 0) {
     mergedMapEntryTs.skipSegments = skipSegmentsResult.deleteTimestamps;
@@ -1057,12 +1307,24 @@ export function mergeConfigDataWithReport(
         blockedWords: mergedBlockedWords,
       };
 
-  // 8. 其余全局分节设置（全部按 sectionUpdatedAt 公平双向 LWW）
+  // 8. 其余全局分节设置（全部按 sectionUpdatedAt 公平双向 LWW，含脱敏代理密码保护）
   const useRemoteGlobalProxy = pickSection('globalProxyConfig');
-  const mergedGlobalProxy: ProxyConfig =
+  const rawMergedGlobalProxy: ProxyConfig =
     (useRemoteGlobalProxy ? remote.globalProxyConfig : local.globalProxyConfig) ||
     local.globalProxyConfig ||
     remote.globalProxyConfig;
+  const mergedGlobalProxy: ProxyConfig =
+    preserveRedactedProxyConfig(
+      rawMergedGlobalProxy,
+      useRemoteGlobalProxy
+        ? local.secretsRedacted
+          ? undefined
+          : local.globalProxyConfig
+        : remote.secretsRedacted
+        ? undefined
+        : remote.globalProxyConfig,
+      useRemoteGlobalProxy ? remote.secretsRedacted : local.secretsRedacted
+    ) || rawMergedGlobalProxy;
 
   const useRemoteSpeedTest = pickSection('streamSpeedTestConfig');
   const mergedSpeedTestConfig = normalizeStreamSpeedTestConfig(
@@ -1184,17 +1446,32 @@ export function mergeConfigDataWithReport(
     }
   }
 
-  // 9. 已收集域名列表合并（按 lastSeenAt 合并）
+  // 9. 已收集域名列表合并（按 lastSeenAt 合并，保留存活服务器主线路及历史备用线路键以便迁移，同时裁剪已删服务器的孤儿键防无限 localChanged）
+  const survivingServerKeys = new Set<string>();
+  for (const s of mergedServers) {
+    survivingServerKeys.add(getEmbyServerSemanticKey(s));
+    const user = (s.username || '').trim().toLowerCase();
+    for (const line of getServerAllLines(s)) {
+      const lineUrl = (line.url || '').trim().replace(/\/+$/, '').toLowerCase();
+      if (lineUrl) {
+        survivingServerKeys.add(`${lineUrl}___${user}`);
+      }
+    }
+  }
   const mergedCollectedHosts: Record<string, CollectedHostEntry[]> = {};
   const hostKeys = new Set([
     ...Object.keys(local.embyCollectedHosts || {}),
     ...Object.keys(remote.embyCollectedHosts || {}),
   ]);
   for (const k of hostKeys) {
-    mergedCollectedHosts[k] = mergeCollectedHostLists(
+    if (!survivingServerKeys.has(k.trim().toLowerCase())) continue;
+    const mergedList = mergeCollectedHostLists(
       local.embyCollectedHosts?.[k] || [],
       remote.embyCollectedHosts?.[k] || []
     );
+    if (mergedList.length > 0) {
+      mergedCollectedHosts[k] = mergedList;
+    }
   }
 
   // 10. 当前选中项保持本机稳定（支持多跳规范 ID 收敛链重映射，若已删除则回退）
@@ -1251,7 +1528,9 @@ export function mergeConfigDataWithReport(
     engineType: mergedEngineType,
     videoLayouts: layoutsResult.merged,
     itemOffsets: offsetsResult.merged,
+    ...(seriesOffsetsResult ? { seriesOffsets: seriesOffsetsResult.merged } : {}),
     danmakuBindings: bindingsResult.merged,
+    ...(seriesBindingsResult ? { seriesDanmakuBindings: seriesBindingsResult.merged } : {}),
     skipSegments: skipSegmentsResult.merged,
     skipSettings: mergedSkipSettings,
     playerPreferences: mergedPlayerPrefs,
@@ -1295,11 +1574,150 @@ export function mergeConfigDataWithReport(
       pickServerConnectionFingerprint(merged.servers)
     ) || !deepEqual(local.globalProxyConfig, merged.globalProxyConfig);
 
+  const countConfigDiff = (
+    baseline: NoctaConfigData,
+    target: NoctaConfigData,
+    includeWatchLedger: boolean
+  ): MergeSectionDiffCounts => {
+    let added = 0;
+    let updated = 0;
+    let removed = 0;
+
+    // Emby servers
+    const baseServers = new Map<string, SavedServer>();
+    for (const s of baseline.servers || []) {
+      baseServers.set(getEmbyServerSemanticKey(s), s);
+    }
+    const targetServers = new Map<string, SavedServer>();
+    for (const s of target.servers || []) {
+      targetServers.set(getEmbyServerSemanticKey(s), s);
+    }
+    for (const [k, s] of targetServers) {
+      const prev = baseServers.get(k);
+      if (!prev) {
+        added += 1;
+      } else if (
+        !deepEqual(pickServerConnectionFingerprint([prev]), pickServerConnectionFingerprint([s])) ||
+        prev.name !== s.name
+      ) {
+        updated += 1;
+      }
+    }
+    for (const k of baseServers.keys()) {
+      if (!targetServers.has(k)) removed += 1;
+    }
+
+    // Danmu servers
+    const stripDanmuRuntime = (d: DanmuServerEntry) => {
+      const { status: _s, latency: _l, errorMessage: _e, ...rest } = d;
+      return rest;
+    };
+    const baseDanmu = new Map<string, DanmuServerEntry>();
+    for (const d of baseline.danmuServers || []) {
+      baseDanmu.set(getDanmuServerSemanticKey(d), d);
+    }
+    const targetDanmu = new Map<string, DanmuServerEntry>();
+    for (const d of target.danmuServers || []) {
+      targetDanmu.set(getDanmuServerSemanticKey(d), d);
+    }
+    for (const [k, d] of targetDanmu) {
+      const prev = baseDanmu.get(k);
+      if (!prev) {
+        added += 1;
+      } else if (!deepEqual(stripDanmuRuntime(prev), stripDanmuRuntime(d))) {
+        updated += 1;
+      }
+    }
+    for (const k of baseDanmu.keys()) {
+      if (!targetDanmu.has(k)) removed += 1;
+    }
+
+    // Record maps
+    const diffRecord = <T,>(
+      bMap?: Record<string, T>,
+      tMap?: Record<string, T>
+    ) => {
+      const b = bMap || {};
+      const t = tMap || {};
+      const bKeys = Object.keys(b);
+      const tKeys = Object.keys(t);
+      for (const k of tKeys) {
+        if (!Object.prototype.hasOwnProperty.call(b, k)) {
+          added += 1;
+        } else if (!deepEqual(b[k], t[k])) {
+          updated += 1;
+        }
+      }
+      for (const k of bKeys) {
+        if (!Object.prototype.hasOwnProperty.call(t, k)) {
+          removed += 1;
+        }
+      }
+    };
+
+    diffRecord(baseline.videoLayouts, target.videoLayouts);
+    diffRecord(baseline.itemOffsets, target.itemOffsets);
+    diffRecord(baseline.seriesOffsets, target.seriesOffsets);
+    diffRecord(baseline.danmakuBindings, target.danmakuBindings);
+    diffRecord(baseline.seriesDanmakuBindings, target.seriesDanmakuBindings);
+    diffRecord(baseline.skipSegments, target.skipSegments);
+    if (includeWatchLedger) {
+      diffRecord(baseline.watchHistoryLedger, target.watchHistoryLedger);
+    }
+
+    // Scalar/object sections
+    const sectionPairs: Array<[unknown, unknown]> = [
+      [baseline.danmakuSettings, target.danmakuSettings],
+      [baseline.globalProxyConfig, target.globalProxyConfig],
+      [baseline.streamSpeedTestConfig, target.streamSpeedTestConfig],
+      [baseline.engineType, target.engineType],
+      [baseline.skipSettings, target.skipSettings],
+      [baseline.playerPreferences, target.playerPreferences],
+      [baseline.embyHostCollectorSettings, target.embyHostCollectorSettings],
+      [baseline.playbackSyncSettings, target.playbackSyncSettings],
+    ];
+    for (const [bSec, tSec] of sectionPairs) {
+      if (bSec !== undefined && tSec !== undefined && !deepEqual(bSec, tSec)) {
+        updated += 1;
+      }
+    }
+
+    return { added, updated, removed };
+  };
+
+  const formatDiffCounts = (c: MergeSectionDiffCounts): string => {
+    const parts: string[] = [];
+    if (c.added > 0) parts.push(`+${c.added} 新增`);
+    if (c.updated > 0) parts.push(`~${c.updated} 更新`);
+    if (c.removed > 0) parts.push(`-${c.removed} 移除`);
+    return parts.join(' / ');
+  };
+
+  const localDiff = countConfigDiff(local, merged, mergedWantsCloudLedger);
+  const remoteDiff = countConfigDiff(remote, merged, mergedWantsCloudLedger);
+  const localText = formatDiffCounts(localDiff);
+  const remoteText = formatDiffCounts(remoteDiff);
+  let summaryText = '无变更';
+  if (localText && remoteText) {
+    summaryText = `本地 ${localText} · 远端 ${remoteText}`;
+  } else if (localText) {
+    summaryText = `拉取 ${localText}`;
+  } else if (remoteText) {
+    summaryText = `推送 ${remoteText}`;
+  } else if (localChanged || remoteChanged) {
+    summaryText = '~1 元数据同步';
+  }
+
   return {
     merged,
     localChanged,
     remoteChanged,
     serversOrProxyChanged,
+    diffSummary: {
+      local: localDiff,
+      remote: remoteDiff,
+      summaryText,
+    },
   };
 }
 

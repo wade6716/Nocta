@@ -20,6 +20,7 @@ export interface UseOsdCommandRouterOptions {
   prevEpisode: EmbyItem | null;
   availableMediaSources: EmbyMediaSource[];
   applyingOverlayPatchRef: React.MutableRefObject<boolean>;
+  applyingOverlayDanmuPatchRef: React.MutableRefObject<boolean>;
   setFastForwardRate: React.Dispatch<React.SetStateAction<number | null>>;
   setOverlayOsdVisible: React.Dispatch<React.SetStateAction<boolean>>;
   setOsdSafeMaxSubPos: React.Dispatch<React.SetStateAction<number>>;
@@ -39,6 +40,11 @@ export interface UseOsdCommandRouterOptions {
   handleApplyRecommendedDanmakuOffset: (offset: number, applyToSeries?: boolean) => void;
   handleSwitchBestBackupLine: () => void;
   handleDismissStallHint: () => void;
+  handleApplyLedgerResume: () => void;
+  handleDismissLedgerResume: () => void;
+  handleQuickMkvSlice: () => void;
+  handlePlayFromStart: () => void;
+  handleStartRelay: () => void;
   handleAdjustSubDelay: (delta: number) => void;
   handleToggleFullscreen: () => void;
   handleToggleWindowMode: () => void;
@@ -226,7 +232,12 @@ export function useOsdCommandRouter(opts: UseOsdCommandRouterOptions) {
         }
         break;
       case 'sync-danmu-store':
-        useDanmuStore.getState().syncServersFromRemote(cmd.servers, cmd.activeServerId, true);
+        opts.applyingOverlayDanmuPatchRef.current = true;
+        try {
+          useDanmuStore.getState().syncServersFromRemote(cmd.servers, cmd.activeServerId, true);
+        } finally {
+          opts.applyingOverlayDanmuPatchRef.current = false;
+        }
         break;
       case 'sync-proxy-config':
         useAuthStore.getState().updateGlobalProxyConfig(cmd.config);
@@ -275,6 +286,21 @@ export function useOsdCommandRouter(opts: UseOsdCommandRouterOptions) {
         break;
       case 'dismiss-stall-hint':
         opts.handleDismissStallHint();
+        break;
+      case 'apply-ledger-resume':
+        opts.handleApplyLedgerResume();
+        break;
+      case 'dismiss-ledger-resume':
+        opts.handleDismissLedgerResume();
+        break;
+      case 'quick-mkv-slice':
+        opts.handleQuickMkvSlice();
+        break;
+      case 'play-from-start':
+        opts.handlePlayFromStart();
+        break;
+      case 'start-relay':
+        opts.handleStartRelay();
         break;
       case 'toggle-bottom-align':
         if (opts.layoutKey) {

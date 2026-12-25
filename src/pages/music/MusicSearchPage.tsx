@@ -20,6 +20,7 @@ import {
   formatMusicDuration,
   formatTrackArtists,
   getTrackDurationSeconds,
+  isStrictMusicArtist,
   MusicSearchFilterType,
   resolveMusicCoverUrl,
   searchFederatedMusicItems,
@@ -27,13 +28,19 @@ import {
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useMediaStore } from '../../stores/useMediaStore';
 import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
+import { MusicCoverImage } from '../../components/music/MusicCoverImage';
+import {
+  readStorageRaw,
+  removeStorageKey,
+  writeStorageRaw,
+} from '../../utils/storageAdapter';
 
 const MUSIC_HISTORY_KEY = 'emby_music_search_history';
 const MAX_HISTORY = 15;
 
 function loadHistory(): string[] {
   try {
-    const raw = localStorage.getItem(MUSIC_HISTORY_KEY);
+    const raw = readStorageRaw(MUSIC_HISTORY_KEY);
     return raw ? JSON.parse(raw) : [];
   } catch {
     return [];
@@ -42,7 +49,7 @@ function loadHistory(): string[] {
 
 function saveHistory(list: string[]) {
   try {
-    localStorage.setItem(MUSIC_HISTORY_KEY, JSON.stringify(list.slice(0, MAX_HISTORY)));
+    writeStorageRaw(MUSIC_HISTORY_KEY, JSON.stringify(list.slice(0, MAX_HISTORY)));
   } catch {
     // ignore
   }
@@ -146,7 +153,7 @@ export const MusicSearchPage: React.FC = () => {
 
   const songs = useMemo(() => results.filter((r) => r.Type === 'Audio'), [results]);
   const albums = useMemo(() => results.filter((r) => r.Type === 'MusicAlbum'), [results]);
-  const artists = useMemo(() => results.filter((r) => r.Type === 'MusicArtist'), [results]);
+  const artists = useMemo(() => results.filter((r) => isStrictMusicArtist(r)), [results]);
   const playlists = useMemo(() => results.filter((r) => r.Type === 'Playlist'), [results]);
 
   const ensureServerForItem = (item: EmbyItem) => {
@@ -264,7 +271,7 @@ export const MusicSearchPage: React.FC = () => {
             <button
               onClick={() => {
                 setHistory([]);
-                localStorage.removeItem(MUSIC_HISTORY_KEY);
+                removeStorageKey(MUSIC_HISTORY_KEY);
               }}
               className="hover:text-rose-400 inline-flex items-center gap-1 cursor-pointer transition"
             >
@@ -312,11 +319,13 @@ export const MusicSearchPage: React.FC = () => {
                       className="group flex items-center gap-3 p-2.5 rounded-xl hover:bg-white/[0.06] cursor-pointer transition"
                     >
                       <div className="relative w-10 h-10 rounded-lg overflow-hidden bg-[#141828] flex-shrink-0 flex items-center justify-center">
-                        {coverUrl ? (
-                          <img src={coverUrl} alt={song.Name} className="w-full h-full object-cover" />
-                        ) : (
-                          <Music className="w-4 h-4 text-slate-500" />
-                        )}
+                        <MusicCoverImage
+                          src={coverUrl}
+                          alt={song.Name}
+                          fallbackIcon="music"
+                          iconClassName="w-4 h-4"
+                          loading="lazy"
+                        />
                         <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
                           <Play className="w-4 h-4 text-white fill-current" />
                         </div>
@@ -364,13 +373,14 @@ export const MusicSearchPage: React.FC = () => {
                       className="group cursor-pointer"
                     >
                       <div className="aspect-square rounded-2xl overflow-hidden bg-[#141828] border border-white/[0.08] group-hover:border-purple-400/45">
-                        {cover ? (
-                          <img src={cover} alt={alb.Name} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-500">
-                            <Disc3 className="w-9 h-9" />
-                          </div>
-                        )}
+                        <MusicCoverImage
+                          src={cover}
+                          alt={alb.Name}
+                          fallbackIcon="disc"
+                          iconClassName="w-9 h-9"
+                          loading="lazy"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        />
                       </div>
                       <h3 className="mt-2 text-xs font-semibold text-slate-100 truncate group-hover:text-purple-300">
                         {alb.Name}
@@ -403,13 +413,13 @@ export const MusicSearchPage: React.FC = () => {
                       className="group cursor-pointer text-center"
                     >
                       <div className="aspect-square rounded-full overflow-hidden bg-[#141828] border border-white/[0.08] group-hover:border-purple-400/45">
-                        {avatar ? (
-                          <img src={avatar} alt={art.Name} className="w-full h-full object-cover" />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-500">
-                            <Mic2 className="w-7 h-7" />
-                          </div>
-                        )}
+                        <MusicCoverImage
+                          src={avatar}
+                          alt={art.Name}
+                          fallbackIcon="mic"
+                          iconClassName="w-7 h-7"
+                          loading="lazy"
+                        />
                       </div>
                       <h3 className="mt-2 text-xs font-medium text-slate-100 truncate group-hover:text-purple-300">
                         {art.Name}
@@ -439,13 +449,13 @@ export const MusicSearchPage: React.FC = () => {
                       className="group cursor-pointer"
                     >
                       <div className="aspect-square rounded-2xl overflow-hidden bg-[#141828] border border-white/[0.08] group-hover:border-purple-400/45">
-                        {cover ? (
-                          <img src={cover} alt={pl.Name} className="w-full h-full object-cover" />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-500">
-                            <ListMusic className="w-9 h-9" />
-                          </div>
-                        )}
+                        <MusicCoverImage
+                          src={cover}
+                          alt={pl.Name}
+                          fallbackIcon="playlist"
+                          iconClassName="w-9 h-9"
+                          loading="lazy"
+                        />
                       </div>
                       <h3 className="mt-2 text-xs font-medium text-slate-100 truncate group-hover:text-purple-300">
                         {pl.Name}

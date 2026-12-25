@@ -691,7 +691,7 @@ static void observe_osd_overlay(NSWindow *parent, NSWindow *overlay) {
                              queue:queue
                         usingBlock:^(__unused NSNotification *note) {
         NSWindow *closingOverlay = weakOverlay;
-        if (!closingOverlay || closingOverlay == g_osd_overlay_window) {
+        if (closingOverlay && closingOverlay == g_osd_overlay_window) {
             nocta_detach_osd_overlay();
         }
     }];

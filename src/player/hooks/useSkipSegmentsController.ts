@@ -14,6 +14,21 @@ import { IPlayerEngine } from '../types';
 
 export const OUTRO_TOAST_MS = OUTRO_AUTO_COUNTDOWN_MS;
 
+function extractChapterCreditsStart(
+  chapters?: EmbyChapter[],
+  totalDuration?: number
+): number | undefined {
+  if (!chapters || chapters.length === 0) return undefined;
+  const creditsChapter = chapters.find(
+    (c) => typeof c.MarkerType === 'string' && c.MarkerType.toLowerCase() === 'creditsstart'
+  );
+  if (!creditsChapter) return undefined;
+  const startSec = ticksToSeconds(creditsChapter.StartPositionTicks || 0);
+  if (!Number.isFinite(startSec) || startSec < 5) return undefined;
+  if (totalDuration && totalDuration > 0 && startSec >= totalDuration - 2) return undefined;
+  return startSec;
+}
+
 export interface OutroToastState {
   deadline: number;
   totalMs: number;
@@ -79,12 +94,14 @@ export function useSkipSegmentsController({
   const onPlayNextEpisodeRef = useRef(onPlayNextEpisode);
   const showMiniHudRef = useRef(showMiniHud);
   const effectiveDurationRef = useRef(effectiveDuration);
+  const chaptersRef = useRef(chapters);
 
   onSeekRef.current = onSeek;
   onSeekDeltaRef.current = onSeekDelta;
   onPlayNextEpisodeRef.current = onPlayNextEpisode;
   showMiniHudRef.current = showMiniHud;
   effectiveDurationRef.current = effectiveDuration;
+  chaptersRef.current = chapters;
 
   const skipKey = item ? getSkipKey(item) : '';
   const rawSkipSegments = useMemo(() => {
@@ -95,11 +112,9 @@ export function useSkipSegmentsController({
   const isSeries = Boolean(item?.SeriesId || item?.Type === 'Series');
   const effectiveTotalDuration =
     effectiveDuration || (item ? ticksToSeconds(item.RunTimeTicks || 0) : 0);
-  const resolvedOutroStart = resolveEffectiveOutroStart(
-    rawSkipSegments,
-    effectiveTotalDuration,
-    isSeries
-  );
+  const resolvedOutroStart =
+    resolveEffectiveOutroStart(rawSkipSegments, effectiveTotalDuration, isSeries) ??
+    extractChapterCreditsStart(chapters, effectiveTotalDuration);
   const currentSkipSegments = useMemo(() => {
     if (!rawSkipSegments) return undefined;
     if (resolvedOutroStart !== undefined && resolvedOutroStart !== rawSkipSegments.outroStart) {
@@ -150,8 +165,22 @@ export function useSkipSegmentsController({
 
     const segments =
       state.skipSegments[getSkipKey(currentItem)] || state.skipSegments[`item_${currentItem.Id}`];
-    const introEnd = segments?.introEnd;
     const runtime = ticksToSeconds(currentItem.RunTimeTicks || 0);
+    const manualIntroEnd = segments?.introEnd;
+    const itemChapters =
+      currentItem.Chapters && currentItem.Chapters.length > 0
+        ? currentItem.Chapters
+        : chaptersRef.current;
+    const chapterIntro = extractIntroRange(itemChapters, runtime);
+    const chapterIntroEnd =
+      chapterIntro && chapterIntro.start <= 5 ? chapterIntro.end : undefined;
+    const introEnd =
+      manualIntroEnd !== undefined && manualIntroEnd > 1
+        ? manualIntroEnd
+        : chapterIntroEnd !== undefined && chapterIntroEnd > 1
+        ? chapterIntroEnd
+        : undefined;
+
     if (
       introEnd === undefined ||
       introEnd <= 1 ||
@@ -213,7 +242,11 @@ export function useSkipSegmentsController({
       : undefined;
     const total = dur || (currentItem ? ticksToSeconds(currentItem.RunTimeTicks || 0) : 0);
     const isCurrentSeries = Boolean(currentItem?.SeriesId || currentItem?.Type === 'Series');
-    const outroStart = resolveEffectiveOutroStart(segments, total, isCurrentSeries);
+    const liveChapters =
+      chaptersRef.current.length > 0 ? chaptersRef.current : currentItem?.Chapters;
+    const outroStart =
+      resolveEffectiveOutroStart(segments, total, isCurrentSeries) ??
+      extractChapterCreditsStart(liveChapters, total);
     const spec = resolveOutroTriggerSpec(outroStart, total, state.skipSettings.skipOutroAction);
     if (spec && cur >= spec.triggerAtSec) {
       outroToastShownRef.current = true;

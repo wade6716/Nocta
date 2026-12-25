@@ -8,11 +8,12 @@
 // - 写入前强制脱敏 URL 凭据、Query Token、Authorization、Cookie 与 JSON 敏感字段
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
@@ -124,8 +125,7 @@ struct LogRecord {
     message: String,
 }
 
-enum LogCommand {
-    Write(LogRecord),
+enum CtrlCommand {
     Flush(mpsc::SyncSender<()>),
     Reconfigure {
         enabled: bool,
@@ -136,10 +136,54 @@ enum LogCommand {
     Clear(mpsc::SyncSender<Result<(), String>>),
 }
 
+struct LoggerQueue {
+    logs: VecDeque<LogRecord>,
+    ctrls: VecDeque<CtrlCommand>,
+}
+
+struct LoggerMailbox {
+    queue: Mutex<LoggerQueue>,
+    cvar: Condvar,
+}
+
+impl LoggerMailbox {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(LoggerQueue {
+                logs: VecDeque::with_capacity(256),
+                ctrls: VecDeque::new(),
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn try_push_log(&self, record: LogRecord) -> bool {
+        let mut q = match self.queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if q.logs.len() >= LOG_CHANNEL_CAPACITY {
+            return false;
+        }
+        q.logs.push_back(record);
+        self.cvar.notify_one();
+        true
+    }
+
+    fn push_ctrl(&self, cmd: CtrlCommand) {
+        let mut q = match self.queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        q.ctrls.push_back(cmd);
+        self.cvar.notify_one();
+    }
+}
+
 struct LoggerHandle {
     log_dir: PathBuf,
     app_version: String,
-    tx: mpsc::SyncSender<LogCommand>,
+    mailbox: Arc<LoggerMailbox>,
 }
 
 struct WriterState {
@@ -234,6 +278,23 @@ impl WriterState {
     fn rotate_current_day(&mut self, date: &str) -> Result<(), String> {
         self.close();
 
+        let base = self.log_dir.join(format!("nocta-{date}.log"));
+        if !base.exists() {
+            self.rotate_backoff_until = None;
+            return self.ensure_file_for_date(date);
+        }
+
+        // 先将当前活跃日志移至暂存文件，确认 Windows 未被外部进程锁定后再顺移 .1..5，
+        // 避免 base 锁定时每次轮转误删历史日志段。
+        let staging = self.log_dir.join(format!("nocta-{date}.rotating.tmp"));
+        if staging.exists() {
+            let _ = fs::remove_file(&staging);
+        }
+        if fs::rename(&base, &staging).is_err() {
+            self.rotate_backoff_until = Some(Instant::now() + ROTATE_FAILURE_BACKOFF);
+            return self.ensure_file_for_date(date);
+        }
+
         // 从高序号向低序号依次顺移，确保 nocta-YYYY-MM-DD.log 始终是最新活跃日志
         let oldest = self
             .log_dir
@@ -250,17 +311,11 @@ impl WriterState {
             }
         }
 
-        let base = self.log_dir.join(format!("nocta-{date}.log"));
         let first_rotated = self.log_dir.join(format!("nocta-{date}.1.log"));
-        let mut rotation_succeeded = true;
-        if base.exists() {
-            if fs::rename(&base, &first_rotated).is_err() {
-                // Windows 文件被外部查看器/杀软锁定时避免每条日志反复触发轮转风暴
-                rotation_succeeded = false;
-                self.rotate_backoff_until = Some(Instant::now() + ROTATE_FAILURE_BACKOFF);
-            }
-        }
-        if rotation_succeeded {
+        if fs::rename(&staging, &first_rotated).is_err() {
+            let _ = fs::rename(&staging, &base);
+            self.rotate_backoff_until = Some(Instant::now() + ROTATE_FAILURE_BACKOFF);
+        } else {
             self.rotate_backoff_until = None;
         }
 
@@ -338,42 +393,79 @@ fn spawn_writer_thread(
     log_dir: PathBuf,
     config_path: PathBuf,
     initial_enabled: bool,
-    rx: mpsc::Receiver<LogCommand>,
+    mailbox: Arc<LoggerMailbox>,
 ) {
     let _ = std::thread::Builder::new()
         .name("nocta-logger".to_string())
         .spawn(move || {
             let mut state = WriterState::new(log_dir, config_path, initial_enabled);
-            while let Ok(first_cmd) = rx.recv() {
-                let mut wrote_any = false;
-                let mut current = Some(first_cmd);
-                let mut batch_count = 0usize;
+            loop {
+                let mut batch_logs: Vec<LogRecord> = Vec::new();
+                let mut next_ctrl: Option<CtrlCommand> = None;
 
-                while let Some(cmd) = current.take() {
-                    match cmd {
-                        LogCommand::Write(record) => {
-                            if state.enabled {
-                                state.write_record(&record);
-                                wrote_any = true;
+                {
+                    let mut q = match mailbox.queue.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    while q.ctrls.is_empty() && q.logs.is_empty() {
+                        q = match mailbox.cvar.wait(q) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                    // 优先响应控制指令（Reconfigure / Clear / Flush），绝不被满载日志队列阻塞
+                    if let Some(ctrl) = q.ctrls.pop_front() {
+                        // 若为 Flush，先排空当前最多 64 条待写日志确保可见
+                        if matches!(ctrl, CtrlCommand::Flush(_)) {
+                            for _ in 0..64 {
+                                if let Some(rec) = q.logs.pop_front() {
+                                    batch_logs.push(rec);
+                                } else {
+                                    break;
+                                }
+                            }
+                        } else if matches!(ctrl, CtrlCommand::Clear(_)) {
+                            q.logs.clear();
+                        }
+                        next_ctrl = Some(ctrl);
+                    } else {
+                        for _ in 0..64 {
+                            if let Some(rec) = q.logs.pop_front() {
+                                batch_logs.push(rec);
+                            } else {
+                                break;
                             }
                         }
-                        LogCommand::Flush(ack) => {
+                    }
+                }
+
+                let mut wrote_any = false;
+                for record in &batch_logs {
+                    if state.enabled {
+                        state.write_record(record);
+                        wrote_any = true;
+                    }
+                }
+
+                if let Some(ctrl) = next_ctrl {
+                    match ctrl {
+                        CtrlCommand::Flush(ack) => {
                             state.flush();
                             wrote_any = false;
                             let _ = ack.send(());
                         }
-                        LogCommand::Reconfigure {
+                        CtrlCommand::Reconfigure {
                             enabled,
                             level,
                             app_version,
                             ack,
                         } => {
-                            // 在单一写入线程中串行化配置落盘、原子标志更新与文件句柄开关，彻底消除并发竞态
                             let save_res = save_persisted_config(&state.config_path, enabled, level);
                             if save_res.is_ok() {
                                 state.enabled = enabled;
-                                LOGGING_LEVEL.store(level as u8, Ordering::Relaxed);
-                                LOGGING_ENABLED.store(enabled, Ordering::Relaxed);
+                                LOGGING_LEVEL.store(level as u8, Ordering::SeqCst);
+                                LOGGING_ENABLED.store(enabled, Ordering::SeqCst);
 
                                 if enabled {
                                     let marker = LogRecord {
@@ -394,21 +486,17 @@ fn spawn_writer_thread(
                                 } else {
                                     state.close();
                                 }
+                            } else {
+                                // 持久化失败时恢复先前运行状态
+                                LOGGING_ENABLED.store(state.enabled, Ordering::SeqCst);
                             }
                             wrote_any = false;
                             let _ = ack.send(save_res);
                         }
-                        LogCommand::Clear(ack) => {
+                        CtrlCommand::Clear(ack) => {
                             let res = state.clear_all_logs();
                             wrote_any = false;
                             let _ = ack.send(res);
-                        }
-                    }
-
-                    batch_count += 1;
-                    if batch_count < 64 {
-                        if let Ok(next_cmd) = rx.try_recv() {
-                            current = Some(next_cmd);
                         }
                     }
                 }
@@ -417,7 +505,6 @@ fn spawn_writer_thread(
                     state.flush();
                 }
             }
-            state.close();
         });
 }
 
@@ -453,7 +540,7 @@ pub fn log_backend(level: LogLevel, target: &str, message: impl Into<String>) {
         message: message.into(),
     };
 
-    if handle.tx.try_send(LogCommand::Write(record)).is_err() {
+    if !handle.mailbox.try_push_log(record) {
         DROPPED_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -554,13 +641,13 @@ pub fn init_logger(app: &tauri::AppHandle) {
     LOGGING_LEVEL.store(level as u8, Ordering::Relaxed);
     LOGGING_ENABLED.store(enabled, Ordering::Relaxed);
 
-    let (tx, rx) = mpsc::sync_channel::<LogCommand>(LOG_CHANNEL_CAPACITY);
-    spawn_writer_thread(log_dir.clone(), config_path, enabled, rx);
+    let mailbox = Arc::new(LoggerMailbox::new());
+    spawn_writer_thread(log_dir.clone(), config_path, enabled, Arc::clone(&mailbox));
 
     let _ = LOGGER_HANDLE.set(LoggerHandle {
         log_dir,
         app_version: app_version.clone(),
-        tx,
+        mailbox,
     });
 
     if enabled {
@@ -580,9 +667,8 @@ pub fn init_logger(app: &tauri::AppHandle) {
 
 fn flush_writer_blocking(handle: &LoggerHandle) {
     let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-    if handle.tx.send(LogCommand::Flush(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(Duration::from_secs(3));
-    }
+    handle.mailbox.push_ctrl(CtrlCommand::Flush(ack_tx));
+    let _ = ack_rx.recv_timeout(Duration::from_secs(3));
 }
 
 fn collect_log_status(handle: &LoggerHandle) -> LoggingStatusDto {
@@ -646,23 +732,32 @@ pub async fn get_logging_status() -> Result<LoggingStatusDto, String> {
 }
 
 #[tauri::command]
-pub async fn set_logging_config(enabled: bool, level: String) -> Result<LoggingStatusDto, String> {
+pub async fn set_logging_config(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+    level: String,
+) -> Result<LoggingStatusDto, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口允许修改日志配置".to_string());
+    }
     let handle = LOGGER_HANDLE
         .get()
         .ok_or_else(|| "日志系统尚未初始化".to_string())?;
     let parsed_level = LogLevel::parse(&level);
 
+    // 关闭日志时立即置原子开关为 false，避免高并发写入继续填充通道
+    if !enabled {
+        LOGGING_ENABLED.store(false, Ordering::SeqCst);
+    }
+
     tokio::task::spawn_blocking(move || {
         let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        handle
-            .tx
-            .send(LogCommand::Reconfigure {
-                enabled,
-                level: parsed_level,
-                app_version: handle.app_version.clone(),
-                ack: ack_tx,
-            })
-            .map_err(|_| "日志写入线程已退出".to_string())?;
+        handle.mailbox.push_ctrl(CtrlCommand::Reconfigure {
+            enabled,
+            level: parsed_level,
+            app_version: handle.app_version.clone(),
+            ack: ack_tx,
+        });
 
         let save_res = ack_rx
             .recv_timeout(Duration::from_secs(5))
@@ -697,7 +792,7 @@ pub async fn write_frontend_logs(entries: Vec<FrontendLogEntryDto>) -> Result<()
             target: sanitize_target(entry.target.as_deref().unwrap_or("console")),
             message: entry.message,
         };
-        if handle.tx.try_send(LogCommand::Write(record)).is_err() {
+        if !handle.mailbox.try_push_log(record) {
             DROPPED_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -724,16 +819,16 @@ pub async fn open_log_dir() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn clear_logs() -> Result<LoggingStatusDto, String> {
+pub async fn clear_logs(window: tauri::WebviewWindow) -> Result<LoggingStatusDto, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口允许清空日志".to_string());
+    }
     let handle = LOGGER_HANDLE
         .get()
         .ok_or_else(|| "日志系统尚未初始化".to_string())?;
     tokio::task::spawn_blocking(move || {
         let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        handle
-            .tx
-            .send(LogCommand::Clear(ack_tx))
-            .map_err(|_| "日志写入线程已退出".to_string())?;
+        handle.mailbox.push_ctrl(CtrlCommand::Clear(ack_tx));
         let res = ack_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "清空日志超时".to_string())?;
@@ -901,9 +996,11 @@ fn cleanup_old_logs(log_dir: &Path, active_path: Option<&Path>) {
 }
 
 fn is_secret_query_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
     matches!(
-        key.to_ascii_lowercase().as_str(),
+        lower.as_str(),
         "api_key"
+            | "apikey"
             | "x-emby-token"
             | "x-mediabrowser-token"
             | "x-api-key"
@@ -914,6 +1011,8 @@ fn is_secret_query_param(key: &str) -> bool {
             | "password"
             | "passwd"
             | "pwd"
+            | "pw"
+            | "passphrase"
             | "secret"
             | "auth"
             | "signature"
@@ -922,16 +1021,56 @@ fn is_secret_query_param(key: &str) -> bool {
             | "x-amz-signature"
             | "x-amz-credential"
             | "x-amz-security-token"
-    )
+    ) || lower.ends_with("password")
+        || lower.ends_with("secret")
+        || lower.ends_with("token")
+        || lower.ends_with("passphrase")
+        || lower.ends_with("api_key")
+}
+
+/// 脱敏 danmu_api 路径 Token：`/([^/]+)/api/(config|v2\b)` -> `/****/api/$2`
+fn redact_danmu_api_path(path: &str) -> Option<String> {
+    let mut segs: Vec<&str> = path.split('/').collect();
+    let mut changed = false;
+    for i in 1..segs.len() {
+        if segs[i].is_empty() || segs[i] == "****" {
+            continue;
+        }
+        let next_is_api = segs
+            .get(i + 1)
+            .map(|s| s.eq_ignore_ascii_case("api"))
+            .unwrap_or(false);
+        let next2_is_target = segs
+            .get(i + 2)
+            .map(|s| s.eq_ignore_ascii_case("config") || s.eq_ignore_ascii_case("v2"))
+            .unwrap_or(false);
+        if next_is_api && next2_is_target {
+            segs[i] = "****";
+            changed = true;
+        }
+    }
+    if changed {
+        Some(segs.join("/"))
+    } else {
+        None
+    }
+}
+
+fn split_url_trailing_punct(raw: &str) -> (&str, &str) {
+    let trimmed = raw.trim_end_matches(|c| matches!(c, ':' | '.' | ';' | ',' | '!' | '?' | '`'));
+    let split_idx = trimmed.len();
+    (&raw[..split_idx], &raw[split_idx..])
 }
 
 fn redact_single_url(raw: &str) -> String {
-    let Ok(parsed) = reqwest::Url::parse(raw) else {
+    let (core, trailing_punct) = split_url_trailing_punct(raw);
+    let Ok(parsed) = reqwest::Url::parse(core) else {
         return raw.to_string();
     };
     let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
     let has_secret_query = parsed.query_pairs().any(|(k, _)| is_secret_query_param(&k));
-    if !has_userinfo && !has_secret_query {
+    let redacted_path = redact_danmu_api_path(parsed.path());
+    if !has_userinfo && !has_secret_query && redacted_path.is_none() {
         return raw.to_string();
     }
 
@@ -939,6 +1078,9 @@ fn redact_single_url(raw: &str) -> String {
     if has_userinfo {
         let _ = base.set_username("");
         let _ = base.set_password(None);
+    }
+    if let Some(ref new_path) = redacted_path {
+        base.set_path(new_path);
     }
     base.set_query(None);
     base.set_fragment(None);
@@ -968,7 +1110,80 @@ fn redact_single_url(raw: &str) -> String {
         result.push('#');
         result.push_str(frag);
     }
+    if !trailing_punct.is_empty() {
+        result.push_str(trailing_punct);
+    }
     result
+}
+
+/// 脱敏嵌套 URL 中以 `%3D` / `%3d` 编码的查询参数 Token（如 `nocta-img://localhost/?url=...api_key%3Dxxx%26...`）
+fn redact_percent_encoded_secrets(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains("%3d") {
+        return input.to_string();
+    }
+
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let preceded_by_pct_escape = i >= 3
+            && bytes[i - 3] == b'%'
+            && bytes[i - 2].is_ascii_hexdigit()
+            && bytes[i - 1].is_ascii_hexdigit();
+        let at_boundary = i == 0
+            || preceded_by_pct_escape
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'-');
+
+        if at_boundary && bytes[i].is_ascii_alphabetic() {
+            let mut key_end = i;
+            while key_end < bytes.len()
+                && (bytes[key_end].is_ascii_alphanumeric()
+                    || bytes[key_end] == b'_'
+                    || bytes[key_end] == b'-')
+            {
+                key_end += 1;
+            }
+            if key_end + 3 <= lower_bytes.len() && &lower_bytes[key_end..key_end + 3] == b"%3d" {
+                let key_lower = &lower[i..key_end];
+                if is_secret_query_param(key_lower) {
+                    out.push_str(&input[i..key_end + 3]);
+                    out.push_str("***");
+                    let mut j = key_end + 3;
+                    while j < bytes.len() {
+                        if j + 3 <= lower_bytes.len()
+                            && (&lower_bytes[j..j + 3] == b"%26"
+                                || &lower_bytes[j..j + 3] == b"%23")
+                        {
+                            break;
+                        }
+                        let b = bytes[j];
+                        if b.is_ascii_whitespace()
+                            || matches!(
+                                b,
+                                b'&' | b'#' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'>'
+                            )
+                        {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 fn redact_urls_in_text(input: &str) -> String {
@@ -1002,7 +1217,7 @@ fn redact_urls_in_text(input: &str) -> String {
         let scheme = &input[scheme_start..sep_idx];
         let supported = matches!(
             scheme.to_ascii_lowercase().as_str(),
-            "http" | "https" | "socks5" | "socks5h" | "ws" | "wss" | "smb"
+            "http" | "https" | "socks5" | "socks5h" | "ws" | "wss" | "smb" | "nocta-img"
         );
         if !supported {
             out.push_str(&input[cursor..sep_idx + 3]);
@@ -1032,46 +1247,57 @@ fn redact_urls_in_text(input: &str) -> String {
     out
 }
 
+fn is_sensitive_kv_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "x-mediabrowser-token"
+            | "x-emby-token"
+            | "x-auth-token"
+            | "x-api-key"
+            | "proxy-authorization"
+            | "set-cookie"
+            | "authorization"
+            | "secretaccesskey"
+            | "secret_access_key"
+            | "encryptionkey"
+            | "encryption_key"
+            | "encryptionpassphrase"
+            | "encryption_passphrase"
+            | "passphrase"
+            | "refreshtoken"
+            | "refresh_token"
+            | "accesstoken"
+            | "access_token"
+            | "privatekey"
+            | "private_key"
+            | "secretkey"
+            | "secret_key"
+            | "api_key"
+            | "apikey"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "pw"
+            | "cookie"
+            | "token"
+            | "secret"
+    ) || key_lower.ends_with("password")
+        || key_lower.ends_with("passwd")
+        || key_lower.ends_with("secret")
+        || key_lower.ends_with("token")
+        || key_lower.ends_with("passphrase")
+        || key_lower.ends_with("api_key")
+        || key_lower.ends_with("apikey")
+}
+
 fn redact_secret_kv_pairs(input: &str) -> String {
-    const SECRET_KEYS: &[&str] = &[
-        "x-mediabrowser-token",
-        "x-emby-token",
-        "x-auth-token",
-        "x-api-key",
-        "set-cookie",
-        "authorization",
-        "secretaccesskey",
-        "secret_access_key",
-        "encryptionkey",
-        "encryption_key",
-        "refreshtoken",
-        "refresh_token",
-        "accesstoken",
-        "access_token",
-        "privatekey",
-        "private_key",
-        "secretkey",
-        "secret_key",
-        "api_key",
-        "apikey",
-        "password",
-        "passwd",
-        "cookie",
-        "token",
-    ];
-
     let lower = input.to_ascii_lowercase();
-    if !SECRET_KEYS.iter().any(|k| lower.contains(k)) {
-        return input.to_string();
-    }
-
     let bytes = input.as_bytes();
-    let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let mut matched_key: Option<&'static str> = None;
+        let mut matched_key_end: Option<(usize, &str)> = None;
 
         // 仅在标识符边界处匹配 key，避免误伤普通单词内部子串
         let at_word_boundary = i == 0 || {
@@ -1079,34 +1305,34 @@ fn redact_secret_kv_pairs(input: &str) -> String {
             !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
         };
 
-        if at_word_boundary {
-            for key in SECRET_KEYS {
-                let klen = key.len();
-                if i + klen <= lower_bytes.len() && &lower_bytes[i..i + klen] == key.as_bytes() {
-                    let after_key = i + klen;
-                    let key_end_boundary = after_key == bytes.len()
-                        || !(bytes[after_key].is_ascii_alphanumeric()
-                            || bytes[after_key] == b'_'
-                            || bytes[after_key] == b'-');
-                    if key_end_boundary {
-                        // 对于 "Authorization: MediaBrowser Client=..., Token=\"xxx\"" 保留头部前段，交由内层 Token= 脱敏
-                        if *key == "authorization" {
-                            let rest = &lower[after_key..];
-                            let trimmed_rest = rest
-                                .trim_start_matches(['\\', '"', '\'', ' ', ':', '=']);
-                            if trimmed_rest.starts_with("mediabrowser") {
-                                break;
-                            }
-                        }
-                        matched_key = Some(*key);
-                        break;
-                    }
+        if at_word_boundary && bytes[i].is_ascii_alphabetic() {
+            let mut key_end = i;
+            while key_end < bytes.len()
+                && (bytes[key_end].is_ascii_alphanumeric()
+                    || bytes[key_end] == b'_'
+                    || bytes[key_end] == b'-')
+            {
+                key_end += 1;
+            }
+            let key_lower = &lower[i..key_end];
+            if is_sensitive_kv_key(key_lower) {
+                // 对于 "Authorization: MediaBrowser Client=..., Token=\"xxx\"" 保留头部前段，交由内层 Token= 脱敏
+                let exempt_mediabrowser = if key_lower == "authorization" {
+                    let rest = &lower[key_end..];
+                    let trimmed_rest =
+                        rest.trim_start_matches(['\\', '"', '\'', ' ', ':', '=']);
+                    trimmed_rest.starts_with("mediabrowser")
+                } else {
+                    false
+                };
+                if !exempt_mediabrowser {
+                    matched_key_end = Some((key_end, key_lower));
                 }
             }
         }
 
-        if let Some(key_name) = matched_key {
-            let mut j = i + key_name.len();
+        if let Some((key_end, key_name)) = matched_key_end {
+            let mut j = key_end;
             // 跳过可选转义/普通闭合引号与空白
             if j + 1 < bytes.len()
                 && bytes[j] == b'\\'
@@ -1189,7 +1415,7 @@ fn redact_secret_kv_pairs(input: &str) -> String {
                                 }
                                 if b == b' ' {
                                     let prefix = lower[val_start..j].trim();
-                                    if matches!(prefix, "bearer" | "basic") {
+                                    if matches!(prefix, "bearer" | "basic" | "digest") {
                                         j += 1;
                                         continue;
                                     }
@@ -1222,7 +1448,8 @@ fn redact_secret_kv_pairs(input: &str) -> String {
 
 pub fn redact_sensitive_text(raw: &str) -> String {
     let url_redacted = redact_urls_in_text(raw);
-    let kv_redacted = redact_secret_kv_pairs(&url_redacted);
+    let pct_redacted = redact_percent_encoded_secrets(&url_redacted);
+    let kv_redacted = redact_secret_kv_pairs(&pct_redacted);
 
     // 规范化控制字符与换行缩进，同时截断超大日志避免撑爆磁盘
     let mut normalized = String::with_capacity(kv_redacted.len().min(MAX_LOG_MESSAGE_BYTES + 32));
@@ -1437,5 +1664,107 @@ mod tests {
         let redacted = redact_sensitive_text(&huge);
         assert!(redacted.ends_with("...[truncated]"));
         assert!(redacted.len() <= MAX_LOG_MESSAGE_BYTES + 20);
+    }
+
+    #[test]
+    fn redacts_danmu_path_tokens_trailing_colon_urls_proxy_auth_and_encoded_params() {
+        let input = concat!(
+            "Probe failed https://danmu.example.com/secretDanmuTok99/api/config and ",
+            "https://danmu.example.com/anotherTok77/api/v2/match ",
+            "plus public https://danmu.example.com/api/config. ",
+            "Connect socks5://alice:p4ssw0rd@127.0.0.1:1080: refused; ",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz ",
+            "nocta-img://localhost/?url=https%3A%2F%2Femby.example.com%2Fimg%3Fapi_key%3DencApi123%26token%3DencTok456%26tag%3Dkeep ",
+            "{\"smbPassword\":\"smbPass1\",\"encryptionPassphrase\":\"encPhrase2\",\"s3Secret\":\"s3Sec3\",\"embyToken\":\"embTok4\",\"pw\":\"p5\",\"pwd\":\"p6\"}"
+        );
+        let redacted = redact_sensitive_text(input);
+
+        for secret in [
+            "secretDanmuTok99",
+            "anotherTok77",
+            "alice:p4ssw0rd",
+            "dXNlcjpwYXNz",
+            "encApi123",
+            "encTok456",
+            "smbPass1",
+            "encPhrase2",
+            "s3Sec3",
+            "embTok4",
+            "\"p5\"",
+            "\"p6\"",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "leaked secret `{secret}` in: {redacted}"
+            );
+        }
+
+        assert!(redacted.contains("https://danmu.example.com/****/api/config"));
+        assert!(redacted.contains("https://danmu.example.com/****/api/v2/match"));
+        assert!(redacted.contains("https://danmu.example.com/api/config."));
+        assert!(redacted.contains("socks5://127.0.0.1:1080:"));
+        assert!(redacted.contains("Proxy-Authorization: ***"));
+        assert!(redacted.contains("api_key%3D***%26token%3D***%26tag%3Dkeep"));
+    }
+
+    #[test]
+    fn truncates_multibyte_utf8_cjk_and_emoji_safely_at_boundary() {
+        let mut msg = "a".repeat(MAX_LOG_MESSAGE_BYTES - 2);
+        msg.push_str("中文🎬🚀测试溢出");
+        let redacted = redact_sensitive_text(&msg);
+        assert!(redacted.ends_with("...[truncated]"));
+        let prefix = redacted.strip_suffix("...[truncated]").unwrap();
+        assert!(prefix.len() <= MAX_LOG_MESSAGE_BYTES);
+        assert!(std::str::from_utf8(redacted.as_bytes()).is_ok());
+
+        let emoji_only = "🎬".repeat((MAX_LOG_MESSAGE_BYTES / 4) + 10);
+        let redacted_emoji = redact_sensitive_text(&emoji_only);
+        assert!(redacted_emoji.ends_with("...[truncated]"));
+        let emoji_prefix = redacted_emoji.strip_suffix("...[truncated]").unwrap();
+        assert!(emoji_prefix.len() <= MAX_LOG_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn cleanup_old_logs_enforces_7_day_and_14_file_retention() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "nocta-logger-retention-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let now = SystemTime::now();
+        // 1. 超过 7 天的过期日志应被直接清理
+        let expired = temp_root.join("nocta-2026-01-01.log");
+        let f_exp = File::create(&expired).unwrap();
+        let _ = f_exp.set_modified(now - Duration::from_secs(MAX_RETENTION_SECS + 3600));
+
+        // 2. 创建 16 个近 7 天内的日志 + 1 个当前活跃日志，验证最多保留 14 个（含活跃）
+        let active = temp_root.join("nocta-2026-12-25.log");
+        fs::write(&active, b"active").unwrap();
+
+        for i in 1..=16u64 {
+            let p = temp_root.join(format!("nocta-2026-12-{:02}.log", i));
+            let f = File::create(&p).unwrap();
+            let _ = f.set_modified(now - Duration::from_secs((20 - i) * 3600));
+        }
+
+        cleanup_old_logs(&temp_root, Some(&active));
+
+        assert!(!expired.exists(), "expired >7d log should be removed");
+        assert!(active.exists(), "active log must be kept");
+
+        let remaining: Vec<String> = fs::read_dir(&temp_root)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| is_managed_log_filename(n))
+            .collect();
+        assert_eq!(remaining.len(), MAX_RETAINED_FILES);
+        assert!(!temp_root.join("nocta-2026-12-01.log").exists());
+        assert!(!temp_root.join("nocta-2026-12-02.log").exists());
+        assert!(!temp_root.join("nocta-2026-12-03.log").exists());
+        assert!(temp_root.join("nocta-2026-12-16.log").exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

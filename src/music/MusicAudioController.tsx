@@ -78,6 +78,7 @@ export const MusicAudioController: React.FC = () => {
   } | null>(null);
 
   const isTrackSwitchingRef = useRef(false);
+  const prevLoadedTrackIdRef = useRef<string | null>(null);
   const suppressPauseCountRef = useRef<Record<'A' | 'B', number>>({ A: 0, B: 0 });
 
   const getSlotAudio = (slot: 'A' | 'B') =>
@@ -118,6 +119,42 @@ export const MusicAudioController: React.FC = () => {
       }))
     );
   }, [servers, hydratePersistedQueue]);
+
+  // 订阅 useAuthStore 服务器 URL / Token 变更（切备用线路或 401 重登后立即同步 sourceServer）
+  useEffect(() => {
+    if (!sourceServer) return;
+    const matched = servers.find((s) => s.id === sourceServer.id);
+    if (!matched) return;
+    if (
+      matched.url !== sourceServer.url ||
+      matched.accessToken !== sourceServer.accessToken ||
+      matched.userId !== sourceServer.userId ||
+      matched.name !== sourceServer.name
+    ) {
+      useMusicPlayerStore.getState().syncSourceServer({
+        id: matched.id,
+        name: matched.name,
+        url: matched.url,
+        userId: matched.userId,
+        accessToken: matched.accessToken,
+      });
+      if (activeReportRef.current) {
+        activeReportRef.current = {
+          ...activeReportRef.current,
+          serverUrl: matched.url,
+          userId: matched.userId,
+          accessToken: matched.accessToken,
+        };
+      }
+      // 线路切换后作废旧线路预加载条目
+      preloadedTrackIdRef.current = null;
+      preloadedEntryRef.current = null;
+      if (preloadRef.current) {
+        preloadRef.current.removeAttribute('src');
+        preloadRef.current.load();
+      }
+    }
+  }, [servers, sourceServer]);
 
   // 卸载前清理淡入淡出动画帧
   useEffect(() => {
@@ -261,6 +298,7 @@ export const MusicAudioController: React.FC = () => {
     }
 
     if (!currentTrack || !sourceServer) {
+      prevLoadedTrackIdRef.current = null;
       isTrackSwitchingRef.current = false;
       preloadedTrackIdRef.current = null;
       preloadedEntryRef.current = null;
@@ -277,11 +315,15 @@ export const MusicAudioController: React.FC = () => {
       return;
     }
 
+    const prevTrackId = prevLoadedTrackIdRef.current;
+    prevLoadedTrackIdRef.current = currentTrack.Id;
+
     isTrackSwitchingRef.current = true;
     const store = useMusicPlayerStore.getState();
     const shouldCrossfade =
       store.crossfadeEnabled &&
       store.isPlaying &&
+      prevTrackId !== currentTrack.Id &&
       Boolean(prevAudio && !prevAudio.paused && prevAudio.src);
 
     let nextSlot: 'A' | 'B';
@@ -325,6 +367,10 @@ export const MusicAudioController: React.FC = () => {
         : null;
     preloadedTrackIdRef.current = null;
     preloadedEntryRef.current = null;
+    if (preloadRef.current && (reusablePreload || preloadRef.current.getAttribute('src'))) {
+      preloadRef.current.removeAttribute('src');
+      preloadRef.current.load();
+    }
 
     const sessionId = `nocta-music-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     playSessionIdRef.current = sessionId;
@@ -527,6 +573,26 @@ export const MusicAudioController: React.FC = () => {
       }
     }
 
+    // 绑定 Web MediaSession 控制句柄（防止视频播放器卸载清空后系统媒体键失效）
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.setActionHandler('play', () => {
+          useMusicPlayerStore.getState().play();
+        });
+        navigator.mediaSession.setActionHandler('pause', () => {
+          useMusicPlayerStore.getState().pause();
+        });
+        navigator.mediaSession.setActionHandler('nexttrack', () => {
+          useMusicPlayerStore.getState().playNext(false);
+        });
+        navigator.mediaSession.setActionHandler('previoustrack', () => {
+          useMusicPlayerStore.getState().playPrev();
+        });
+      } catch {
+        // ignore unsupported action handlers
+      }
+    }
+
     if (isTauri) {
       mediaSessionCommands
         .syncMetadata({
@@ -536,6 +602,19 @@ export const MusicAudioController: React.FC = () => {
         })
         .catch(() => {});
     }
+
+    return () => {
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.setActionHandler('play', null);
+          navigator.mediaSession.setActionHandler('pause', null);
+          navigator.mediaSession.setActionHandler('nexttrack', null);
+          navigator.mediaSession.setActionHandler('previoustrack', null);
+        } catch {
+          // ignore
+        }
+      }
+    };
   }, [isTauri, isVideoPlayerRoute, currentTrack?.Id, currentTrack?.Name, duration]);
 
   useEffect(() => {

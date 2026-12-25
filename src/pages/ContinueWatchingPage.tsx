@@ -43,6 +43,11 @@ import {
   mergeServerPlaybackHistory,
 } from '../utils/continueWatchingUtils';
 import { fetchAndPreparePlaybackSession } from '../player/playbackSessionService';
+import {
+  MEDIA_USER_DATA_CHANGED_EVENT,
+  openMediaContextMenu,
+  type MediaUserDataChangedDetail,
+} from '../components/common/MediaContextMenu';
 import { buildServerScopedKey, detailPageCache } from '../services/pageCache';
 import { ContinueWatchingSkeleton } from '../components/common/Skeletons';
 import { InfoHint } from '../components/common/InfoHint';
@@ -727,11 +732,55 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
       setPlaybackContext(session);
       navigate(`/player/${item.Id}`);
     } catch (err: any) {
-      alert(`无法起播: ${err?.message || '请检查服务器连接状态'}`);
+      window.dispatchEvent(
+        new CustomEvent('nocta:toast', {
+          detail: {
+            message: `无法起播: ${err?.message || '请检查服务器连接状态'}`,
+            type: 'error',
+          },
+        })
+      );
     } finally {
       setPlayingItemKey(null);
     }
   };
+
+  // 响应全局右键菜单（标记已看/取消收藏/移除继续观看）原地更新列表状态
+  useEffect(() => {
+    const onUserDataChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<MediaUserDataChangedDetail>).detail;
+      if (!detail) return;
+      const matches = (it: EmbyItem) => {
+        const srvId = it.ServerId || currentServer?.id;
+        if (detail.serverId && srvId && detail.serverId !== srvId) return false;
+        return (
+          it.Id === detail.itemId ||
+          (detail.secondaryItemId && it.Id === detail.secondaryItemId) ||
+          (it.SeriesId && it.SeriesId === detail.itemId)
+        );
+      };
+
+      setItems((prev) =>
+        prev.map((it) =>
+          matches(it)
+            ? { ...it, UserData: { ...(it.UserData || {}), ...detail.patch } }
+            : it
+        )
+      );
+      setFavoriteItems((prev) => {
+        if (detail.patch.IsFavorite === false) {
+          return prev.filter((it) => !matches(it));
+        }
+        return prev.map((it) =>
+          matches(it)
+            ? { ...it, UserData: { ...(it.UserData || {}), ...detail.patch } }
+            : it
+        );
+      });
+    };
+    window.addEventListener(MEDIA_USER_DATA_CHANGED_EVENT, onUserDataChanged);
+    return () => window.removeEventListener(MEDIA_USER_DATA_CHANGED_EVENT, onUserDataChanged);
+  }, [currentServer?.id]);
 
   const handleRemoveFavorite = async (item: EmbyItem) => {
     const key = `${item.ServerId || ''}_${item.Id}`;
@@ -779,7 +828,14 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
       }
     } catch (err: any) {
       setFavoriteItems(prevItems);
-      alert(`取消收藏失败: ${err?.message || '请检查服务器连接状态'}`);
+      window.dispatchEvent(
+        new CustomEvent('nocta:toast', {
+          detail: {
+            message: `取消收藏失败: ${err?.message || '请检查服务器连接状态'}`,
+            type: 'error',
+          },
+        })
+      );
     } finally {
       setRemovingFavKey(null);
     }
@@ -1167,6 +1223,13 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
               return (
                 <div
                   key={itemKey}
+                  onContextMenu={(e) =>
+                    openMediaContextMenu(e, {
+                      kind: 'video',
+                      item,
+                      onQuickPlay: handlePlayItem,
+                    })
+                  }
                   className="cv-auto-card group rounded-2xl bg-[#131826]/80 hover:bg-[#171d2e] border border-white/[0.08] hover:border-[#38BDF8]/40 p-3.5 transition-all duration-200 flex flex-col md:flex-row items-stretch md:items-center gap-4 shadow-md shadow-black/25"
                 >
                   {/* 1. 左侧 16:9 剧照 */}
@@ -1441,6 +1504,13 @@ export const ContinueWatchingPage: React.FC<{ isActive?: boolean }> = React.memo
             return (
               <div
                 key={itemKey}
+                onContextMenu={(e) =>
+                  openMediaContextMenu(e, {
+                    kind: 'video',
+                    item,
+                    onQuickPlay: isSeries ? undefined : handlePlayItem,
+                  })
+                }
                 className="cv-auto-card group rounded-2xl bg-[#131826]/80 hover:bg-[#171d2e] border border-white/[0.08] hover:border-[#38BDF8]/40 p-3.5 transition-all duration-200 flex flex-col md:flex-row items-stretch md:items-center gap-4 shadow-md shadow-black/25"
               >
                 {/* 1. 左侧 16:9 剧照 */}

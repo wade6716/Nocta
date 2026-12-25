@@ -269,15 +269,52 @@ function truncatePeakText(raw: string, maxChars = 18): string {
  * 一次遍历计算：
  * 1. 归一化 0~1 高能弹幕密度曲线（3 点移动平均平滑）
  * 2. 每个分桶的 Top 1 高频弹幕热词（供进度条悬停显示「🔥 高能 · "弹幕热词" ×N」）
+ * 支持传入与渲染一致的屏蔽词与禁用来筛选条件，杜绝已屏蔽剧透词/已关来源平台渗入热词气泡。
  */
 export function computeDanmakuHeatmapAndPeaks(
   rawComments: RawDanmuComment[],
   durationSeconds: number,
-  bucketCount = 100
+  bucketCount = 100,
+  filterOptions?: Pick<
+    DanmakuTransformOptions,
+    'blockedWords' | 'disabledSources' | 'blockScroll' | 'blockTop' | 'blockBottom' | 'blockColor' | 'colorMode'
+  >
 ): { heatmap: number[]; peakPhrases: Array<DanmakuPeakPhrase | null> } {
   if (!durationSeconds || durationSeconds <= 0 || rawComments.length === 0 || bucketCount <= 0) {
     return { heatmap: [], peakPhrases: [] };
   }
+
+  let disabledSourceSet: Set<string> | null = null;
+  if (filterOptions?.disabledSources && filterOptions.disabledSources.length > 0) {
+    disabledSourceSet = new Set<string>();
+    for (const s of filterOptions.disabledSources) {
+      const norm = normalizeDanmuPlatform(s);
+      if (norm) disabledSourceSet.add(norm);
+    }
+    if (disabledSourceSet.size === 0) disabledSourceSet = null;
+  }
+
+  const blockedStrings: string[] = [];
+  const blockedRegexes: RegExp[] = [];
+  if (filterOptions?.blockedWords && filterOptions.blockedWords.length > 0) {
+    for (const rule of filterOptions.blockedWords) {
+      if (typeof rule === 'string') {
+        if (rule.length > 0) blockedStrings.push(rule);
+      } else if (rule instanceof RegExp) {
+        blockedRegexes.push(rule);
+      }
+    }
+  }
+  const hasBlockedRules = blockedStrings.length > 0 || blockedRegexes.length > 0;
+  const effectiveColorMode =
+    filterOptions?.colorMode ?? (filterOptions?.blockColor ? 'blocked' : 'vibrant');
+  const needsAttrParse = Boolean(
+    disabledSourceSet ||
+      filterOptions?.blockScroll ||
+      filterOptions?.blockTop ||
+      filterOptions?.blockBottom ||
+      effectiveColorMode === 'blocked'
+  );
 
   const buckets = new Array<number>(bucketCount).fill(0);
   const bucketPhraseCounts: Array<Map<string, { display: string; count: number }>> = Array.from(
@@ -288,8 +325,45 @@ export function computeDanmakuHeatmapAndPeaks(
   for (let i = 0; i < rawComments.length; i++) {
     const item = rawComments[i];
     if (!item.p) continue;
-    const c1 = item.p.indexOf(',');
-    const t = parseFloat(c1 < 0 ? item.p : item.p.slice(0, c1));
+    const msg = item.m || '';
+
+    if (hasBlockedRules && msg) {
+      let blocked = false;
+      for (let j = 0; j < blockedStrings.length; j++) {
+        if (msg.includes(blockedStrings[j])) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked && blockedRegexes.length > 0) {
+        for (let j = 0; j < blockedRegexes.length; j++) {
+          if (blockedRegexes[j].test(msg)) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (blocked) continue;
+    }
+
+    let t: number;
+    if (needsAttrParse) {
+      const { time, rawType, decimalColor, sourceTag } = parseDanmuCommentAttr(item.p);
+      if (disabledSourceSet && sourceTag && disabledSourceSet.has(sourceTag)) {
+        continue;
+      }
+      const mode: FormattedDanmakuItem['mode'] =
+        rawType === 4 ? 'bottom' : rawType === 5 ? 'top' : 'rtl';
+      if (mode === 'rtl' && filterOptions?.blockScroll) continue;
+      if (mode === 'top' && filterOptions?.blockTop) continue;
+      if (mode === 'bottom' && filterOptions?.blockBottom) continue;
+      if (effectiveColorMode === 'blocked' && decimalColor !== 16777215) continue;
+      t = time;
+    } else {
+      const c1 = item.p.indexOf(',');
+      t = parseFloat(c1 < 0 ? item.p : item.p.slice(0, c1));
+    }
+
     if (!Number.isFinite(t) || t < 0) continue;
     const idx = Math.min(
       bucketCount - 1,
@@ -297,15 +371,15 @@ export function computeDanmakuHeatmapAndPeaks(
     );
     buckets[idx] += 1;
 
-    if (item.m) {
-      const norm = normalizePhraseForPeak(item.m);
+    if (msg) {
+      const norm = normalizePhraseForPeak(msg);
       if (norm.length >= 2 && norm.length <= 36) {
         const map = bucketPhraseCounts[idx];
         const prev = map.get(norm);
         if (prev) {
           prev.count += 1;
         } else if (map.size < 120) {
-          map.set(norm, { display: item.m.trim(), count: 1 });
+          map.set(norm, { display: msg.trim(), count: 1 });
         }
       }
     }

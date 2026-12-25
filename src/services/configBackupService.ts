@@ -9,6 +9,7 @@ import { usePlaybackSyncStore } from '../stores/usePlaybackSyncStore';
 import { isTauriEnvironment } from '../api/http';
 import { systemCommands } from '../bridge/tauriCommands';
 import { encryptData, decryptData } from '../utils/crypto';
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import {
   getMapEntryTimestampsSnapshot,
   getSectionTimestampsSnapshot,
@@ -20,13 +21,16 @@ import {
 import {
   mergeConfigData,
   mergeConfigDataWithReport,
+  scrubDanmuBaseUrlToken,
+  scrubProxyServerUrlCredentials,
   type MergeConfigContext,
   type MergeConfigReport,
+  type MergeDiffSummary,
   type NoctaConfigData,
 } from './configMerge';
 
 export { mergeConfigData, mergeConfigDataWithReport };
-export type { NoctaConfigData, MergeConfigContext, MergeConfigReport };
+export type { NoctaConfigData, MergeConfigContext, MergeConfigReport, MergeDiffSummary };
 
 export interface NoctaBackupPayload {
   version: 1;
@@ -59,10 +63,10 @@ const CLIENT_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ 
 
 function getOrCreateDeviceId(): string {
   try {
-    let id = localStorage.getItem('nocta_device_id');
+    let id = readStorageRaw('nocta_device_id');
     if (!id) {
       id = crypto.randomUUID();
-      localStorage.setItem('nocta_device_id', id);
+      writeStorageRaw('nocta_device_id', id);
     }
     return id;
   } catch {
@@ -80,18 +84,69 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
 
   const includeSecrets = options?.includeSecrets ?? true;
 
-  // 处理服务器脱敏
+  // 处理服务器脱敏（含单服代理密码与内嵌凭据）
   const servers = authState.servers.map((s) => {
     if (includeSecrets) return { ...s };
     return {
       ...s,
       password: '',
       accessToken: '',
+      ...(s.proxyConfig
+        ? {
+            proxyConfig: {
+              ...s.proxyConfig,
+              ...(s.proxyConfig.password ? { password: '' } : {}),
+              ...(s.proxyConfig.serverUrl
+                ? { serverUrl: scrubProxyServerUrlCredentials(s.proxyConfig.serverUrl) }
+                : {}),
+            },
+          }
+        : {}),
     };
   });
 
-  // 处理弹幕节点脱敏 (按规则 Token 在 baseUrl 路径中，若脱敏可选择保留或清空)
-  const danmuServers = danmuState.servers.map((s) => ({ ...s }));
+  // 处理全局代理脱敏
+  const globalProxyConfig = includeSecrets
+    ? { ...authState.globalProxyConfig }
+    : {
+        ...authState.globalProxyConfig,
+        ...(authState.globalProxyConfig.password ? { password: '' } : {}),
+        ...(authState.globalProxyConfig.serverUrl
+          ? { serverUrl: scrubProxyServerUrlCredentials(authState.globalProxyConfig.serverUrl) }
+          : {}),
+      };
+
+  // 处理弹幕节点脱敏（清空历史 token 字段，并遮蔽 baseUrl 路径中的令牌段）
+  const danmuServers = danmuState.servers.map((s) => {
+    if (includeSecrets) return { ...s };
+    return {
+      ...s,
+      baseUrl: scrubDanmuBaseUrlToken(s.baseUrl),
+      ...(s.token !== undefined ? { token: '' } : {}),
+    };
+  });
+
+  // 处理弹幕绑定记录中的节点 URL 路径令牌脱敏
+  const danmakuBindings = includeSecrets
+    ? { ...playerState.danmakuBindings }
+    : Object.fromEntries(
+        Object.entries(playerState.danmakuBindings || {}).map(([k, v]) => [
+          k,
+          v?.danmuServerBaseUrl
+            ? { ...v, danmuServerBaseUrl: scrubDanmuBaseUrlToken(v.danmuServerBaseUrl) }
+            : { ...v },
+        ])
+      );
+  const seriesDanmakuBindings = includeSecrets
+    ? { ...playerState.seriesDanmakuBindings }
+    : Object.fromEntries(
+        Object.entries(playerState.seriesDanmakuBindings || {}).map(([k, v]) => [
+          k,
+          v?.danmuServerBaseUrl
+            ? { ...v, danmuServerBaseUrl: scrubDanmuBaseUrlToken(v.danmuServerBaseUrl) }
+            : { ...v },
+        ])
+      );
 
   const embyHostsState = useEmbyHostsStore.getState();
   const playbackSyncState = usePlaybackSyncStore.getState();
@@ -113,12 +168,14 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
     danmuServers,
     activeDanmuServerId: danmuState.activeServerId,
     danmakuSettings: { ...playerState.danmakuSettings },
-    globalProxyConfig: { ...authState.globalProxyConfig },
+    globalProxyConfig,
     streamSpeedTestConfig: { ...authState.streamSpeedTestConfig },
     engineType: playerState.engineType,
     videoLayouts: { ...playerState.videoLayouts },
     itemOffsets: { ...playerState.itemOffsets },
-    danmakuBindings: { ...playerState.danmakuBindings },
+    seriesOffsets: { ...playerState.seriesOffsets },
+    danmakuBindings,
+    seriesDanmakuBindings,
     skipSegments: { ...playerState.skipSegments },
     skipSettings: { ...playerState.skipSettings },
     playerPreferences: { ...playerState.playerPreferences },
@@ -292,7 +349,9 @@ function applyResolvedSnapshotToStores(
       {
         danmakuSettings: resolved.danmakuSettings,
         itemOffsets: resolved.itemOffsets,
+        seriesOffsets: resolved.seriesOffsets,
         danmakuBindings: resolved.danmakuBindings,
+        seriesDanmakuBindings: resolved.seriesDanmakuBindings,
         videoLayouts: resolved.videoLayouts,
         skipSegments: resolved.skipSegments,
         skipSettings: resolved.skipSettings,

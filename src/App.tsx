@@ -2,12 +2,17 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { Routes, Route, useLocation, useNavigate } from 'react-router-dom';
 import { TitleBar } from './components/layout/TitleBar';
 import { Sidebar } from './components/layout/Sidebar';
-import { HomePage } from './pages/HomePage';
 import { MusicAudioController } from './music/MusicAudioController';
 import { MusicPlayerDock } from './components/music/MusicPlayerDock';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { UpdateBannerModal } from './components/common/UpdateBannerModal';
 import { MediaContextMenuHost } from './components/common/MediaContextMenu';
+import { readStorageRaw, writeStorageRaw } from './utils/storageAdapter';
+import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+
+const HomePage = React.lazy(() =>
+  import('./pages/HomePage').then((m) => ({ default: m.HomePage }))
+);
 
 const ContinueWatchingPage = React.lazy(() =>
   import('./pages/ContinueWatchingPage').then((m) => ({ default: m.ContinueWatchingPage }))
@@ -77,23 +82,121 @@ import { type EmbyHostCategory } from './services/embyHostCollector';
 import { listen } from '@tauri-apps/api/event';
 import { systemCommands, windowCommands } from './bridge/tauriCommands';
 
+interface AppToastItem {
+  id: number;
+  message: string;
+  type: 'info' | 'success' | 'warning' | 'error';
+}
+
+const GlobalToastHost: React.FC = React.memo(() => {
+  const [toasts, setToasts] = useState<AppToastItem[]>([]);
+  const nextIdRef = useRef(1);
+
+  useEffect(() => {
+    const timers = new Map<number, number>();
+    const onToast = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          message?: string;
+          type?: 'info' | 'success' | 'warning' | 'error';
+          durationMs?: number;
+        }>
+      ).detail;
+      const message = detail?.message?.trim();
+      if (!message) return;
+      const type = detail?.type || 'info';
+      const durationMs = Math.max(1800, Math.min(8000, detail?.durationMs ?? 3600));
+      const id = nextIdRef.current++;
+      setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
+      const timer = window.setTimeout(() => {
+        timers.delete(id);
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, durationMs);
+      timers.set(id, timer);
+    };
+
+    window.addEventListener('nocta:toast', onToast);
+    return () => {
+      window.removeEventListener('nocta:toast', onToast);
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
+
+  if (toasts.length === 0) return null;
+
+  return (
+    <div
+      aria-live="polite"
+      className="fixed top-16 right-5 z-[90] flex flex-col items-end gap-2 max-w-sm pointer-events-none"
+    >
+      {toasts.map((toast) => {
+        const icon =
+          toast.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-500 dark:text-emerald-400 shrink-0 mt-0.5" />
+          ) : toast.type === 'error' ? (
+            <AlertCircle className="w-4 h-4 text-red-500 dark:text-red-400 shrink-0 mt-0.5" />
+          ) : toast.type === 'warning' ? (
+            <AlertCircle className="w-4 h-4 text-amber-500 dark:text-amber-400 shrink-0 mt-0.5" />
+          ) : (
+            <Info className="w-4 h-4 text-primary shrink-0 mt-0.5" />
+          );
+        return (
+          <div
+            key={toast.id}
+            role="status"
+            className="pointer-events-auto glass-surface rounded-xl px-3.5 py-2.5 flex items-start gap-2.5 shadow-lg border border-black/[0.08] dark:border-white/[0.12] text-xs text-[#1D1D1F] dark:text-[#F5F5F7] animate-in fade-in slide-in-from-right-4 duration-150"
+          >
+            {icon}
+            <span className="leading-relaxed whitespace-pre-line break-words flex-1">
+              {toast.message}
+            </span>
+            <button
+              type="button"
+              onClick={() => setToasts((prev) => prev.filter((item) => item.id !== toast.id))}
+              className="p-0.5 rounded hover:bg-black/[0.06] dark:hover:bg-white/10 text-[#86868B] dark:text-white/50 hover:text-[#1D1D1F] dark:hover:text-white transition cursor-pointer shrink-0"
+              aria-label="关闭通知"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
 const KeepAliveTabPane: React.FC<{
   id?: string;
   active: boolean;
+  cacheVersion?: number;
   className?: string;
   onScrollTopChange?: (scrollTop: number) => void;
   children: React.ReactNode;
-}> = React.memo(({ id, active, className = '', onScrollTopChange, children }) => {
+}> = React.memo(({ id, active, cacheVersion = 0, className = '', onScrollTopChange, children }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef(0);
+  const prevCacheVersionRef = useRef(cacheVersion);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (prevCacheVersionRef.current !== cacheVersion) {
+      prevCacheVersionRef.current = cacheVersion;
+      savedScrollTopRef.current = 0;
+      if (el) {
+        el.scrollTop = 0;
+      }
+      if (active) {
+        onScrollTopChange?.(0);
+      }
+    }
+  }, [cacheVersion, active, onScrollTopChange]);
 
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     if (active) {
-      if (savedScrollTopRef.current > 0) {
-        el.scrollTop = savedScrollTopRef.current;
-      }
+      el.scrollTop = savedScrollTopRef.current;
       onScrollTopChange?.(el.scrollTop);
     }
   }, [active, onScrollTopChange]);
@@ -126,6 +229,7 @@ export const App: React.FC = () => {
   const isNowPlayingOpen = useMusicPlayerStore((s) => s.isNowPlayingOpen);
   const isQueueOpen = useMusicPlayerStore((s) => s.isQueueOpen);
   const activeSpace = useMusicPlayerStore((s) => s.activeSpace);
+  const cacheVersion = useMediaStore((s) => s.cacheVersion);
   const resolvedTheme = useThemeStore((s) => s.resolvedTheme);
   const nativeGlass = useThemeStore((s) => s.nativeGlass);
 
@@ -142,21 +246,13 @@ export const App: React.FC = () => {
   }, []);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('nocta_sidebar_collapsed') === '1';
-    } catch {
-      return false;
-    }
+    return readStorageRaw('nocta_sidebar_collapsed') === '1';
   });
 
   const handleToggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem('nocta_sidebar_collapsed', next ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
+      writeStorageRaw('nocta_sidebar_collapsed', next ? '1' : '0');
       return next;
     });
   }, []);
@@ -232,19 +328,39 @@ export const App: React.FC = () => {
         target instanceof HTMLSelectElement ||
         Boolean(target?.isContentEditable);
       if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditing) {
+        if (
+          commandPaletteOpen ||
+          isNowPlayingOpen ||
+          isQueueOpen ||
+          Boolean(document.querySelector('[role="dialog"], [aria-modal="true"]'))
+        ) {
+          return;
+        }
         e.preventDefault();
         navigate(inMusic ? '/music/search' : '/search');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isPlayerPage, isLoginPage, serversCount, location.pathname, activeSpace, navigate]);
+  }, [
+    isPlayerPage,
+    isLoginPage,
+    serversCount,
+    location.pathname,
+    activeSpace,
+    navigate,
+    commandPaletteOpen,
+    isNowPlayingOpen,
+    isQueueOpen,
+  ]);
 
   // 在 Tauri 桌面环境中统一接管外部 http/https 链接，避免 macOS WKWebView 静默忽略 target="_blank"
   useEffect(() => {
     if (!isTauriEnvironment()) return;
     const handleExternalLinkClick = (e: MouseEvent) => {
-      if (e.defaultPrevented || e.button !== 0) return;
+      if (e.defaultPrevented) return;
+      if (e.type === 'click' && e.button !== 0) return;
+      if (e.type === 'auxclick' && e.button !== 1) return;
       const target = e.target as HTMLElement | null;
       const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
       if (!anchor) return;
@@ -253,7 +369,12 @@ export const App: React.FC = () => {
       const isBlank = anchor.target === '_blank';
       if (!isBlank && anchor.origin === window.location.origin) return;
       const sel = window.getSelection();
-      if (sel && !sel.isCollapsed && sel.anchorNode && anchor.contains(sel.anchorNode)) {
+      if (
+        sel &&
+        !sel.isCollapsed &&
+        ((sel.anchorNode && anchor.contains(sel.anchorNode)) ||
+          (sel.focusNode && anchor.contains(sel.focusNode)))
+      ) {
         return;
       }
       e.preventDefault();
@@ -262,7 +383,11 @@ export const App: React.FC = () => {
       });
     };
     document.addEventListener('click', handleExternalLinkClick);
-    return () => document.removeEventListener('click', handleExternalLinkClick);
+    document.addEventListener('auxclick', handleExternalLinkClick);
+    return () => {
+      document.removeEventListener('click', handleExternalLinkClick);
+      document.removeEventListener('auxclick', handleExternalLinkClick);
+    };
   }, []);
 
   // 离开播放页后标记播放进度脏状态，供首页与继续观看静默刷新最新进度
@@ -522,15 +647,19 @@ export const App: React.FC = () => {
                     <KeepAliveTabPane
                       id="home-scroll-container"
                       active={isHomeTab}
+                      cacheVersion={cacheVersion}
                       onScrollTopChange={handleHomeScrollTopChange}
                     >
-                      <HomePage isActive={isHomeTab} />
+                      <React.Suspense fallback={null}>
+                        <HomePage isActive={isHomeTab} />
+                      </React.Suspense>
                     </KeepAliveTabPane>
                   )}
                   {visitedTabs.continue && (
                     <KeepAliveTabPane
                       id="continue-scroll-container"
                       active={isContinueTab}
+                      cacheVersion={cacheVersion}
                       className="pt-12"
                     >
                       <React.Suspense fallback={null}>
@@ -542,6 +671,7 @@ export const App: React.FC = () => {
                     <KeepAliveTabPane
                       id="search-scroll-container"
                       active={isSearchTab}
+                      cacheVersion={cacheVersion}
                       className="pt-12"
                     >
                       <React.Suspense fallback={null}>
@@ -553,6 +683,7 @@ export const App: React.FC = () => {
                     <KeepAliveTabPane
                       id="music-home-scroll-container"
                       active={isMusicHomeTab}
+                      cacheVersion={cacheVersion}
                       className="pt-12"
                     >
                       <React.Suspense fallback={null}>
@@ -655,6 +786,9 @@ export const App: React.FC = () => {
 
         {/* 桌面端自动更新无打扰浮窗与详情弹窗 */}
         <UpdateBannerModal />
+
+        {/* 全局非阻塞玻璃通知 */}
+        {!isPlayerPage && <GlobalToastHost />}
       </div>
     </ErrorBoundary>
   );

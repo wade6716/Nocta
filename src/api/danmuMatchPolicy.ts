@@ -428,8 +428,9 @@ export function parseDanmuCommentAttr(p: string): ParsedDanmuCommentAttr {
     part2IsInt && p2Num >= 0 && p2Num <= 16777215 ? p2Num : 16777215;
 
   let sourceTag: string | undefined;
-  if (part3.startsWith('[') && part3.endsWith(']') && part3.length > 2) {
-    sourceTag = normalizeDanmuPlatform(part3.slice(1, -1));
+  const bracketMatch = part3.match(/^\[([^\]]+)\]/);
+  if (bracketMatch && bracketMatch[1]) {
+    sourceTag = normalizeDanmuPlatform(bracketMatch[1]);
   }
 
   return { time, rawType, decimalColor, sourceTag };
@@ -773,12 +774,28 @@ export function rankMatchingEpisodes<T extends DanmuPolicyEpisode>(
         .map((item) => item.ep);
     }
 
-    // 若服务端返回结构化 episodeType，避免按数组下标误选中预告/花絮
+    // 若服务端返回结构化 episodeType，避免按数组下标误选中预告/花絮；
+    // 且仅对无明确集号或连续分割放送偏移（如 Cour-2 13..24）允许按位回退，防止缺集时错位命中下一集
     const mainOnly = !itemIsExtra
       ? episodes.filter((ep) => !ep.episodeType || ep.episodeType === 'main')
       : episodes;
-    const byIndex = mainOnly[opts.episodeNumber - 1] || episodes[opts.episodeNumber - 1];
-    return byIndex ? [byIndex] : [];
+    const pool = mainOnly.length > 0 ? mainOnly : episodes;
+    const parsedPool = pool.map((ep, idx) => ({ ep, meta: parseFn(ep, idx) }));
+    const byIndexEntry = parsedPool[opts.episodeNumber - 1];
+    if (!byIndexEntry) return [];
+    const candidateNum = byIndexEntry.meta.episodeNumber;
+    if (candidateNum === undefined) {
+      return [byIndexEntry.ep];
+    }
+    const firstNum = parsedPool[0]?.meta.episodeNumber;
+    if (
+      typeof firstNum === 'number' &&
+      firstNum > 1 &&
+      candidateNum === firstNum + opts.episodeNumber - 1
+    ) {
+      return [byIndexEntry.ep];
+    }
+    return [];
   }
 
   return episodes.slice(0, limit);

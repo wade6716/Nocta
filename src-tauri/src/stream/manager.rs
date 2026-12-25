@@ -31,6 +31,7 @@ pub(super) struct SessionRuntime {
     skipped_intro: bool,
     pub(super) content_type: String,
     memory_released: bool,
+    non_range_full_file: bool,
     pub(super) extents: ExtentStore,
 }
 
@@ -49,6 +50,7 @@ impl SessionRuntime {
             skipped_intro,
             content_type: "video/x-matroska".to_string(),
             memory_released: false,
+            non_range_full_file: false,
             extents: ExtentStore::default(),
         }
     }
@@ -144,6 +146,9 @@ impl PreloadSession {
     pub(super) fn release_memory(&self) {
         self.cancel_download();
         if let Ok(mut rt) = self.runtime.write() {
+            if rt.non_range_full_file && rt.status == "active" {
+                return;
+            }
             rt.extents.clear_and_shrink();
             rt.memory_released = true;
             if rt.status == "active" || rt.status == "ready" || rt.status == "downloading" {
@@ -224,13 +229,16 @@ pub(super) struct RelaySession {
     pub(super) transfer: StreamTransferTracker,
 }
 
+const MAX_VIDEO_RELAY_SLOTS: usize = 3;
 const MAX_AUDIO_RELAY_SLOTS: usize = 6;
+
+static RELAY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(super) struct ManagerInner {
     pending: Option<Arc<PreloadSession>>,
     active: Option<Arc<PreloadSession>>,
-    relay: Option<Arc<RelaySession>>,
+    relays: VecDeque<Arc<RelaySession>>,
     audio_relays: VecDeque<Arc<RelaySession>>,
     pub(super) server_port: Option<u16>,
 }
@@ -250,9 +258,10 @@ pub(super) fn manager() -> &'static PreloadManager {
 pub(super) fn find_relay_by_token(token: &str) -> Option<Arc<RelaySession>> {
     let guard = manager().inner.read().ok()?;
     guard
-        .relay
-        .as_ref()
-        .filter(|r| r.token == token)
+        .relays
+        .iter()
+        .rev()
+        .find(|r| r.token == token)
         .cloned()
 }
 
@@ -326,7 +335,8 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
         .unwrap_or_else(|| "video/x-matroska".to_string());
 
     if status == reqwest::StatusCode::OK {
-        // 上游不支持 Range
+        // 上游不支持 Range：仅当完整文件已知大小且完全落入内存预算内时才允许预加载，
+        // 避免播放到预算边界或释放缓存后无法向非 Range 上游续拉而中途断流。
         if session.start_seconds > 5.0 {
             if let Ok(mut rt) = session.runtime.write() {
                 rt.status = "error".to_string();
@@ -347,28 +357,39 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
             .target_bytes
             .max(16 * 1024 * 1024)
             .min(session.max_memory_bytes);
+        if total_size == 0 || total_size > budget {
+            if let Ok(mut rt) = session.runtime.write() {
+                rt.status = "error".to_string();
+                rt.error = Some(
+                    "媒体源不支持字节范围请求且无法完整缓存至内存预算内，已自动保留直连起播"
+                        .to_string(),
+                );
+            }
+            return;
+        }
         {
             if let Ok(mut rt) = session.runtime.write() {
                 rt.total_size = total_size;
-                rt.target_bytes = budget;
-                rt.target_body_bytes = budget;
-                rt.body_range = Some((0, budget));
+                rt.target_bytes = total_size;
+                rt.target_body_bytes = total_size;
+                rt.body_range = Some((0, total_size));
                 rt.bytes_per_sec = plan.bytes_per_sec;
                 rt.effective_duration_sec = plan.effective_duration_sec;
                 rt.capped_by_memory = plan.capped_by_memory;
                 rt.content_type = content_type;
+                rt.non_range_full_file = true;
                 rt.status = "downloading".to_string();
             }
         }
 
         let mut written = 0u64;
-        while written < budget {
+        while written < total_size {
             if session.cancelled.load(Ordering::Relaxed) {
                 return;
             }
             match probe_resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    let take = ((budget - written) as usize).min(chunk.len());
+                    let take = ((total_size - written) as usize).min(chunk.len());
                     if take > 0 {
                         if let Ok(mut rt) = session.runtime.write() {
                             if session.cancelled.load(Ordering::Acquire) || rt.memory_released {
@@ -391,7 +412,13 @@ async fn run_preload_worker(session: Arc<PreloadSession>) {
         }
         if !session.cancelled.load(Ordering::Relaxed) {
             if let Ok(mut rt) = session.runtime.write() {
-                rt.status = "ready".to_string();
+                if written == total_size {
+                    rt.status = "ready".to_string();
+                } else {
+                    rt.extents.clear_and_shrink();
+                    rt.status = "error".to_string();
+                    rt.error = Some("非 Range 预加载未完整拉取文件，已取消预加载".to_string());
+                }
             }
         }
         return;
@@ -776,12 +803,14 @@ pub async fn cancel_next_episode_preload(token: Option<String>) -> Result<(), St
 
 #[tauri::command]
 pub async fn clear_all_preloads() -> Result<(), String> {
-    let (pending, active, _relay) = {
+    RELAY_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let (pending, active) = {
         let mut guard = manager()
             .inner
             .write()
             .map_err(|_| "PreloadManager 锁异常".to_string())?;
-        (guard.pending.take(), guard.active.take(), guard.relay.take())
+        guard.relays.clear();
+        (guard.pending.take(), guard.active.take())
     };
     if let Some(p) = pending {
         p.destroy_all();
@@ -794,6 +823,7 @@ pub async fn clear_all_preloads() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn start_stream_relay(request: StartRelayRequest) -> Result<StartedRelayDto, String> {
+    let my_gen = RELAY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let (user_agent, header_map) = parse_request_headers(request.headers);
     let client = build_no_redirect_http_client(request.proxy_url.as_deref(), &user_agent)?;
     let token = Uuid::new_v4().to_string();
@@ -821,6 +851,10 @@ pub async fn start_stream_relay(request: StartRelayRequest) -> Result<StartedRel
         None
     };
 
+    if RELAY_GENERATION.load(Ordering::SeqCst) != my_gen {
+        return Err("流中转会话已过期（已被更新的请求取代）".to_string());
+    }
+
     let sliced = slice.is_some();
     let slice_start_sec = slice.as_ref().map(|s| s.slice_start_sec);
 
@@ -839,7 +873,13 @@ pub async fn start_stream_relay(request: StartRelayRequest) -> Result<StartedRel
             .inner
             .write()
             .map_err(|_| "PreloadManager 锁异常".to_string())?;
-        guard.relay = Some(session);
+        if RELAY_GENERATION.load(Ordering::SeqCst) != my_gen {
+            return Err("流中转会话已过期（已被更新的请求取代）".to_string());
+        }
+        while guard.relays.len() >= MAX_VIDEO_RELAY_SLOTS {
+            guard.relays.pop_front();
+        }
+        guard.relays.push_back(session);
     }
 
     let port = ensure_proxy_server_started().await?;
@@ -874,19 +914,27 @@ pub async fn get_stream_transfer_stats(
 
 #[tauri::command]
 pub async fn stop_stream_relay(token: Option<String>) -> Result<(), String> {
+    if token.is_none() {
+        RELAY_GENERATION.fetch_add(1, Ordering::SeqCst);
+    }
     let mut guard = manager()
         .inner
         .write()
         .map_err(|_| "PreloadManager 锁异常".to_string())?;
-    let should_clear = match (&guard.relay, &token) {
-        (Some(cur), Some(target)) => &cur.token == target,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
-    if should_clear {
-        guard.relay = None;
+    match token {
+        Some(ref target) => {
+            guard.relays.retain(|r| &r.token != target);
+        }
+        None => {
+            guard.relays.clear();
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn current_relay_generation() -> u64 {
+    RELAY_GENERATION.load(Ordering::SeqCst)
 }
 
 #[tauri::command]

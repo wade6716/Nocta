@@ -2,7 +2,7 @@
 
 import { AwsClient } from 'aws4fetch';
 import { formatHttpErrorMessage, getGlobalProxyConfig, httpClient } from '../http';
-import { SyncDriverTestResult } from './webdav';
+import { SyncDriverTestResult, SyncRemoteFileNotFoundError } from './webdav';
 
 export interface S3Config {
   endpoint: string; // 如 "https://s3.us-east-1.amazonaws.com" 或 "https://<account>.r2.cloudflarestorage.com"
@@ -28,12 +28,25 @@ export class S3SyncDriver {
   }
 
   private getTargetUrl(fileName?: string): string {
-    let endpoint = (this.config.endpoint || '').trim().replace(/\/+$/, '');
-    if (!endpoint.startsWith('http://') && !endpoint.startsWith('https://')) {
-      endpoint = `https://${endpoint}`;
+    const rawEndpoint = (this.config.endpoint || '').trim().replace(/\/+$/, '');
+    if (!rawEndpoint) {
+      throw new Error('请填写 S3 服务端点 (Endpoint)');
+    }
+    const bucket = (this.config.bucket || '').trim();
+    if (!bucket) {
+      throw new Error('请填写 S3 存储桶名称 (Bucket)');
     }
 
-    const bucket = (this.config.bucket || '').trim();
+    const endpointWithScheme = /^https?:\/\//i.test(rawEndpoint)
+      ? rawEndpoint
+      : `https://${rawEndpoint}`;
+    let parsed: URL;
+    try {
+      parsed = new URL(endpointWithScheme);
+    } catch {
+      throw new Error('S3 服务端点地址格式无效');
+    }
+
     let prefix = (this.config.prefix || '').trim().replace(/^\/+/, '');
     if (prefix && !prefix.endsWith('/')) {
       prefix = `${prefix}/`;
@@ -41,10 +54,18 @@ export class S3SyncDriver {
 
     const file = (fileName || this.config.fileName || 'nocta-sync.json').trim().replace(/^\/+/, '');
     const key = `${prefix}${file}`;
+    const basePath = parsed.pathname.replace(/\/+$/, '');
+    const bucketPrefix = `${bucket.toLowerCase()}.`;
+    const hostAlreadyHasBucket = parsed.hostname.toLowerCase().startsWith(bucketPrefix);
 
-    // 默认使用 Path-Style (https://endpoint/bucket/key)
-    // 兼容 MinIO、Cloudflare R2、自建 S3、阿里云 OSS、腾讯云 COS
-    return `${endpoint}/${bucket}/${key}`;
+    // 虚拟主机模式（forcePathStyle === false，阿里云 OSS / 腾讯云 COS 必选）：若用户已填含桶域名则避免重复拼接桶名
+    if (this.config.forcePathStyle === false) {
+      const targetHost = hostAlreadyHasBucket ? parsed.host : `${bucket}.${parsed.host}`;
+      return `${parsed.protocol}//${targetHost}${basePath}/${key}`;
+    }
+
+    // 默认 Path-Style (https://endpoint/bucket/key)，兼容 MinIO / R2 / 自建 S3（即使 bucket 名与子域首段同名也必须拼接 /{bucket}）
+    return `${parsed.origin}${basePath}/${encodeURIComponent(bucket)}/${key}`;
   }
 
   private async fetchSigned(
@@ -80,7 +101,11 @@ export class S3SyncDriver {
       const target = this.getTargetUrl(fileName);
       const res = await this.fetchSigned(target, {
         method: 'GET',
-        headers: { Accept: 'application/json, */*' },
+        headers: {
+          Accept: 'application/json, */*',
+          'Cache-Control': 'no-cache, no-store',
+          Pragma: 'no-cache',
+        },
       });
 
       const latency = Math.round(performance.now() - start);
@@ -90,6 +115,15 @@ export class S3SyncDriver {
       }
 
       if (res.status === 404) {
+        const bodyText = await res.text().catch(() => '');
+        if (/<Code>\s*NoSuchBucket\s*<\/Code>/i.test(bodyText)) {
+          return {
+            ok: false,
+            fileExists: false,
+            latency,
+            error: 'S3 存储桶不存在 (NoSuchBucket)，请核对 Bucket 名称与 Endpoint',
+          };
+        }
         // 文件尚未创建，但 S3 桶与身份认证均校验通过
         return { ok: true, fileExists: false, latency };
       }
@@ -123,16 +157,28 @@ export class S3SyncDriver {
     const target = this.getTargetUrl(fileName);
     const res = await this.fetchSigned(target, {
       method: 'GET',
-      headers: { Accept: 'application/json, text/plain, */*' },
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        'Cache-Control': 'no-cache, no-store',
+        Pragma: 'no-cache',
+      },
     });
 
     if (res.status === 404) {
-      throw new Error('S3 远程配置文件尚未生成或不存在');
+      const bodyText = await res.text().catch(() => '');
+      if (/<Code>\s*NoSuchBucket\s*<\/Code>/i.test(bodyText)) {
+        throw new Error('S3 存储桶不存在 (NoSuchBucket)，请检查 Bucket 名称与 Endpoint');
+      }
+      throw new SyncRemoteFileNotFoundError('S3 远程配置文件尚未生成或不存在');
     }
     if (res.status === 403) {
       throw new Error('S3 权限不足或密钥错误 (HTTP 403)');
     }
     if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      if (/<Code>\s*NoSuchKey\s*<\/Code>/i.test(bodyText)) {
+        throw new SyncRemoteFileNotFoundError('S3 远程配置文件尚未生成或不存在');
+      }
       throw new Error(`S3 下载失败: HTTP ${res.status} ${res.statusText}`);
     }
 

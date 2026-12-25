@@ -185,7 +185,16 @@ pub(super) fn apply_origin_safe_headers(
 ) -> reqwest::RequestBuilder {
     for (k, v) in base_headers.iter() {
         let lower = k.as_str().to_ascii_lowercase();
-        if !is_same_origin && (lower == "authorization" || lower.starts_with("x-emby-")) {
+        if !is_same_origin
+            && (lower == "authorization"
+                || lower.starts_with("x-emby-")
+                || lower.starts_with("x-mediabrowser-")
+                || lower == "cookie"
+                || lower == "x-api-key"
+                || lower == "x-auth-token"
+                || lower == "proxy-authorization"
+                || lower == "host")
+        {
             continue;
         }
         req = req.header(k, v);

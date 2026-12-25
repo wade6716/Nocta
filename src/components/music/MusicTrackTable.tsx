@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Play, Pause, Heart, ListPlus, Plus, Music } from 'lucide-react';
+import { Play, Pause, Heart, ListPlus, Plus } from 'lucide-react';
 import { EmbyItem } from '../../api/embyClient';
 import {
   formatMusicDuration,
@@ -11,11 +11,14 @@ import {
 } from '../../api/embyMusicClient';
 import { MusicServerContext, useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 import { MusicEqualizerBars } from './MusicEqualizerBars';
+import { MusicCoverImage } from './MusicCoverImage';
 import { useVirtualList } from '../../hooks/useVirtualWindow';
 import { openMediaContextMenu } from '../common/MediaContextMenu';
 
 interface MusicTrackTableProps {
   tracks: EmbyItem[];
+  allTracks?: EmbyItem[];
+  trackIndexOffset?: number;
   server: MusicServerContext;
   showCover?: boolean;
   showAlbumColumn?: boolean;
@@ -24,6 +27,8 @@ interface MusicTrackTableProps {
 
 export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
   tracks,
+  allTracks,
+  trackIndexOffset = 0,
   server,
   showCover = false,
   showAlbumColumn = false,
@@ -48,12 +53,14 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
     enabled: shouldVirtualize,
   });
 
+  const queueTracks = allTracks && allTracks.length > 0 ? allTracks : tracks;
+
   const handleTrackClick = (index: number, track: EmbyItem) => {
     if (currentTrackId === track.Id) {
       togglePlay();
       return;
     }
-    playTracks(tracks, index, server);
+    playTracks(queueTracks, trackIndexOffset + index, server);
   };
 
   const handleToggleFavorite = async (e: React.MouseEvent, track: EmbyItem) => {
@@ -123,8 +130,8 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
                     IsFavorite: isFav,
                   },
                 },
-                allTracks: tracks,
-                trackIndex: idx,
+                allTracks: queueTracks,
+                trackIndex: trackIndexOffset + idx,
                 server,
                 onFavoriteChanged: (itemId, nextFav) => {
                   setLocalFavorites((prev) => ({ ...prev, [itemId]: nextFav }));
@@ -134,7 +141,7 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
             }
             className={`group flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-150 cursor-pointer border ${
               isCurrent
-                ? 'bg-purple-500/12 border-purple-400/25 text-white'
+                ? 'bg-purple-500/[0.12] border-purple-400/25 text-white'
                 : 'border-transparent hover:bg-white/[0.05] text-slate-200'
             }`}
           >
@@ -162,11 +169,13 @@ export const MusicTrackTable: React.FC<MusicTrackTableProps> = ({
             {/* 可选封面 */}
             {showCover && (
               <div className="w-10 h-10 rounded-lg overflow-hidden bg-[#131826] border border-white/[0.08] flex-shrink-0 flex items-center justify-center">
-                {coverUrl ? (
-                  <img src={coverUrl} alt={track.Name} className="w-full h-full object-cover" loading="lazy" />
-                ) : (
-                  <Music className="w-4 h-4 text-slate-500" />
-                )}
+                <MusicCoverImage
+                  src={coverUrl}
+                  alt={track.Name}
+                  fallbackIcon="music"
+                  iconClassName="w-4 h-4"
+                  loading="lazy"
+                />
               </div>
             )}
 

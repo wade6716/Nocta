@@ -348,8 +348,9 @@ export function mergeMediaBySeries(
     if (idKey && seenItemIds.has(idKey)) continue;
 
     if (item.Type === 'Series') {
+      // 保留不同 Id 的独立 Series 卡片（例如多媒体库 4K 与 1080p 副本或同名翻拍剧），仅在缺失 Id 时按剧名兜底去重
       const nameKey = normalizeSeriesTitleKey(item.Name);
-      if ((idKey && seenSeriesIds.has(idKey)) || (nameKey && seenSeriesNames.has(nameKey))) {
+      if (idKey ? seenSeriesIds.has(idKey) : Boolean(nameKey && seenSeriesNames.has(nameKey))) {
         continue;
       }
       if (idKey) seenItemIds.add(idKey);

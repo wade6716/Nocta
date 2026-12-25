@@ -13,7 +13,7 @@ export default {
         surface: 'rgb(var(--nocta-surface) / <alpha-value>)',
         'surface-elevated': 'rgb(var(--nocta-elevated) / <alpha-value>)',
         card: 'rgb(var(--nocta-surface) / <alpha-value>)',
-        border: 'rgba(255, 255, 255, 0.08)',
+        border: 'var(--color-border, rgba(148, 163, 184, 0.2))',
         primary: {
           DEFAULT: 'rgb(var(--nocta-primary) / <alpha-value>)', // 极光青 Primary
           hover: 'rgb(var(--nocta-primary-hover) / <alpha-value>)',

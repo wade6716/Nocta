@@ -96,23 +96,27 @@ const serversWithoutExtendedUserDataFields = new Set<string>();
 async function fetchWithPlaybackFieldsFallback(
   base: string,
   buildUrl: (fields: string) => string,
-  headers: Record<string, string>
+  headers: Record<string, string>,
+  signal?: AbortSignal
 ): Promise<Response> {
   if (serversWithoutExtendedUserDataFields.has(base)) {
     return httpClient(buildUrl(PLAYBACK_MEDIA_FIELDS), {
       method: 'GET',
       headers,
+      signal,
     });
   }
   const res = await httpClient(buildUrl(PLAYBACK_MEDIA_FIELDS_WITH_USER_DATA), {
     method: 'GET',
     headers,
+    signal,
   });
   if (res.status === 400) {
     serversWithoutExtendedUserDataFields.add(base);
     return httpClient(buildUrl(PLAYBACK_MEDIA_FIELDS), {
       method: 'GET',
       headers,
+      signal,
     });
   }
   return res;
@@ -127,10 +131,11 @@ export async function getResumeItems(
   userId: string,
   accessToken: string,
   limit = 24,
-  options?: { throwOnError?: boolean }
+  options?: { throwOnError?: boolean; signal?: AbortSignal }
 ): Promise<{ Items: EmbyItem[] }> {
   const base = normalizeServerUrl(serverUrl);
   const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
+  const signal = options?.signal;
   let lastError: unknown = null;
   // 1. 标准 Resume 接口
   try {
@@ -138,12 +143,13 @@ export async function getResumeItems(
       base,
       (fields) =>
         `${base}/emby/Users/${userId}/Items/Resume?MediaTypes=Video&Limit=${limit}&EnableUserData=true&Fields=${fields}`,
-      headers
+      headers,
+      signal
     );
     if (res.ok) {
       lastError = null;
       const data = await res.json();
-      if (Array.isArray(data.Items) && data.Items.length > 0) {
+      if (Array.isArray(data?.Items)) {
         return {
           Items: data.Items.filter(isVideoMedia),
         };
@@ -153,21 +159,28 @@ export async function getResumeItems(
     }
   } catch (e) {
     lastError = e;
+    if (signal?.aborted) {
+      if (options?.throwOnError) {
+        throw e instanceof Error ? e : new Error(String(e));
+      }
+      return { Items: [] };
+    }
     console.warn('[getResumeItems endpoint error, falling back]', e);
   }
 
-  // 2. 通用 IsResumable 降级查询
+  // 2. 通用 IsResumable 降级查询（仅在标准 Resume 接口不可用或返回异常结构时执行）
   try {
     const res = await fetchWithPlaybackFieldsFallback(
       base,
       (fields) =>
         `${base}/emby/Users/${userId}/Items?Recursive=true&MediaTypes=Video&IncludeItemTypes=Movie,Episode&IsResumable=true&SortBy=DatePlayed&SortOrder=Descending&Limit=${limit}&EnableUserData=true&Fields=${fields}`,
-      headers
+      headers,
+      signal
     );
     if (res.ok) {
       lastError = null;
       const data = await res.json();
-      if (Array.isArray(data.Items)) {
+      if (Array.isArray(data?.Items)) {
         return {
           Items: data.Items.filter(isVideoMedia),
         };
@@ -177,7 +190,9 @@ export async function getResumeItems(
     }
   } catch (e) {
     lastError = e;
-    console.warn('[getResumeItems fallback error]', e);
+    if (!signal?.aborted) {
+      console.warn('[getResumeItems fallback error]', e);
+    }
   }
 
   if (options?.throwOnError && lastError) {
@@ -195,7 +210,7 @@ export async function getRecentlyPlayedItems(
   userId: string,
   accessToken: string,
   limit = 30,
-  options?: { throwOnError?: boolean }
+  options?: { throwOnError?: boolean; signal?: AbortSignal }
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   try {
@@ -203,7 +218,8 @@ export async function getRecentlyPlayedItems(
       base,
       (fields) =>
         `${base}/emby/Users/${userId}/Items?Recursive=true&MediaTypes=Video&IncludeItemTypes=Movie,Episode&SortBy=DatePlayed&SortOrder=Descending&Limit=${limit}&EnableUserData=true&Fields=${fields}`,
-      buildEmbyHeaders(userId, accessToken, { serverUrl: base })
+      buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
+      options?.signal
     );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
@@ -223,7 +239,9 @@ export async function getRecentlyPlayedItems(
       );
     });
   } catch (e) {
-    console.warn('[getRecentlyPlayedItems error]', e);
+    if (!options?.signal?.aborted) {
+      console.warn('[getRecentlyPlayedItems error]', e);
+    }
     if (options?.throwOnError) {
       throw e instanceof Error ? e : new Error(String(e));
     }
@@ -239,7 +257,8 @@ export async function getNextUpEpisodes(
   serverUrl: string,
   userId: string,
   accessToken: string,
-  limit = 24
+  limit = 24,
+  options?: { signal?: AbortSignal }
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   try {
@@ -247,7 +266,8 @@ export async function getNextUpEpisodes(
       base,
       (fields) =>
         `${base}/emby/Shows/NextUp?UserId=${userId}&Limit=${limit}&EnableUserData=true&Fields=${fields}`,
-      buildEmbyHeaders(userId, accessToken, { serverUrl: base })
+      buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
+      options?.signal
     );
     if (res.ok) {
       const data = await res.json();
@@ -255,7 +275,9 @@ export async function getNextUpEpisodes(
       return items.filter(isVideoMedia);
     }
   } catch (e) {
-    console.warn('[getNextUpEpisodes error]', e);
+    if (!options?.signal?.aborted) {
+      console.warn('[getNextUpEpisodes error]', e);
+    }
   }
   return [];
 }
@@ -560,7 +582,7 @@ export async function getFavoriteVideoItems(
   userId: string,
   accessToken: string,
   limit = 60,
-  options?: { throwOnError?: boolean }
+  options?: { throwOnError?: boolean; signal?: AbortSignal }
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   try {
@@ -579,7 +601,8 @@ export async function getFavoriteVideoItems(
         });
         return `${base}/emby/Users/${encodeURIComponent(userId)}/Items?${params.toString()}`;
       },
-      buildEmbyHeaders(userId, accessToken, { serverUrl: base })
+      buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
+      options?.signal
     );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
@@ -588,7 +611,9 @@ export async function getFavoriteVideoItems(
     const rawList: EmbyItem[] = Array.isArray(data?.Items) ? data.Items : [];
     return rawList.filter((it) => (it.Type === 'Series' || it.Type === 'Movie') && isVideoMedia(it));
   } catch (e) {
-    console.warn('[getFavoriteVideoItems error]', e);
+    if (!options?.signal?.aborted) {
+      console.warn('[getFavoriteVideoItems error]', e);
+    }
     if (options?.throwOnError) {
       throw e instanceof Error ? e : new Error(String(e));
     }

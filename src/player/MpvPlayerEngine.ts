@@ -311,121 +311,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
     if (this.initPromise) return this.initPromise;
 
     const task = MpvPlayerEngine.lifecycleQueue.then(async () => {
-      if (this.isDestroyed || this.isInitialized) return;
-
-      const proxyInfo = await resolveMpvProxyDetailed();
-      const effectiveProxy = proxyInfo.effectiveProxy;
-
-      if (!MpvPlayerEngine.mpvInstanceCreated) {
-        // initialOptions 仅保留跨平台 100% 兼容的核心参数，避免因个别平台不识别辅助选项导致 mpv_wrapper_create 返回 NULL
-        const initialOptions: Record<string, string | boolean | number> = {
-          vo: 'gpu-next,gpu',
-          hwdec: 'auto-safe',
-          'keep-open': 'yes',
-          'force-window': 'yes',
-        };
-        if (IS_MACOS) {
-          initialOptions.title = MPV_EMBED_WINDOW_TITLE;
-          initialOptions.border = false;
-          initialOptions['title-bar'] = false;
-          initialOptions['auto-window-resize'] = false;
-          initialOptions['focus-on'] = 'never';
-          initialOptions['input-cursor-passthrough'] = true;
-        }
-
-        const mpvConfig: MpvConfig = {
-          initialOptions,
-          observedProperties: OBSERVED_PROPERTIES,
-        };
-
-        try {
-          await init(mpvConfig);
-          MpvPlayerEngine.mpvInstanceCreated = true;
-        } catch (err: any) {
-          const msg = String(err?.message || err || '');
-          if (msg.toLowerCase().includes('already exists')) {
-            MpvPlayerEngine.mpvInstanceCreated = true;
-          } else {
-            // 若因特定平台显卡驱动不接受 vo=gpu-next,gpu 导致创建失败，使用极简兼容参数重试一次
-            try {
-              await init({
-                initialOptions: {
-                  'keep-open': 'yes',
-                  'force-window': 'yes',
-                  ...(IS_MACOS
-                    ? {
-                        title: MPV_EMBED_WINDOW_TITLE,
-                        border: false,
-                        'title-bar': false,
-                        'auto-window-resize': false,
-                        'focus-on': 'never',
-                        'input-cursor-passthrough': true,
-                      }
-                    : {}),
-                },
-                observedProperties: OBSERVED_PROPERTIES,
-              });
-              MpvPlayerEngine.mpvInstanceCreated = true;
-            } catch (retryErr: any) {
-              const retryMsg = String(retryErr?.message || retryErr || '');
-              if (retryMsg.toLowerCase().includes('already exists')) {
-                MpvPlayerEngine.mpvInstanceCreated = true;
-              } else {
-                console.error('[MpvEngine Init Error]', err);
-                throw new Error('播放器初始化失败，请重启应用或切换兼容模式');
-              }
-            }
-          }
-        }
-      }
-
-      if (this.isDestroyed) {
-        await command('stop').catch(() => {});
-        return;
-      }
-
-      // 辅助运行参数在实例就绪后通过 setProperty 安全注入，即使单个属性在特定平台不支持也不会阻断内核启动
-      await setProperty('osc', 'no').catch(() => {});
-      await setProperty('osd-level', '0').catch(() => {});
-      await setProperty('input-default-bindings', 'no').catch(() => {});
-      await setProperty('input-vo-keyboard', 'no').catch(() => {});
-      await setProperty('panscan', 0.0).catch(() => {});
-      await setProperty('volume-max', 200).catch(() => {});
-      await setProperty('screenshot-format', 'png').catch(() => {});
-      await setProperty('screenshot-high-bit-depth', 'yes').catch(() => {});
-      await setProperty('target-peak', 'auto').catch(() => {});
-      await setProperty('user-agent', DEFAULT_EMBY_USER_AGENT).catch(() => {});
-      await setProperty('tls-verify', 'no').catch(() => {});
-      if (effectiveProxy) {
-        await setProperty('http-proxy', effectiveProxy).catch(() => {});
-      }
-
-      // 网络流与远端 MKV/MP4 寻址与重连参数配置（严禁强制开启 force-seekable，避免非 Range 流从头线性读取整文件）
-      await setProperty('force-seekable', 'no').catch(() => {});
-      await setProperty('cache', 'yes').catch(() => {});
-      await setProperty('demuxer-seekable-cache', 'yes').catch(() => {});
-      await this.applyBufferConfigToMpv();
-      await setProperty('hr-seek', 'no').catch(() => {});
-      await setProperty('hr-seek-framedrop', 'yes').catch(() => {}); // 4K 60fps HEVC HDR 跳转避免解码器拥塞黑屏
-      await setProperty('demuxer-mkv-subtitle-preroll', 'no').catch(() => {}); // 杜绝 MKV 内嵌字幕反向扫描拖垮网络流
-      await setProperty('demuxer-mkv-probe-start-time', 'no').catch(() => {}); // 避免开播探测首帧时间触发额外跨流 Seek
-      await setProperty('demuxer-mkv-probe-video-duration', 'no').catch(() => {}); // 避免点播起播额外探测尾端时长
-      await setProperty('network-timeout', 15).catch(() => {});
-      await setProperty(
-        'stream-lavf-o',
-        'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=15000000'
-      ).catch(() => {});
-      if (IS_MACOS) {
-        await setProperty('title', MPV_EMBED_WINDOW_TITLE).catch(() => {});
-      }
-
-      this.isInitialized = true;
-      await this.bindMpvEvents();
-
-      if (this.pendingAlignment) {
-        const { verticalOffsetPercent, bottomAlign } = this.pendingAlignment;
-        await this.applyVideoAlignment(verticalOffsetPercent, bottomAlign);
-      }
+      await this.initInternal();
     });
 
     // 确保队列本身不会因异常中断后续生命周期任务
@@ -439,7 +325,135 @@ export class MpvPlayerEngine implements IPlayerEngine {
     }
   }
 
+  private async initInternal(): Promise<void> {
+    if (this.isDestroyed || this.isInitialized) return;
+
+    const proxyInfo = await resolveMpvProxyDetailed();
+    const effectiveProxy = proxyInfo.effectiveProxy;
+
+    if (!MpvPlayerEngine.mpvInstanceCreated) {
+      // initialOptions 仅保留跨平台 100% 兼容的核心参数，避免因个别平台不识别辅助选项导致 mpv_wrapper_create 返回 NULL
+      const initialOptions: Record<string, string | boolean | number> = {
+        vo: 'gpu-next,gpu',
+        hwdec: 'auto-safe',
+        'keep-open': 'yes',
+        'force-window': 'yes',
+      };
+      if (IS_MACOS) {
+        initialOptions.title = MPV_EMBED_WINDOW_TITLE;
+        initialOptions.border = false;
+        initialOptions['title-bar'] = false;
+        initialOptions['auto-window-resize'] = false;
+        initialOptions['focus-on'] = 'never';
+        initialOptions['input-cursor-passthrough'] = true;
+      }
+
+      const mpvConfig: MpvConfig = {
+        initialOptions,
+        observedProperties: OBSERVED_PROPERTIES,
+      };
+
+      try {
+        await init(mpvConfig);
+        MpvPlayerEngine.mpvInstanceCreated = true;
+      } catch (err: any) {
+        const msg = String(err?.message || err || '');
+        if (msg.toLowerCase().includes('already exists')) {
+          MpvPlayerEngine.mpvInstanceCreated = true;
+        } else {
+          // 若因特定平台显卡驱动不接受 vo=gpu-next,gpu 导致创建失败，使用极简兼容参数重试一次
+          try {
+            await init({
+              initialOptions: {
+                'keep-open': 'yes',
+                'force-window': 'yes',
+                ...(IS_MACOS
+                  ? {
+                      title: MPV_EMBED_WINDOW_TITLE,
+                      border: false,
+                      'title-bar': false,
+                      'auto-window-resize': false,
+                      'focus-on': 'never',
+                      'input-cursor-passthrough': true,
+                    }
+                  : {}),
+              },
+              observedProperties: OBSERVED_PROPERTIES,
+            });
+            MpvPlayerEngine.mpvInstanceCreated = true;
+          } catch (retryErr: any) {
+            const retryMsg = String(retryErr?.message || retryErr || '');
+            if (retryMsg.toLowerCase().includes('already exists')) {
+              MpvPlayerEngine.mpvInstanceCreated = true;
+            } else {
+              console.error('[MpvEngine Init Error]', err);
+              throw new Error('播放器初始化失败，请重启应用或切换兼容模式');
+            }
+          }
+        }
+      }
+    }
+
+    if (this.isDestroyed) {
+      await command('stop').catch(() => {});
+      return;
+    }
+
+    // 辅助运行参数在实例就绪后通过 setProperty 安全注入，即使单个属性在特定平台不支持也不会阻断内核启动
+    await setProperty('osc', 'no').catch(() => {});
+    await setProperty('osd-level', '0').catch(() => {});
+    await setProperty('input-default-bindings', 'no').catch(() => {});
+    await setProperty('input-vo-keyboard', 'no').catch(() => {});
+    await setProperty('panscan', 0.0).catch(() => {});
+    await setProperty('volume-max', 200).catch(() => {});
+    await setProperty('screenshot-format', 'png').catch(() => {});
+    await setProperty('screenshot-high-bit-depth', 'yes').catch(() => {});
+    await setProperty('target-peak', 'auto').catch(() => {});
+    await setProperty('user-agent', DEFAULT_EMBY_USER_AGENT).catch(() => {});
+    await setProperty('tls-verify', 'no').catch(() => {});
+    if (effectiveProxy) {
+      await setProperty('http-proxy', effectiveProxy).catch(() => {});
+    }
+
+    // 网络流与远端 MKV/MP4 寻址与重连参数配置（严禁强制开启 force-seekable，避免非 Range 流从头线性读取整文件）
+    await setProperty('force-seekable', 'no').catch(() => {});
+    await setProperty('cache', 'yes').catch(() => {});
+    await setProperty('demuxer-seekable-cache', 'yes').catch(() => {});
+    await this.applyBufferConfigToMpv();
+    await setProperty('hr-seek', 'no').catch(() => {});
+    await setProperty('hr-seek-framedrop', 'yes').catch(() => {}); // 4K 60fps HEVC HDR 跳转避免解码器拥塞黑屏
+    await setProperty('demuxer-mkv-subtitle-preroll', 'no').catch(() => {}); // 杜绝 MKV 内嵌字幕反向扫描拖垮网络流
+    await setProperty('demuxer-mkv-probe-start-time', 'no').catch(() => {}); // 避免开播探测首帧时间触发额外跨流 Seek
+    await setProperty('demuxer-mkv-probe-video-duration', 'no').catch(() => {}); // 避免点播起播额外探测尾端时长
+    await setProperty('network-timeout', 15).catch(() => {});
+    await setProperty(
+      'stream-lavf-o',
+      'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=15000000'
+    ).catch(() => {});
+    if (IS_MACOS) {
+      await setProperty('title', MPV_EMBED_WINDOW_TITLE).catch(() => {});
+    }
+
+    if (this.isDestroyed) {
+      await command('stop').catch(() => {});
+      return;
+    }
+
+    this.isInitialized = true;
+    await this.bindMpvEvents();
+
+    if (this.isDestroyed) {
+      return;
+    }
+
+    if (this.pendingAlignment) {
+      const { verticalOffsetPercent, bottomAlign } = this.pendingAlignment;
+      await this.applyVideoAlignment(verticalOffsetPercent, bottomAlign);
+    }
+  }
+
   private async bindMpvEvents() {
+    if (this.isDestroyed) return;
     if (this.unlisten) {
       try {
         this.unlisten();
@@ -454,7 +468,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
     }
 
     try {
-      this.unlisten = await observeProperties(OBSERVED_PROPERTIES, ({ name, data }) => {
+      const unlistenProps = await observeProperties(OBSERVED_PROPERTIES, ({ name, data }) => {
         if (this.isDestroyed) return;
         switch (name) {
           case 'pause': {
@@ -799,7 +813,15 @@ export class MpvPlayerEngine implements IPlayerEngine {
         }
       });
 
-      this.unlistenEvents = await listenEvents(async (ev) => {
+      if (this.isDestroyed) {
+        try {
+          unlistenProps();
+        } catch {}
+        return;
+      }
+      this.unlisten = unlistenProps;
+
+      const unlistenEvs = await listenEvents(async (ev) => {
         if (this.isDestroyed) return;
         const evName = ev.event;
 
@@ -889,6 +911,20 @@ export class MpvPlayerEngine implements IPlayerEngine {
         }
       });
 
+      if (this.isDestroyed) {
+        try {
+          unlistenEvs();
+        } catch {}
+        if (this.unlisten) {
+          try {
+            this.unlisten();
+          } catch {}
+          this.unlisten = null;
+        }
+        return;
+      }
+      this.unlistenEvents = unlistenEvs;
+
       this.startSpeedPolling();
     } catch (err) {
       console.warn('[MpvEngine Observe Error]', err);
@@ -928,7 +964,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
   private pollingStreamPos = false;
 
   private startSpeedPolling() {
-    if (this.speedPollTimer !== null) return;
+    if (this.isDestroyed || this.speedPollTimer !== null) return;
     this.speedPollTimer = window.setInterval(() => {
       if (!this.isInitialized || this.isDestroyed || this._state === 'idle' || this._state === 'ended') {
         if (this._networkSpeed !== 0) {
@@ -1090,6 +1126,8 @@ export class MpvPlayerEngine implements IPlayerEngine {
   async load(options: PlayerLoadOptions): Promise<void> {
     if (this.isDestroyed) return;
     const currentEpoch = ++this.loadEpoch;
+    const isStale = () => this.isDestroyed || currentEpoch !== this.loadEpoch;
+
     // 在异步探测代理/初始化之前即刻置位，彻底阻断旧流遗留的 time-pos/end-file 污染新剧集状态
     this.awaitingFileLoaded = true;
     this._currentTime = 0;
@@ -1107,32 +1145,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this.externalSubSidMap.clear();
     this.setState('loading');
 
-    try {
-      if (!this.isInitialized) {
-        await this.init(null);
-      }
-    } catch (initErr: any) {
-      if (this.isDestroyed || currentEpoch !== this.loadEpoch) return;
-      this.awaitingFileLoaded = false;
-      this.setState('idle');
-      this.errorListeners.forEach((cb) => cb(initErr?.message || '播放器初始化失败，请重启应用或切换兼容模式'));
-      return;
-    }
-
-    if (this.isDestroyed || currentEpoch !== this.loadEpoch) return;
-
-    // 切流/切换中转或 FFmpeg 解复用器前先显式中止上一个卡滞流，防止旧的扫流或锁死状态阻塞新流加载
-    if (currentEpoch > 1) {
-      await command('stop').catch(() => {});
-      if (this.isDestroyed || currentEpoch !== this.loadEpoch) return;
-    }
-
-    if (options.bufferConfig) {
-      this.bufferConfig = { ...options.bufferConfig };
-    }
-    await this.applyBufferConfigToMpv();
-
-    // 解析并应用播放流网络代理路线，并向 UI 广播透明代理诊断状态
+    // 先在队列外异步解析代理路由，避免慢速代理探测阻塞队列；解析完立即校验 epoch 丢弃过期负载
     let resolvedProxyInfo: ResolvedStreamProxyInfo = {
       mode: 'direct',
       effectiveProxy: '',
@@ -1150,125 +1163,181 @@ export class MpvPlayerEngine implements IPlayerEngine {
           serverProxyConfig: options.serverProxyConfig,
         }
       );
+      if (isStale()) return;
       const isInternalLocalRelay = Boolean(options.upstreamUrl && isLoopbackUrl(options.url));
       mpvEffectiveProxy = isInternalLocalRelay ? '' : resolvedProxyInfo.effectiveProxy;
-      this._lastProxyInfo = resolvedProxyInfo;
-      this.proxyResolvedListeners.forEach((cb) => cb(resolvedProxyInfo));
-      await setProperty('http-proxy', mpvEffectiveProxy);
     } catch (e) {
+      if (isStale()) return;
       console.warn('[MpvEngine Sync Proxy Warning]', e);
     }
 
-    // 重置流级别遥测数据（含 hwdecCurrent，避免新流首帧前误显示上一集的硬解徽章）
-    this._telemetry = {
-      hwdecCurrent: undefined,
-      droppedFrames: 0,
-      cacheDuration: 0,
-      bufferedEnd: 0,
-      cacheForwardBytes: 0,
-      voConfigured: false,
-      isSeeking: false,
-      pausedForCache: false,
-      firstFrameReady: false,
-      streamPos: 0,
-    };
-    this.emitTelemetryImmediate();
-
-    // 每次加载媒体流时，按当前策略配置寻址模式与网络重连参数
-    await setProperty('force-seekable', 'no').catch(() => {});
-    await setProperty('hr-seek', 'no').catch(() => {});
-    await setProperty('hr-seek-framedrop', 'yes').catch(() => {});
-    await setProperty('demuxer-mkv-subtitle-preroll', 'no').catch(() => {});
-    await setProperty('demuxer-mkv-probe-start-time', 'no').catch(() => {});
-    await setProperty('demuxer-mkv-probe-video-duration', 'no').catch(() => {});
-    // 'main' mpv 实例跨片源进程级复用：每次加载新片源前必须恢复字幕默认可见与自动选轨，
-    // 防止上一部视频关闭字幕（sid='no'）状态泄漏导致新片源选轨/默认字幕不显示。
-    await setProperty('sid', 'auto').catch(() => {});
-    await setProperty('secondary-sid', 'no').catch(() => {});
-    await setProperty('sub-visibility', 'yes').catch(() => {});
-    await setProperty('secondary-sub-visibility', 'yes').catch(() => {});
-    await setProperty(
-      'rebase-start-time',
-      options.preserveStreamTimestamps ? 'no' : 'yes'
-    ).catch(() => {});
-    await setProperty('network-timeout', 15).catch(() => {});
-    const lavfReconnectOpts = options.isLive
-      ? 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=15000000'
-      : 'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=15000000';
-    await setProperty('stream-lavf-o', lavfReconnectOpts).catch(() => {});
-    await this.applyNetworkHeadersToMpv(options.userAgent, options.headers);
-
-    this._pausedForCache = false;
-    this._isSeeking = false;
-    this._isSeekBuffering = false;
-    this.seekSeq += 1;
-    this.seekCommandDispatched = true;
-    this.seekGuard = null;
-    this.pendingLandedTimePos = null;
-    this.bufferingFreezeTimePos = null;
-    this.clearSeekBufferTimer();
-    this.setState('loading');
-    this.pendingSeekTime =
-      !options.preserveStreamTimestamps && this.initialTargetTime > 0
-        ? this.initialTargetTime
-        : null;
-    this._currentTime = 0;
-    this._duration = 0;
-
-    try {
-      // 关键修复：切勿在 loadfile 后同步或 file-loaded 时无条件调用 command('seek')，
-      // 必须通过 mpv 原生 start 属性预设起播秒数一次到位；仅在 playback-restart 确认位置仍偏差 > 3s 且支持 Range 时才兜底。
-      if (this.pendingSeekTime && this.pendingSeekTime > 0) {
-        await setProperty('start', `+${Math.floor(this.pendingSeekTime)}`).catch(() => {});
-      } else {
-        await setProperty('start', 'none').catch(() => {});
-      }
-
-      if (this.isDestroyed || currentEpoch !== this.loadEpoch) return;
-      this.loadfileDispatchedEpoch = currentEpoch;
+    // 串行化共享 'main' libmpv 实例上的属性配置、请求头注入与 loadfile，彻底杜绝并发切换导致旧加载覆盖新流状态
+    const task = MpvPlayerEngine.lifecycleQueue.then(async () => {
+      if (isStale()) return;
 
       try {
-        await command('loadfile', [options.url, 'replace']);
-      } catch (loadErr: any) {
-        const errMsg = String(loadErr?.message || loadErr || '');
-        if (errMsg.toLowerCase().includes('not found')) {
-          console.warn('[MpvEngine] mpv instance lost, re-initializing and retrying loadfile...');
-          this.isInitialized = false;
-          MpvPlayerEngine.mpvInstanceCreated = false;
-          await this.init(null);
-          await this.applyBufferConfigToMpv();
-          await setProperty('http-proxy', mpvEffectiveProxy).catch(() => {});
-          await setProperty('demuxer-mkv-probe-video-duration', 'no').catch(() => {});
-          await setProperty(
-            'rebase-start-time',
-            options.preserveStreamTimestamps ? 'no' : 'yes'
-          ).catch(() => {});
-          await setProperty('network-timeout', 15).catch(() => {});
-          await setProperty('stream-lavf-o', lavfReconnectOpts).catch(() => {});
-          await this.applyNetworkHeadersToMpv(options.userAgent, options.headers);
-          if (this.pendingSeekTime && this.pendingSeekTime > 0) {
-            await setProperty('start', `+${Math.floor(this.pendingSeekTime)}`).catch(() => {});
-          }
-          if (this.isDestroyed || currentEpoch !== this.loadEpoch) return;
-          this.loadfileDispatchedEpoch = currentEpoch;
-          await command('loadfile', [options.url, 'replace']);
-        } else {
-          throw loadErr;
+        if (!this.isInitialized) {
+          await this.initInternal();
         }
+      } catch (initErr: any) {
+        if (isStale()) return;
+        this.awaitingFileLoaded = false;
+        this.setState('idle');
+        this.errorListeners.forEach((cb) =>
+          cb(initErr?.message || '播放器初始化失败，请重启应用或切换兼容模式')
+        );
+        return;
       }
-      this.attachMacWindow();
 
-      if (this.isDestroyed || currentEpoch !== this.loadEpoch) return;
+      if (isStale()) return;
 
-      await setProperty('pause', false);
-      this._paused = false;
-    } catch (err: any) {
-      if (this.isDestroyed || currentEpoch !== this.loadEpoch) return;
-      this.awaitingFileLoaded = false;
-      console.error('[MpvEngine Load Error]', err);
-      this.setState('idle');
-      this.errorListeners.forEach((cb) => cb(err?.message || String(err) || '加载视频失败'));
-    }
+      // 切流/切换中转或 FFmpeg 解复用器前先显式中止上一个卡滞流，防止旧的扫流或锁死状态阻塞新流加载
+      if (currentEpoch > 1) {
+        await command('stop').catch(() => {});
+        if (isStale()) return;
+      }
+
+      if (options.bufferConfig) {
+        this.bufferConfig = { ...options.bufferConfig };
+      }
+      await this.applyBufferConfigToMpv();
+      if (isStale()) return;
+
+      this._lastProxyInfo = resolvedProxyInfo;
+      this.proxyResolvedListeners.forEach((cb) => cb(resolvedProxyInfo));
+      await setProperty('http-proxy', mpvEffectiveProxy).catch((e) =>
+        console.warn('[MpvEngine Sync Proxy Warning]', e)
+      );
+      if (isStale()) return;
+
+      // 重置流级别遥测数据（含 hwdecCurrent，避免新流首帧前误显示上一集的硬解徽章）
+      this._telemetry = {
+        hwdecCurrent: undefined,
+        droppedFrames: 0,
+        cacheDuration: 0,
+        bufferedEnd: 0,
+        cacheForwardBytes: 0,
+        voConfigured: false,
+        isSeeking: false,
+        pausedForCache: false,
+        firstFrameReady: false,
+        streamPos: 0,
+      };
+      this.emitTelemetryImmediate();
+
+      // 每次加载媒体流时，按当前策略配置寻址模式、A-B 循环清除与网络重连参数
+      await setProperty('ab-loop-a', 'no').catch(() => {});
+      await setProperty('ab-loop-b', 'no').catch(() => {});
+      await setProperty('force-seekable', 'no').catch(() => {});
+      await setProperty('hr-seek', 'no').catch(() => {});
+      await setProperty('hr-seek-framedrop', 'yes').catch(() => {});
+      await setProperty('demuxer-mkv-subtitle-preroll', 'no').catch(() => {});
+      await setProperty('demuxer-mkv-probe-start-time', 'no').catch(() => {});
+      await setProperty('demuxer-mkv-probe-video-duration', 'no').catch(() => {});
+      if (isStale()) return;
+
+      // 'main' mpv 实例跨片源进程级复用：每次加载新片源前必须恢复字幕默认可见与自动选轨，
+      // 防止上一部视频关闭字幕（sid='no'）状态泄漏导致新片源选轨/默认字幕不显示。
+      await setProperty('sid', 'auto').catch(() => {});
+      await setProperty('secondary-sid', 'no').catch(() => {});
+      await setProperty('sub-visibility', 'yes').catch(() => {});
+      await setProperty('secondary-sub-visibility', 'yes').catch(() => {});
+      await setProperty(
+        'rebase-start-time',
+        options.preserveStreamTimestamps ? 'no' : 'yes'
+      ).catch(() => {});
+      await setProperty('network-timeout', 15).catch(() => {});
+      const lavfReconnectOpts = options.isLive
+        ? 'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=15000000'
+        : 'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5,rw_timeout=15000000';
+      await setProperty('stream-lavf-o', lavfReconnectOpts).catch(() => {});
+      if (isStale()) return;
+
+      await this.applyNetworkHeadersToMpv(options.userAgent, options.headers, isStale);
+      if (isStale()) return;
+
+      this._pausedForCache = false;
+      this._isSeeking = false;
+      this._isSeekBuffering = false;
+      this.seekSeq += 1;
+      this.seekCommandDispatched = true;
+      this.seekGuard = null;
+      this.pendingLandedTimePos = null;
+      this.bufferingFreezeTimePos = null;
+      this.clearSeekBufferTimer();
+      this.setState('loading');
+      this.pendingSeekTime =
+        !options.preserveStreamTimestamps && this.initialTargetTime > 0
+          ? this.initialTargetTime
+          : null;
+      this._currentTime = 0;
+      this._duration = 0;
+
+      try {
+        // 关键修复：切勿在 loadfile 后同步或 file-loaded 时无条件调用 command('seek')，
+        // 必须通过 mpv 原生 start 属性预设起播秒数一次到位；仅在 playback-restart 确认位置仍偏差 > 3s 且支持 Range 时才兜底。
+        if (this.pendingSeekTime && this.pendingSeekTime > 0) {
+          await setProperty('start', `+${Math.floor(this.pendingSeekTime)}`).catch(() => {});
+        } else {
+          await setProperty('start', 'none').catch(() => {});
+        }
+
+        if (isStale()) return;
+        this.loadfileDispatchedEpoch = currentEpoch;
+
+        try {
+          await command('loadfile', [options.url, 'replace']);
+        } catch (loadErr: any) {
+          if (isStale()) return;
+          const errMsg = String(loadErr?.message || loadErr || '');
+          if (errMsg.toLowerCase().includes('not found')) {
+            console.warn('[MpvEngine] mpv instance lost, re-initializing and retrying loadfile...');
+            this.isInitialized = false;
+            MpvPlayerEngine.mpvInstanceCreated = false;
+            await this.initInternal();
+            if (isStale()) return;
+            await this.applyBufferConfigToMpv();
+            await setProperty('ab-loop-a', 'no').catch(() => {});
+            await setProperty('ab-loop-b', 'no').catch(() => {});
+            await setProperty('http-proxy', mpvEffectiveProxy).catch(() => {});
+            await setProperty('demuxer-mkv-probe-video-duration', 'no').catch(() => {});
+            await setProperty(
+              'rebase-start-time',
+              options.preserveStreamTimestamps ? 'no' : 'yes'
+            ).catch(() => {});
+            await setProperty('network-timeout', 15).catch(() => {});
+            await setProperty('stream-lavf-o', lavfReconnectOpts).catch(() => {});
+            await this.applyNetworkHeadersToMpv(options.userAgent, options.headers, isStale);
+            if (isStale()) return;
+            if (this.pendingSeekTime && this.pendingSeekTime > 0) {
+              await setProperty('start', `+${Math.floor(this.pendingSeekTime)}`).catch(() => {});
+            } else {
+              await setProperty('start', 'none').catch(() => {});
+            }
+            if (isStale()) return;
+            this.loadfileDispatchedEpoch = currentEpoch;
+            await command('loadfile', [options.url, 'replace']);
+          } else {
+            throw loadErr;
+          }
+        }
+        if (isStale()) return;
+        this.attachMacWindow();
+
+        await setProperty('pause', false);
+        if (isStale()) return;
+        this._paused = false;
+      } catch (err: any) {
+        if (isStale()) return;
+        this.awaitingFileLoaded = false;
+        console.error('[MpvEngine Load Error]', err);
+        this.setState('idle');
+        this.errorListeners.forEach((cb) => cb(err?.message || String(err) || '加载视频失败'));
+      }
+    });
+
+    MpvPlayerEngine.lifecycleQueue = task.catch(() => {});
+    await task;
   }
 
   async play(): Promise<void> {
@@ -1435,8 +1504,10 @@ export class MpvPlayerEngine implements IPlayerEngine {
 
   private async applyNetworkHeadersToMpv(
     userAgent?: string,
-    headers?: Record<string, string>
+    headers?: Record<string, string>,
+    isStale?: () => boolean
   ): Promise<void> {
+    if (isStale?.()) return;
     let effectiveUa = (userAgent || DEFAULT_EMBY_USER_AGENT).trim() || DEFAULT_EMBY_USER_AGENT;
     if (headers) {
       for (const [k, v] of Object.entries(headers)) {
@@ -1449,15 +1520,18 @@ export class MpvPlayerEngine implements IPlayerEngine {
     await setProperty('user-agent', effectiveUa).catch((e) =>
       console.warn('[MpvEngine Set UA Warning]', e)
     );
+    if (isStale?.()) return;
 
     // 必须使用 change-list clr + append 逐条注入请求头：X-Emby-Authorization 内含逗号，
     // 若直接 setProperty('http-header-fields', ...) 会被 mpv 按逗号拆分成多个非法头导致 HTTP 400
     await command('change-list', ['http-header-fields', 'clr', '']).catch(() =>
       setProperty('http-header-fields', '').catch(() => {})
     );
+    if (isStale?.()) return;
 
     if (headers) {
       for (const [rawKey, rawVal] of Object.entries(headers)) {
+        if (isStale?.()) return;
         const key = rawKey.trim();
         const val = rawVal?.trim();
         if (!key || !val || key.toLowerCase() === 'user-agent') continue;
@@ -1731,6 +1805,8 @@ export class MpvPlayerEngine implements IPlayerEngine {
         try {
           // 仅停止当前播放流并进入空闲状态，不调用 tauri-plugin-libmpv 的 destroy()，
           // 规避插件底层销毁时释放 event_userdata 与后台事件线程产生 Use-After-Free 崩溃。
+          await setProperty('ab-loop-a', 'no').catch(() => {});
+          await setProperty('ab-loop-b', 'no').catch(() => {});
           await setProperty('pause', true).catch(() => {});
           await command('stop').catch(() => {});
         } catch (e) {

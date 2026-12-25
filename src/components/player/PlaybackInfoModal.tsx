@@ -247,7 +247,7 @@ export const PlaybackInfoModal: React.FC<PlaybackInfoModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 dark:bg-black/65 backdrop-blur-sm select-text"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 dark:bg-black/70 select-text"
       onClick={onClose}
     >
       <div
@@ -537,17 +537,17 @@ export const PlaybackInfoModal: React.FC<PlaybackInfoModalProps> = ({
               <Film className="w-3.5 h-3.5 text-primary" />
               <span>视频规格</span>
               {is4K && (
-                <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 text-[10px] font-bold">
+                <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px] font-bold">
                   4K UHD
                 </span>
               )}
               {is1080p && (
-                <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 text-[10px] font-bold">
+                <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 text-[10px] font-bold">
                   1080p FHD
                 </span>
               )}
               {dynamicRange !== 'SDR' && (
-                <span className="px-1.5 py-0.2 rounded bg-purple-500/20 text-purple-300 text-[10px] font-bold">
+                <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 text-[10px] font-bold">
                   {dynamicRange}
                 </span>
               )}

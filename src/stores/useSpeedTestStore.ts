@@ -10,6 +10,7 @@ import {
   ResolvedServerLine,
   SavedServer,
   getActiveServerLine,
+  getServerAllLines,
   useAuthStore,
 } from './useAuthStore';
 
@@ -138,6 +139,30 @@ export const useSpeedTestStore = create<SpeedTestState>((set, get) => {
     return outcome;
   };
 
+  const stopActiveTestInternal = async (preserveClaimedSeq?: boolean) => {
+    if (!preserveClaimedSeq) {
+      batchRunSeq += 1;
+    }
+    const activeTestId = get().active?.testId;
+    const extCanceller = externalSpeedTestCanceller;
+    set({
+      isBatchRunning: false,
+      batchScope: null,
+      batchIndex: 0,
+      batchTotal: 0,
+    });
+    const tasks: Array<Promise<unknown>> = [];
+    if (activeTestId) {
+      tasks.push(cancelStreamSpeedTestById(activeTestId));
+    }
+    if (extCanceller) {
+      tasks.push(Promise.resolve(extCanceller()));
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+  };
+
   return {
     active: null,
     progress: null,
@@ -148,33 +173,15 @@ export const useSpeedTestStore = create<SpeedTestState>((set, get) => {
     lastOutcomeByKey: {},
 
     stopActiveTest: async () => {
-      batchRunSeq += 1;
-      const activeTestId = get().active?.testId;
-      const extCanceller = externalSpeedTestCanceller;
-      set({
-        isBatchRunning: false,
-        batchScope: null,
-        batchIndex: 0,
-        batchTotal: 0,
-      });
-      const tasks: Array<Promise<unknown>> = [];
-      if (activeTestId) {
-        tasks.push(cancelStreamSpeedTestById(activeTestId));
-      }
-      if (extCanceller) {
-        tasks.push(Promise.resolve(extCanceller()));
-      }
-      if (tasks.length > 0) {
-        await Promise.allSettled(tasks);
-      }
+      await stopActiveTestInternal(false);
     },
 
     runSingleLineTest: async (server, line) => {
-      // 先中止任何既有后台或编辑器测速，并用递增序号防快速双击并发启动
-      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
-        await get().stopActiveTest();
-      }
+      // 在 await stopActiveTest 之前抢占单调序号，彻底杜绝并发调用绕过全局单任务互斥锁
       const seq = ++batchRunSeq;
+      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
+        await stopActiveTestInternal(true);
+      }
       const testId = createTestId();
       if (seq !== batchRunSeq) {
         return {
@@ -189,15 +196,20 @@ export const useSpeedTestStore = create<SpeedTestState>((set, get) => {
           redirected: false,
         };
       }
-      return executeSingle(server, line, testId);
+      const freshServer =
+        useAuthStore.getState().servers.find((s) => s.id === server.id) || server;
+      const freshLine =
+        getServerAllLines(freshServer).find((l) => l.id === line.id) || line;
+      return executeSingle(freshServer, freshLine, testId);
     },
 
     runBatchLinesTest: async (server, lines) => {
       if (lines.length === 0) return;
-      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
-        await get().stopActiveTest();
-      }
       const seq = ++batchRunSeq;
+      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
+        await stopActiveTestInternal(true);
+      }
+      if (seq !== batchRunSeq) return;
       set({
         isBatchRunning: true,
         batchScope: `routes:${server.id}`,
@@ -208,9 +220,13 @@ export const useSpeedTestStore = create<SpeedTestState>((set, get) => {
       try {
         for (let i = 0; i < lines.length; i++) {
           if (seq !== batchRunSeq) break;
+          const freshServer = useAuthStore.getState().servers.find((s) => s.id === server.id);
+          if (!freshServer) break;
+          const freshLine =
+            getServerAllLines(freshServer).find((l) => l.id === lines[i].id) || lines[i];
           set({ batchIndex: i + 1 });
           const testId = createTestId();
-          const outcome = await executeSingle(server, lines[i], testId);
+          const outcome = await executeSingle(freshServer, freshLine, testId);
           if (outcome.cancelled || seq !== batchRunSeq) break;
         }
       } finally {
@@ -228,35 +244,44 @@ export const useSpeedTestStore = create<SpeedTestState>((set, get) => {
     },
 
     runBatchServersTest: async (servers) => {
-      const validTargets = servers
-        .map((srv) => ({
-          server: srv,
-          line: getActiveServerLine(srv),
-        }))
-        .filter(
-          (entry): entry is { server: SavedServer; line: ResolvedServerLine } =>
-            Boolean(entry.line && entry.server.accessToken && entry.server.userId !== 'pending-auth')
-        );
-      if (validTargets.length === 0) return;
+      const validServerIds = servers
+        .filter((srv) => {
+          const line = getActiveServerLine(srv);
+          return Boolean(line && srv.accessToken && srv.userId !== 'pending-auth');
+        })
+        .map((srv) => srv.id);
+      if (validServerIds.length === 0) return;
 
-      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
-        await get().stopActiveTest();
-      }
       const seq = ++batchRunSeq;
+      if (get().active || get().isBatchRunning || externalSpeedTestCanceller) {
+        await stopActiveTestInternal(true);
+      }
+      if (seq !== batchRunSeq) return;
       set({
         isBatchRunning: true,
         batchScope: 'servers',
         batchIndex: 0,
-        batchTotal: validTargets.length,
+        batchTotal: validServerIds.length,
       });
 
       try {
-        for (let i = 0; i < validTargets.length; i++) {
+        for (let i = 0; i < validServerIds.length; i++) {
           if (seq !== batchRunSeq) break;
           set({ batchIndex: i + 1 });
-          const { server, line } = validTargets[i];
+          const freshServer = useAuthStore
+            .getState()
+            .servers.find((s) => s.id === validServerIds[i]);
+          if (
+            !freshServer ||
+            !freshServer.accessToken ||
+            freshServer.userId === 'pending-auth'
+          ) {
+            continue;
+          }
+          const freshLine = getActiveServerLine(freshServer);
+          if (!freshLine) continue;
           const testId = createTestId();
-          const outcome = await executeSingle(server, line, testId);
+          const outcome = await executeSingle(freshServer, freshLine, testId);
           if (outcome.cancelled || seq !== batchRunSeq) break;
         }
       } finally {

@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { emit, listen } from '@tauri-apps/api/event';
 import { osdOverlayCommands, systemCommands } from '../bridge/tauriCommands';
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle, Loader2, RefreshCw, X } from 'lucide-react';
+import { isTauriEnvironment } from '../api/http';
 import { shouldDanmakuRun } from '../player/playbackStateGuard';
-import { PlayerOsd } from '../components/player/PlayerOsd';
+import { formatTime, PlayerOsd } from '../components/player/PlayerOsd';
 import { DanmakuLayer } from '../components/player/DanmakuLayer';
 import { MpvDanmakuBridge } from '../components/player/MpvDanmakuBridge';
 import { OutroSkipToast } from '../components/player/OutroSkipToast';
@@ -20,8 +21,9 @@ import { UpNextOverlay } from '../components/player/UpNextOverlay';
 import { DanmakuDrawer } from '../components/player/DanmakuDrawer';
 import { NetworkProxyModal } from '../components/settings/NetworkProxyModal';
 import { useAuthStore } from '../stores/useAuthStore';
-import { useDanmuStore } from '../stores/useDanmuStore';
+import { DanmuServerEntry, useDanmuStore } from '../stores/useDanmuStore';
 import { PlayerOverlayStorePatch, usePlayerStore } from '../stores/usePlayerStore';
+import { usePlaybackTimeStore } from '../stores/usePlaybackTimeStore';
 import { applyThemeToDom, useThemeStore } from '../stores/useThemeStore';
 import {
   OSD_OVERLAY_COMMAND_EVENT,
@@ -36,6 +38,7 @@ import {
   OsdTickPayload,
 } from '../player/osdOverlaySync';
 import { runDanmakuTransformAsync } from '../player/danmakuWorkerClient';
+import type { DanmakuPeakPhrase } from '../player/danmakuWorkerCore';
 
 type ActivePanelType =
   | 'none'
@@ -46,10 +49,76 @@ type ActivePanelType =
   | 'info'
   | 'shortcuts';
 
+type OverlayOsdLiveProps = Omit<React.ComponentProps<typeof PlayerOsd>, 'currentTime'>;
+
+function areHiddenOverlayOsdPropsEqual(
+  prev: OverlayOsdLiveProps,
+  next: OverlayOsdLiveProps
+): boolean {
+  if (!prev.visible && !next.visible) {
+    return (
+      prev.disableCenterClick === next.disableCenterClick &&
+      prev.onVideoClick === next.onVideoClick &&
+      prev.onVideoDoubleClick === next.onVideoDoubleClick &&
+      prev.onBottomBarMetricsChange === next.onBottomBarMetricsChange
+    );
+  }
+  const keys = Object.keys(next) as Array<keyof OverlayOsdLiveProps>;
+  if (keys.length !== Object.keys(prev).length) return false;
+  for (const k of keys) {
+    if (!Object.is(prev[k], next[k])) return false;
+  }
+  return true;
+}
+
+// 局部订阅 200ms 高频播放时间：OSD 隐藏态彻底退订，实现稳态 0 次/秒根组件重渲染
+const OverlayPlayerOsdWithLiveTime: React.FC<OverlayOsdLiveProps> = React.memo((props) => {
+  const subscribedTime = usePlaybackTimeStore((s) => (props.visible ? s.currentTime : -1));
+  const currentTime = props.visible
+    ? subscribedTime
+    : usePlaybackTimeStore.getState().currentTime;
+  return <PlayerOsd {...props} currentTime={currentTime} />;
+}, areHiddenOverlayOsdPropsEqual);
+
+const OverlayDanmakuDrawerWithLiveTime: React.FC<
+  Omit<React.ComponentProps<typeof DanmakuDrawer>, 'currentTime'>
+> = React.memo((props) => {
+  const currentTime = usePlaybackTimeStore((s) => (props.isOpen ? Math.floor(s.currentTime) : 0));
+  return <DanmakuDrawer {...props} currentTime={currentTime} />;
+});
+
+const OverlayPlaybackInfoModalWithLiveTime: React.FC<
+  Omit<React.ComponentProps<typeof PlaybackInfoModal>, 'currentTime'>
+> = React.memo((props) => {
+  const currentTime = usePlaybackTimeStore((s) => s.currentTime);
+  return <PlaybackInfoModal {...props} currentTime={currentTime} />;
+});
+
+function serializeDanmuStructure(servers: DanmuServerEntry[], activeServerId: string): string {
+  return `${activeServerId}|${servers
+    .map(
+      (s) =>
+        `${s.id}\u0001${s.name}\u0001${s.baseUrl}\u0001${s.token || ''}\u0001${
+          s.preferredPlatform || ''
+        }`
+    )
+    .join('\u0002')}`;
+}
+
+function formatOverlaySpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 KB/s';
+  if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  return `${Math.round(bytesPerSec / 1024)} KB/s`;
+}
+
 export const OsdOverlayPage: React.FC = () => {
   const [sync, setSync] = useState<OsdSyncPayload | null>(null);
   const [hasSyncedStore, setHasSyncedStore] = useState(false);
   const [comments, setComments] = useState<OsdCommentsPayload>([]);
+  const [overlayHeatmap, setOverlayHeatmap] = useState<number[]>([]);
+  const [overlayPeakPhrases, setOverlayPeakPhrases] = useState<Array<DanmakuPeakPhrase | null>>(
+    []
+  );
   const [rawComments, setRawComments] = useState<OsdRawCommentsPayload>([]);
   const [osdVisible, setOsdVisible] = useState(true);
   const [bottomSafeMaxSubPos, setBottomSafeMaxSubPos] = useState<number>(86);
@@ -57,6 +126,7 @@ export const OsdOverlayPage: React.FC = () => {
 
   const [activePanel, setActivePanel] = useState<ActivePanelType>('none');
   const [isProxyModalOpen, setIsProxyModalOpen] = useState(false);
+  const [isDanmuServerModalOpen, setIsDanmuServerModalOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ visible: boolean; x: number; y: number }>({
     visible: false,
     x: 0,
@@ -76,18 +146,30 @@ export const OsdOverlayPage: React.FC = () => {
   const clickTimerRef = useRef<number | null>(null);
   const shownRef = useRef(false);
   const syncRef = useRef<OsdSyncPayload | null>(null);
+  const osdVisibleRef = useRef(osdVisible);
+  const activePanelRef = useRef<ActivePanelType>(activePanel);
+  const latestTickRef = useRef<OsdTickPayload | null>(null);
+  const lastBridgeTimePosRef = useRef<number | null>(null);
+  const lastSeekSyncTickRef = useRef<number>(-1);
+  const lastSyncedItemIdRef = useRef<string | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressActiveRef = useRef(false);
   const applyingRemoteStoreRef = useRef(false);
+  const applyingRemoteDanmuStoreRef = useRef(false);
   const lastStoreRevisionRef = useRef<number>(0);
+  const lastDanmuStoreRevisionRef = useRef<number>(0);
+  const lastAuthStoreRevisionRef = useRef<number>(0);
   const isAnyPanelOpenRef = useRef(false);
 
   syncRef.current = sync;
+  osdVisibleRef.current = osdVisible;
+  activePanelRef.current = activePanel;
   const isAnyPanelOpen =
-    activePanel !== 'none' || isProxyModalOpen || contextMenu.visible;
+    activePanel !== 'none' || isProxyModalOpen || isDanmuServerModalOpen || contextMenu.visible;
   isAnyPanelOpenRef.current = isAnyPanelOpen;
 
   const send = useCallback((command: OsdCommand) => {
+    if (!isTauriEnvironment()) return;
     void emit(OSD_OVERLAY_COMMAND_EVENT, command);
   }, []);
 
@@ -144,8 +226,19 @@ export const OsdOverlayPage: React.FC = () => {
       }
     });
 
-    const unsubDanmu = useDanmuStore.subscribe((state, prev) => {
-      if (state.servers !== prev.servers || state.activeServerId !== prev.activeServerId) {
+    let lastDanmuStructSig = serializeDanmuStructure(
+      useDanmuStore.getState().servers,
+      useDanmuStore.getState().activeServerId
+    );
+    const unsubDanmu = useDanmuStore.subscribe((state) => {
+      const nextSig = serializeDanmuStructure(state.servers, state.activeServerId);
+      if (applyingRemoteDanmuStoreRef.current) {
+        lastDanmuStructSig = nextSig;
+        return;
+      }
+      // 忽略测速态 status/latency/errorMessage 瞬时变化，仅在节点增删改或主节点切换时回传主窗口
+      if (nextSig !== lastDanmuStructSig) {
+        lastDanmuStructSig = nextSig;
         send({
           type: 'sync-danmu-store',
           servers: state.servers,
@@ -162,16 +255,31 @@ export const OsdOverlayPage: React.FC = () => {
 
   // 接收主窗口推送的播放状态、格式化弹幕与原始弹幕列表
   useEffect(() => {
-    let disposed = false;
-    let lastReadyRetryAt = 0;
     // 确保独立浮层窗口初始化即同步当前主题
     applyThemeToDom(useThemeStore.getState().resolvedTheme);
+    if (!isTauriEnvironment()) return;
+
+    let disposed = false;
+    let lastReadyRetryAt = 0;
+
+    const syncBridgeTimePos = (nextTime: number, force = false) => {
+      if (!Number.isFinite(nextTime)) return;
+      const prevTime = lastBridgeTimePosRef.current;
+      if (force || prevTime === null || Math.abs(nextTime - prevTime) > 1e-4) {
+        lastBridgeTimePosRef.current = nextTime;
+        bridgeRef.current.onMpvTimePos(nextTime);
+      }
+    };
+
     const unlistenSync = listen<OsdSyncPayload>(OSD_OVERLAY_SYNC_EVENT, (event) => {
       if (disposed) return;
       const payload = event.payload;
       if (payload.resolvedTheme) {
+        useThemeStore.setState({ resolvedTheme: payload.resolvedTheme });
         applyThemeToDom(payload.resolvedTheme);
       }
+      latestTickRef.current = null;
+      usePlaybackTimeStore.getState().setPlaybackTime(payload.currentTime, payload.duration);
       setSync(payload);
 
       if (payload.storeSnapshot) {
@@ -189,8 +297,50 @@ export const OsdOverlayPage: React.FC = () => {
         }
       }
 
+      if (
+        payload.danmuStoreSnapshot &&
+        payload.danmuStoreSnapshot.revision !== lastDanmuStoreRevisionRef.current
+      ) {
+        lastDanmuStoreRevisionRef.current = payload.danmuStoreSnapshot.revision;
+        applyingRemoteDanmuStoreRef.current = true;
+        try {
+          useDanmuStore
+            .getState()
+            .syncServersFromRemote(
+              payload.danmuStoreSnapshot.servers,
+              payload.danmuStoreSnapshot.activeServerId,
+              false
+            );
+        } finally {
+          applyingRemoteDanmuStoreRef.current = false;
+        }
+      }
+
+      if (
+        payload.authStoreSnapshot &&
+        payload.authStoreSnapshot.revision !== lastAuthStoreRevisionRef.current
+      ) {
+        lastAuthStoreRevisionRef.current = payload.authStoreSnapshot.revision;
+        useAuthStore.setState({
+          servers: payload.authStoreSnapshot.servers,
+          currentServerId: payload.authStoreSnapshot.currentServerId,
+          globalProxyConfig: payload.authStoreSnapshot.globalProxyConfig,
+        });
+      }
+
+      const itemId = payload.item?.Id ?? null;
+      const itemChanged = itemId !== lastSyncedItemIdRef.current;
+      lastSyncedItemIdRef.current = itemId;
+
+      const seekTickChanged =
+        typeof payload.osdSeekSyncTick === 'number' &&
+        payload.osdSeekSyncTick !== lastSeekSyncTickRef.current;
+      if (typeof payload.osdSeekSyncTick === 'number') {
+        lastSeekSyncTickRef.current = payload.osdSeekSyncTick;
+      }
+
       const bridge = bridgeRef.current;
-      bridge.onMpvTimePos(payload.currentTime);
+      syncBridgeTimePos(payload.currentTime, seekTickChanged || itemChanged);
       const canRunDanmaku = shouldDanmakuRun({
         paused: payload.paused,
         isLoadingVideo: payload.isLoading,
@@ -215,6 +365,7 @@ export const OsdOverlayPage: React.FC = () => {
     const unlistenTick = listen<OsdTickPayload>(OSD_OVERLAY_TICK_EVENT, (event) => {
       if (disposed) return;
       const tick = event.payload;
+      latestTickRef.current = tick;
       if (!syncRef.current) {
         const now = Date.now();
         if (now - lastReadyRetryAt >= 500) {
@@ -223,11 +374,53 @@ export const OsdOverlayPage: React.FC = () => {
         }
         return;
       }
-      setSync((prev) => {
-        if (!prev) return prev;
+
+      // 高频 200ms 播放进度统一推入 usePlaybackTimeStore，避免唤醒 OsdOverlayPage 根组件重渲染
+      usePlaybackTimeStore.getState().setPlaybackTime(tick.currentTime, tick.duration);
+
+      const bridge = bridgeRef.current;
+      syncBridgeTimePos(tick.currentTime, false);
+      const canRunDanmaku = shouldDanmakuRun({
+        paused: tick.paused,
+        isLoadingVideo: tick.isLoading,
+        isBuffering: tick.isBuffering,
+        hasFirstFrame: tick.hasFirstFrame,
+        hasError: false,
+      });
+      bridge.onMpvPauseChange(!canRunDanmaku);
+      bridge.onMpvSpeedChange(tick.playbackRate);
+
+      const prev = syncRef.current;
+      const discreteChanged =
+        prev.duration !== tick.duration ||
+        prev.paused !== tick.paused ||
+        prev.playbackRate !== tick.playbackRate ||
+        prev.isLoading !== tick.isLoading ||
+        Boolean(prev.isBuffering) !== tick.isBuffering ||
+        (prev.hasFirstFrame !== false) !== tick.hasFirstFrame ||
+        Boolean(prev.showSkipIntro) !== tick.showSkipIntro ||
+        (prev.autoNextCountdown ?? null) !== tick.autoNextCountdown ||
+        Boolean(prev.outroToast?.visible) !== Boolean(tick.outroToast?.visible) ||
+        (Boolean(tick.outroToast?.visible) &&
+          prev.outroToast?.remainingMs !== tick.outroToast?.remainingMs) ||
+        Boolean(prev.telemetry?.isSeeking) !== Boolean(tick.telemetry?.isSeeking);
+
+      const needLiveTelemetryUi =
+        osdVisibleRef.current ||
+        tick.isLoading ||
+        tick.isBuffering ||
+        activePanelRef.current === 'network' ||
+        activePanelRef.current === 'info' ||
+        activePanelRef.current === 'videoPro';
+
+      if (!discreteChanged && !needLiveTelemetryUi) {
+        return;
+      }
+
+      setSync((curr) => {
+        if (!curr) return curr;
         return {
-          ...prev,
-          currentTime: tick.currentTime,
+          ...curr,
           duration: tick.duration,
           paused: tick.paused,
           playbackRate: tick.playbackRate,
@@ -240,23 +433,11 @@ export const OsdOverlayPage: React.FC = () => {
           autoNextCountdown: tick.autoNextCountdown,
           outroToast: tick.outroToast,
           telemetry: {
-            ...prev.telemetry,
+            ...curr.telemetry,
             ...tick.telemetry,
           },
         };
       });
-
-      const bridge = bridgeRef.current;
-      bridge.onMpvTimePos(tick.currentTime);
-      const canRunDanmaku = shouldDanmakuRun({
-        paused: tick.paused,
-        isLoadingVideo: tick.isLoading,
-        isBuffering: tick.isBuffering,
-        hasFirstFrame: tick.hasFirstFrame,
-        hasError: false,
-      });
-      bridge.onMpvPauseChange(!canRunDanmaku);
-      bridge.onMpvSpeedChange(tick.playbackRate);
     });
 
     const unlistenRawComments = listen<OsdRawCommentsPayload>(
@@ -281,14 +462,62 @@ export const OsdOverlayPage: React.FC = () => {
     };
   }, []);
 
+  // OSD 唤醒或打开监控/详情面板时立即刷入最近一次 tick 遥测，保证数据零陈旧
+  useEffect(() => {
+    const tick = latestTickRef.current;
+    if (!tick) return;
+    if (
+      !osdVisible &&
+      activePanel !== 'network' &&
+      activePanel !== 'info' &&
+      activePanel !== 'videoPro'
+    ) {
+      return;
+    }
+    setSync((curr) => {
+      if (!curr) return curr;
+      return {
+        ...curr,
+        duration: tick.duration,
+        paused: tick.paused,
+        playbackRate: tick.playbackRate,
+        networkSpeed: tick.networkSpeed,
+        speedHistory: tick.speedHistory,
+        isLoading: tick.isLoading,
+        isBuffering: tick.isBuffering,
+        hasFirstFrame: tick.hasFirstFrame,
+        showSkipIntro: tick.showSkipIntro,
+        autoNextCountdown: tick.autoNextCountdown,
+        outroToast: tick.outroToast,
+        telemetry: {
+          ...curr.telemetry,
+          ...tick.telemetry,
+        },
+      };
+    });
+  }, [osdVisible, activePanel]);
+
   // 浮层侧本地 Web Worker 格式化原始弹幕（严格不依赖 visible/opacity/speed/area/maxLines/bottomMargin/showHeatmap）
   const disabledDanmuSourcesKey = (sync?.disabledDanmuSources || []).join(',');
   const blockedWordsKey = danmakuSettings.blockedWords.join('\u0000');
   const overlayTransformSeqRef = useRef(0);
+  const overlayHeatmapSeqRef = useRef(0);
+  const overlayDurationRef = useRef(sync?.duration ?? 0);
+  const overlayShowHeatmapRef = useRef(
+    hasSyncedStore ? danmakuSettings.showHeatmap : sync?.showHeatmap ?? true
+  );
+  overlayDurationRef.current = sync?.duration ?? 0;
+  overlayShowHeatmapRef.current = hasSyncedStore
+    ? danmakuSettings.showHeatmap
+    : sync?.showHeatmap ?? true;
+
   useEffect(() => {
     if (rawComments.length === 0) {
       overlayTransformSeqRef.current += 1;
+      overlayHeatmapSeqRef.current += 1;
       setComments([]);
+      setOverlayHeatmap([]);
+      setOverlayPeakPhrases([]);
       return;
     }
     const disabledSources = disabledDanmuSourcesKey
@@ -296,6 +525,9 @@ export const OsdOverlayPage: React.FC = () => {
       : [];
     const blockedWords = blockedWordsKey ? blockedWordsKey.split('\u0000') : [];
     const seq = ++overlayTransformSeqRef.current;
+    const heatSeq = ++overlayHeatmapSeqRef.current;
+    const liveDur = overlayDurationRef.current;
+    const wantHeatmap = overlayShowHeatmapRef.current && liveDur > 0;
     void runDanmakuTransformAsync({
       rawComments,
       options: {
@@ -311,9 +543,16 @@ export const OsdOverlayPage: React.FC = () => {
         disabledSources,
         mergeDuplicates: danmakuSettings.mergeDuplicates,
       },
+      durationSeconds: liveDur,
+      computeHeatmap: wantHeatmap,
     }).then((res) => {
+      if (res.superseded) return;
       if (seq === overlayTransformSeqRef.current) {
         setComments(res.formattedComments);
+      }
+      if (heatSeq === overlayHeatmapSeqRef.current && wantHeatmap) {
+        setOverlayHeatmap(res.heatmap || []);
+        setOverlayPeakPhrases(res.peakPhrases || []);
       }
     });
     return () => {
@@ -332,6 +571,54 @@ export const OsdOverlayPage: React.FC = () => {
     danmakuSettings.blockBottom,
     danmakuSettings.blockColor,
     danmakuSettings.mergeDuplicates,
+  ]);
+
+  const roundedOverlayDuration = Math.round(sync?.duration ?? 0);
+  const effectiveShowHeatmapForWorker = hasSyncedStore
+    ? danmakuSettings.showHeatmap
+    : sync?.showHeatmap ?? true;
+  useEffect(() => {
+    if (!effectiveShowHeatmapForWorker || rawComments.length === 0 || roundedOverlayDuration <= 0) {
+      overlayHeatmapSeqRef.current += 1;
+      setOverlayHeatmap([]);
+      setOverlayPeakPhrases([]);
+      return;
+    }
+    const disabledSources = disabledDanmuSourcesKey
+      ? disabledDanmuSourcesKey.split(',').filter(Boolean)
+      : [];
+    const blockedWords = blockedWordsKey ? blockedWordsKey.split('\u0000') : [];
+    const heatSeq = ++overlayHeatmapSeqRef.current;
+    void runDanmakuTransformAsync({
+      rawComments,
+      options: {
+        colorMode: danmakuSettings.colorMode,
+        blockScroll: danmakuSettings.blockScroll,
+        blockTop: danmakuSettings.blockTop,
+        blockBottom: danmakuSettings.blockBottom,
+        blockColor: danmakuSettings.blockColor,
+        blockedWords,
+        disabledSources,
+      },
+      durationSeconds: overlayDurationRef.current,
+      computeHeatmap: true,
+      heatmapOnly: true,
+    }).then((res) => {
+      if (res.superseded || heatSeq !== overlayHeatmapSeqRef.current) return;
+      setOverlayHeatmap(res.heatmap || []);
+      setOverlayPeakPhrases(res.peakPhrases || []);
+    });
+  }, [
+    rawComments,
+    roundedOverlayDuration,
+    effectiveShowHeatmapForWorker,
+    disabledDanmuSourcesKey,
+    blockedWordsKey,
+    danmakuSettings.colorMode,
+    danmakuSettings.blockScroll,
+    danmakuSettings.blockTop,
+    danmakuSettings.blockBottom,
+    danmakuSettings.blockColor,
   ]);
 
   // OSD 自动显隐：与主窗口保持一致（开启任意抽屉/菜单或暂停时不自动隐藏，闲置 3.5 秒淡出）
@@ -439,10 +726,14 @@ export const OsdOverlayPage: React.FC = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const state = syncRef.current;
       if (!state) return;
-      if (isProxyModalOpen) {
+      if (isProxyModalOpen || isDanmuServerModalOpen) {
         if (e.code === 'Escape') {
           e.preventDefault();
-          setIsProxyModalOpen(false);
+          if (isDanmuServerModalOpen) {
+            setIsDanmuServerModalOpen(false);
+          } else if (isProxyModalOpen) {
+            setIsProxyModalOpen(false);
+          }
         }
         return;
       }
@@ -592,7 +883,13 @@ export const OsdOverlayPage: React.FC = () => {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (isProxyModalOpen) return;
+      if (
+        (isProxyModalOpen || isDanmuServerModalOpen) &&
+        !longPressTimerRef.current &&
+        !longPressActiveRef.current
+      ) {
+        return;
+      }
       if (e.code === 'ArrowRight') {
         if (longPressTimerRef.current) {
           window.clearTimeout(longPressTimerRef.current);
@@ -632,7 +929,14 @@ export const OsdOverlayPage: React.FC = () => {
         send({ type: 'rate-temp', rate: null });
       }
     };
-  }, [resetHideTimer, send, contextMenu.visible, isProxyModalOpen, activePanel]);
+  }, [
+    resetHideTimer,
+    send,
+    contextMenu.visible,
+    isProxyModalOpen,
+    isDanmuServerModalOpen,
+    activePanel,
+  ]);
 
   const effectiveDanmakuStyle = hasSyncedStore ? danmakuSettings : sync?.danmakuStyle;
   const effectiveDanmakuVisible = hasSyncedStore
@@ -702,6 +1006,61 @@ export const OsdOverlayPage: React.FC = () => {
         isSeeking={Boolean(sync.telemetry?.isSeeking)}
       />
 
+      {/* 全屏态切集/切线/重载/MKV 切片加载反馈（覆盖在 g_mpv_window 之上，高不透明深色底） */}
+      {sync.isLoading && (
+        <div className="fixed inset-0 z-[15] flex items-center justify-center pointer-events-none">
+          <div className="pointer-events-auto max-w-md mx-4 px-5 py-4 rounded-2xl bg-[#0B0E17]/95 border border-white/15 text-white flex flex-col items-center text-center space-y-2.5">
+            <div className="flex items-center space-x-2.5">
+              <Loader2 className="w-5 h-5 text-white animate-spin shrink-0" />
+              <span className="text-sm font-semibold truncate max-w-[260px]">
+                {sync.title || '正在加载视频...'}
+              </span>
+            </div>
+            <div className="text-xs text-white/70 font-mono tabular-nums">
+              {sync.telemetry?.isSeeking
+                ? '正在定位播放位置...'
+                : sync.networkSpeed > 0
+                ? `加载中 · ${formatOverlaySpeed(sync.networkSpeed)}`
+                : '正在连接媒体流...'}
+            </div>
+            {sync.stallNotice && (
+              <div className="text-xs text-amber-300 leading-relaxed max-w-sm">
+                {sync.stallNotice}
+              </div>
+            )}
+            {sync.stallNotice && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {sync.canQuickMkvSlice && (
+                  <button
+                    type="button"
+                    onClick={() => send({ type: 'quick-mkv-slice' })}
+                    className="px-3 py-1.5 rounded-lg bg-white text-[#1D1D1F] hover:bg-white/90 text-xs font-semibold transition cursor-pointer"
+                  >
+                    快速定位切流
+                  </button>
+                )}
+                {(sync.initialTimeSeconds ?? 0) > 10 && (
+                  <button
+                    type="button"
+                    onClick={() => send({ type: 'play-from-start' })}
+                    className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium transition cursor-pointer"
+                  >
+                    从 00:00 播放
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => send({ type: 'start-relay' })}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium transition cursor-pointer"
+                >
+                  中转重试
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <DanmakuLayer
         bridge={bridgeRef.current}
         comments={comments}
@@ -724,15 +1083,15 @@ export const OsdOverlayPage: React.FC = () => {
         onCancelAutoNext={() => send({ type: 'cancel-auto-next' })}
       />
 
-      <PlayerOsd
+      <OverlayPlayerOsdWithLiveTime
         overlayMode
+        disableCenterClick={sync.isLoading}
         dimBottomBar={isSubPosPreviewing}
         onBottomBarMetricsChange={setBottomSafeMaxSubPos}
         title={sync.title}
         subtitle={sync.subtitle}
         visible={osdVisible || sync.isLoading}
         paused={sync.paused}
-        currentTime={sync.currentTime}
         duration={sync.duration}
         volume={sync.volume}
         playbackRate={sync.playbackRate}
@@ -742,8 +1101,10 @@ export const OsdOverlayPage: React.FC = () => {
         networkSpeed={sync.networkSpeed}
         proxyInfo={sync.proxyInfo}
         chapters={sync.chapters}
-        danmakuHeatmap={sync.danmakuHeatmap}
-        danmakuPeakPhrases={sync.danmakuPeakPhrases}
+        danmakuHeatmap={rawComments.length > 0 ? overlayHeatmap : sync.danmakuHeatmap}
+        danmakuPeakPhrases={
+          rawComments.length > 0 ? overlayPeakPhrases : sync.danmakuPeakPhrases
+        }
         showHeatmap={effectiveShowHeatmap}
         abLoopA={sync.abLoopA}
         abLoopB={sync.abLoopB}
@@ -803,8 +1164,12 @@ export const OsdOverlayPage: React.FC = () => {
         onSelectSubtitleTrack={(id) => send({ type: 'select-subtitle', id })}
         onToggleWindowMode={() => send({ type: 'toggle-window-mode' })}
         onToggleFullscreen={() => send({ type: 'toggle-fullscreen' })}
-        onMarkIntroEnd={() => send({ type: 'mark-intro-end', seconds: sync.currentTime })}
-        onMarkOutroStart={() => send({ type: 'mark-outro-start', seconds: sync.currentTime })}
+        onMarkIntroEnd={() =>
+          send({ type: 'mark-intro-end', seconds: usePlaybackTimeStore.getState().currentTime })
+        }
+        onMarkOutroStart={() =>
+          send({ type: 'mark-outro-start', seconds: usePlaybackTimeStore.getState().currentTime })
+        }
         onClearSkipSegment={(field) => send({ type: 'clear-skip', field })}
         onUpdateSkipSettings={(patch) => send({ type: 'update-skip-settings', patch })}
         onVideoClick={handleVideoClick}
@@ -858,13 +1223,60 @@ export const OsdOverlayPage: React.FC = () => {
 
       {/* 弹幕加载或绑定提示 Toast */}
       {sync.danmuToast && (
-        <div className="fixed top-20 right-6 z-40 max-w-md bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-black/[0.12] dark:border-white/[0.14] text-[#1D1D1F] dark:text-white text-xs px-4 py-2.5 rounded-xl flex items-center space-x-2.5 animate-in fade-in slide-in-from-top-2">
+        <div
+          className={`fixed ${
+            sync.stallSwitchHint?.visible ? 'top-36' : 'top-20'
+          } right-6 z-40 max-w-md bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-black/[0.12] dark:border-white/[0.14] text-[#1D1D1F] dark:text-white text-xs px-4 py-2.5 rounded-xl flex items-center space-x-2.5 animate-in fade-in slide-in-from-top-2`}
+        >
           <span className="w-2 h-2 rounded-full bg-[#1D1D1F] dark:bg-white animate-ping flex-shrink-0" />
           <span className="font-medium truncate">{sync.danmuToast}</span>
         </div>
       )}
 
       <SkipNoticeToast message={sync.skipNotice ?? null} />
+
+      {/* 跨服本地观影账本续播轻提示 */}
+      {sync.ledgerResumePrompt &&
+        sync.item &&
+        sync.ledgerResumePrompt.itemId === sync.item.Id && (
+          <div className="fixed bottom-24 left-6 z-40 max-w-md bg-[#0B0E17]/95 border border-white/15 text-white text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2">
+            <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <div className="min-w-0 leading-snug">
+              {sync.ledgerResumePrompt.autoApplied ? (
+                <span className="text-white/90">
+                  已按「{sync.ledgerResumePrompt.suggestion.record.sourceServerName}」进度续播至{' '}
+                  <strong className="font-mono text-white">
+                    {formatTime(sync.ledgerResumePrompt.suggestion.resumeSeconds)}
+                  </strong>
+                </span>
+              ) : (
+                <span className="text-white/90">
+                  上次在「{sync.ledgerResumePrompt.suggestion.record.sourceServerName}」看到{' '}
+                  <strong className="font-mono text-white mx-0.5">
+                    {formatTime(sync.ledgerResumePrompt.suggestion.resumeSeconds)}
+                  </strong>
+                </span>
+              )}
+            </div>
+            {!sync.ledgerResumePrompt.autoApplied && (
+              <button
+                type="button"
+                onClick={() => send({ type: 'apply-ledger-resume' })}
+                className="px-2.5 py-1 rounded-lg bg-white text-[#1D1D1F] hover:bg-white/90 font-semibold transition cursor-pointer shrink-0"
+              >
+                跳至进度
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => send({ type: 'dismiss-ledger-resume' })}
+              title="忽略"
+              className="p-1 rounded-md text-white/60 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
       {/* 卡顿线路拥堵无感热切提示胶囊 */}
       {sync.stallSwitchHint?.visible && (
@@ -949,12 +1361,15 @@ export const OsdOverlayPage: React.FC = () => {
 
       {/* 右侧专注面板 1: 弹幕控制中心 */}
       {sync.item && (
-        <DanmakuDrawer
+        <OverlayDanmakuDrawerWithLiveTime
           isOpen={activePanel === 'danmaku'}
           onClose={() => setActivePanel('none')}
+          isServerModalOpen={isDanmuServerModalOpen}
+          onServerModalOpenChange={setIsDanmuServerModalOpen}
           bridge={bridgeRef.current}
           itemId={sync.item.Id}
           seriesId={sync.item.SeriesId}
+          seasonNumber={sync.item.ParentIndexNumber}
           itemTitle={sync.item.Name}
           seriesName={sync.item.SeriesName}
           episodeNumber={sync.item.IndexNumber}
@@ -971,7 +1386,6 @@ export const OsdOverlayPage: React.FC = () => {
             send({ type: 'toggle-danmu-source', platform })
           }
           rawComments={rawComments}
-          currentTime={activePanel === 'danmaku' ? Math.floor(sync.currentTime) : 0}
           onSeekToTime={(sec) => send({ type: 'seek', seconds: sec })}
           onCommentsLoaded={(newComments, sourceDuration, meta) =>
             send({
@@ -1052,6 +1466,7 @@ export const OsdOverlayPage: React.FC = () => {
           telemetry={sync.telemetry || {}}
           proxyInfo={sync.proxyInfo ?? null}
           proxyOverride={sync.proxyOverride || 'follow'}
+          redirectHosts={sync.redirectHosts}
           onChangeProxyOverride={(mode) => send({ type: 'change-proxy-override', mode })}
           onReloadStream={() => send({ type: 'reload-stream' })}
           onOpenProxySettings={() => setIsProxyModalOpen(true)}
@@ -1060,14 +1475,13 @@ export const OsdOverlayPage: React.FC = () => {
 
       {/* 居中浮层 5: 实时硬解与媒体技术信息 HUD */}
       {activePanel === 'info' && sync.item && (
-        <PlaybackInfoModal
+        <OverlayPlaybackInfoModalWithLiveTime
           isOpen
           onClose={() => setActivePanel('none')}
           item={sync.item}
           mediaSource={sync.mediaSource ?? null}
           streamUrl={sync.streamUrl ?? null}
           engineType={sync.engineType || 'mpv'}
-          currentTime={sync.currentTime}
           duration={sync.duration}
           playbackRate={sync.playbackRate}
           audioTracks={sync.audioTracks}

@@ -12,7 +12,7 @@ import {
   normalizeServerUrl,
   ticksToSeconds,
 } from './embyClient';
-import { LyricLine, parseEmbyLyricsResponse } from '../music/lyricsUtils';
+import { ParsedLyrics, parseEmbyLyricsResponse } from '../music/lyricsUtils';
 
 export type MusicSearchFilterType = 'All' | 'Audio' | 'MusicAlbum' | 'MusicArtist' | 'Playlist';
 
@@ -137,7 +137,31 @@ export async function getLatestMusicAlbums(
       }
     }
   }
-  return merged.slice(0, limit);
+  return sortMergedMusicItems(merged, 'DateCreated', 'Descending').slice(0, limit);
+}
+
+function sortMergedMusicItems(
+  items: EmbyItem[],
+  sortBy: string,
+  sortOrder: 'Ascending' | 'Descending'
+): EmbyItem[] {
+  const dir = sortOrder === 'Ascending' ? 1 : -1;
+  return [...items].sort((a, b) => {
+    if (sortBy === 'ProductionYear') {
+      const ya = a.ProductionYear || 0;
+      const yb = b.ProductionYear || 0;
+      if (ya !== yb) return (ya - yb) * dir;
+    } else if (sortBy === 'DateCreated') {
+      const da = a.DateCreated ? Date.parse(a.DateCreated) : 0;
+      const db = b.DateCreated ? Date.parse(b.DateCreated) : 0;
+      if (da !== db) return (da - db) * dir;
+    } else if (sortBy === 'DatePlayed') {
+      const pa = a.UserData?.LastPlayedDate ? Date.parse(a.UserData.LastPlayedDate) : 0;
+      const pb = b.UserData?.LastPlayedDate ? Date.parse(b.UserData.LastPlayedDate) : 0;
+      if (pa !== pb) return (pa - pb) * dir;
+    }
+    return (a.Name || '').localeCompare(b.Name || '') * dir;
+  });
 }
 
 /**
@@ -160,23 +184,57 @@ export async function getMusicAlbums(
   const parentIds = await resolveScopedMusicParentIds(serverUrl, userId, accessToken, opts.parentId);
   if (parentIds.length === 0) return { Items: [], TotalRecordCount: 0 };
 
-  const parentParam = parentIds.length === 1 ? `&ParentId=${encodeURIComponent(parentIds[0])}` : '';
   const sortBy = opts.sortBy || 'DateCreated';
   const sortOrder = opts.sortOrder || 'Descending';
   const startIndex = opts.startIndex || 0;
   const limit = opts.limit || 48;
 
-  const url = `${base}/emby/Users/${userId}/Items?IncludeItemTypes=MusicAlbum${parentParam}&Recursive=true&SortBy=${encodeURIComponent(sortBy)}&SortOrder=${sortOrder}&StartIndex=${startIndex}&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
-  const res = await httpClient(url, {
-    method: 'GET',
-    headers,
-  });
-  if (!res.ok) throw new Error(`获取专辑列表失败: ${res.status}`);
-  const data = await res.json();
-  const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictMusicAlbum);
+  if (parentIds.length === 1) {
+    const url = `${base}/emby/Users/${userId}/Items?IncludeItemTypes=MusicAlbum&ParentId=${encodeURIComponent(parentIds[0])}&Recursive=true&SortBy=${encodeURIComponent(sortBy)}&SortOrder=${sortOrder}&StartIndex=${startIndex}&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
+    const res = await httpClient(url, { method: 'GET', headers });
+    if (!res.ok) throw new Error(`获取专辑列表失败: ${res.status}`);
+    const data = await res.json();
+    const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictMusicAlbum);
+    return {
+      Items: filtered,
+      TotalRecordCount: typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+    };
+  }
+
+  // 多音乐库时必须按各 ParentId 并发扇出，严禁丢弃 ParentId 导致跨库泄漏
+  const fetchCap = Math.min(500, startIndex + limit);
+  const settled = await Promise.allSettled(
+    parentIds.map(async (pid) => {
+      const url = `${base}/emby/Users/${userId}/Items?IncludeItemTypes=MusicAlbum&ParentId=${encodeURIComponent(pid)}&Recursive=true&SortBy=${encodeURIComponent(sortBy)}&SortOrder=${sortOrder}&StartIndex=0&Limit=${fetchCap}&Fields=${MUSIC_ITEM_FIELDS}`;
+      const res = await httpClient(url, { method: 'GET', headers });
+      if (!res.ok) return { items: [] as EmbyItem[], total: 0 };
+      const data = await res.json();
+      const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictMusicAlbum);
+      return {
+        items: filtered,
+        total: typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+      };
+    })
+  );
+
+  const seen = new Set<string>();
+  const merged: EmbyItem[] = [];
+  let totalSum = 0;
+  for (const r of settled) {
+    if (r.status === 'fulfilled') {
+      totalSum += r.value.total;
+      for (const it of r.value.items) {
+        if (!seen.has(it.Id)) {
+          seen.add(it.Id);
+          merged.push(it);
+        }
+      }
+    }
+  }
+  const sorted = sortMergedMusicItems(merged, sortBy, sortOrder);
   return {
-    Items: filtered,
-    TotalRecordCount: typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+    Items: sorted.slice(startIndex, startIndex + limit),
+    TotalRecordCount: Math.max(sorted.length, totalSum),
   };
 }
 
@@ -200,37 +258,73 @@ export async function getMusicArtists(
   const parentIds = await resolveScopedMusicParentIds(serverUrl, userId, accessToken, opts.parentId);
   if (parentIds.length === 0) return { Items: [], TotalRecordCount: 0 };
 
-  const parentParam = parentIds.length === 1 ? `&ParentId=${encodeURIComponent(parentIds[0])}` : '';
   const sortBy = opts.sortBy || 'SortName';
   const sortOrder = opts.sortOrder || 'Ascending';
   const startIndex = opts.startIndex || 0;
   const limit = opts.limit || 48;
 
-  try {
-    const albumArtistsUrl = `${base}/emby/Artists/AlbumArtists?UserId=${userId}${parentParam}&SortBy=${encodeURIComponent(sortBy)}&SortOrder=${sortOrder}&StartIndex=${startIndex}&Limit=${limit}&Fields=PrimaryImageAspectRatio,Overview,ImageTags,BackdropImageTags,Genres,UserData`;
-    const res = await httpClient(albumArtistsUrl, { method: 'GET', headers });
-    if (res.ok) {
-      const data = await res.json();
-      const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictMusicArtist);
-      if (filtered.length > 0) {
-        return {
-          Items: filtered,
-          TotalRecordCount: typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
-        };
+  const fetchForParent = async (
+    pid: string,
+    reqStart: number,
+    reqLimit: number
+  ): Promise<{ Items: EmbyItem[]; TotalRecordCount: number }> => {
+    const parentParam = `&ParentId=${encodeURIComponent(pid)}`;
+    try {
+      const albumArtistsUrl = `${base}/emby/Artists/AlbumArtists?UserId=${userId}${parentParam}&SortBy=${encodeURIComponent(sortBy)}&SortOrder=${sortOrder}&StartIndex=${reqStart}&Limit=${reqLimit}&Fields=PrimaryImageAspectRatio,Overview,ImageTags,BackdropImageTags,Genres,UserData`;
+      const res = await httpClient(albumArtistsUrl, { method: 'GET', headers });
+      if (res.ok) {
+        const data = await res.json();
+        const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictMusicArtist);
+        if (filtered.length > 0) {
+          return {
+            Items: filtered,
+            TotalRecordCount:
+              typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+          };
+        }
       }
+    } catch (e) {
+      console.warn('[getMusicArtists AlbumArtists fallback]', e);
     }
-  } catch (e) {
-    console.warn('[getMusicArtists AlbumArtists fallback]', e);
+
+    const artistsUrl = `${base}/emby/Artists?UserId=${userId}${parentParam}&SortBy=${encodeURIComponent(sortBy)}&SortOrder=${sortOrder}&StartIndex=${reqStart}&Limit=${reqLimit}&Fields=PrimaryImageAspectRatio,Overview,ImageTags,BackdropImageTags,Genres,UserData`;
+    const res = await httpClient(artistsUrl, { method: 'GET', headers });
+    if (!res.ok) throw new Error(`获取艺术家列表失败: ${res.status}`);
+    const data = await res.json();
+    const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictMusicArtist);
+    return {
+      Items: filtered,
+      TotalRecordCount:
+        typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+    };
+  };
+
+  if (parentIds.length === 1) {
+    return fetchForParent(parentIds[0], startIndex, limit);
   }
 
-  const artistsUrl = `${base}/emby/Artists?UserId=${userId}${parentParam}&SortBy=${encodeURIComponent(sortBy)}&SortOrder=${sortOrder}&StartIndex=${startIndex}&Limit=${limit}&Fields=PrimaryImageAspectRatio,Overview,ImageTags,BackdropImageTags,Genres,UserData`;
-  const res = await httpClient(artistsUrl, { method: 'GET', headers });
-  if (!res.ok) throw new Error(`获取艺术家列表失败: ${res.status}`);
-  const data = await res.json();
-  const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictMusicArtist);
+  const fetchCap = Math.min(500, startIndex + limit);
+  const settled = await Promise.allSettled(
+    parentIds.map((pid) => fetchForParent(pid, 0, fetchCap))
+  );
+  const seen = new Set<string>();
+  const merged: EmbyItem[] = [];
+  let totalSum = 0;
+  for (const r of settled) {
+    if (r.status === 'fulfilled') {
+      totalSum += r.value.TotalRecordCount;
+      for (const it of r.value.Items) {
+        if (!seen.has(it.Id)) {
+          seen.add(it.Id);
+          merged.push(it);
+        }
+      }
+    }
+  }
+  const sorted = sortMergedMusicItems(merged, sortBy, sortOrder);
   return {
-    Items: filtered,
-    TotalRecordCount: typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+    Items: sorted.slice(startIndex, startIndex + limit),
+    TotalRecordCount: Math.max(sorted.length, totalSum),
   };
 }
 
@@ -261,7 +355,7 @@ export async function getMusicPlaylists(
 }
 
 /**
- * 获取我喜欢的歌曲
+ * 获取我喜欢的歌曲（严格限定音乐库 ParentId 范围，防止收藏的有声书泄漏）
  */
 export async function getFavoriteMusicSongs(
   serverUrl: string,
@@ -270,24 +364,64 @@ export async function getFavoriteMusicSongs(
   opts: { startIndex?: number; limit?: number } = {}
 ): Promise<{ Items: EmbyItem[]; TotalRecordCount: number }> {
   const base = normalizeServerUrl(serverUrl);
+  const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
+  const parentIds = await resolveScopedMusicParentIds(serverUrl, userId, accessToken);
+  if (parentIds.length === 0) return { Items: [], TotalRecordCount: 0 };
+
   const startIndex = opts.startIndex || 0;
   const limit = opts.limit || 100;
-  const url = `${base}/emby/Users/${userId}/Items?IncludeItemTypes=Audio&MediaTypes=Audio&Filters=IsFavorite&Recursive=true&SortBy=DateCreated&SortOrder=Descending&StartIndex=${startIndex}&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
-  const res = await httpClient(url, {
-    method: 'GET',
-    headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-  });
-  if (!res.ok) throw new Error(`获取喜欢歌曲失败: ${res.status}`);
-  const data = await res.json();
-  const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+
+  if (parentIds.length === 1) {
+    const url = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(parentIds[0])}&IncludeItemTypes=Audio&MediaTypes=Audio&Filters=IsFavorite&Recursive=true&SortBy=DateCreated&SortOrder=Descending&StartIndex=${startIndex}&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
+    const res = await httpClient(url, { method: 'GET', headers });
+    if (!res.ok) throw new Error(`获取喜欢歌曲失败: ${res.status}`);
+    const data = await res.json();
+    const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+    return {
+      Items: filtered,
+      TotalRecordCount:
+        typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+    };
+  }
+
+  const fetchCap = Math.min(500, startIndex + limit);
+  const settled = await Promise.allSettled(
+    parentIds.map(async (pid) => {
+      const url = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(pid)}&IncludeItemTypes=Audio&MediaTypes=Audio&Filters=IsFavorite&Recursive=true&SortBy=DateCreated&SortOrder=Descending&StartIndex=0&Limit=${fetchCap}&Fields=${MUSIC_ITEM_FIELDS}`;
+      const res = await httpClient(url, { method: 'GET', headers });
+      if (!res.ok) return { items: [] as EmbyItem[], total: 0 };
+      const data = await res.json();
+      const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+      return {
+        items: filtered,
+        total: typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+      };
+    })
+  );
+
+  const seen = new Set<string>();
+  const merged: EmbyItem[] = [];
+  let totalSum = 0;
+  for (const r of settled) {
+    if (r.status === 'fulfilled') {
+      totalSum += r.value.total;
+      for (const it of r.value.items) {
+        if (!seen.has(it.Id)) {
+          seen.add(it.Id);
+          merged.push(it);
+        }
+      }
+    }
+  }
+  const sorted = sortMergedMusicItems(merged, 'DateCreated', 'Descending');
   return {
-    Items: filtered,
-    TotalRecordCount: typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : filtered.length,
+    Items: sorted.slice(startIndex, startIndex + limit),
+    TotalRecordCount: Math.max(sorted.length, totalSum),
   };
 }
 
 /**
- * 获取最近播放的音乐曲目
+ * 获取最近播放的音乐曲目（多音乐库按 ParentId 扇出）
  */
 export async function getRecentlyPlayedMusic(
   serverUrl: string,
@@ -296,21 +430,44 @@ export async function getRecentlyPlayedMusic(
   limit = 12
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
+  const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
   const parentIds = await resolveScopedMusicParentIds(serverUrl, userId, accessToken);
   if (parentIds.length === 0) return [];
-  const parentParam = parentIds.length === 1 ? `&ParentId=${encodeURIComponent(parentIds[0])}` : '';
-  const url = `${base}/emby/Users/${userId}/Items?IncludeItemTypes=Audio&MediaTypes=Audio${parentParam}&Recursive=true&SortBy=DatePlayed&SortOrder=Descending&Filters=IsPlayed&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
-  const res = await httpClient(url, {
-    method: 'GET',
-    headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-  });
-  if (!res.ok) return [];
-  const data = await res.json();
-  return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+
+  if (parentIds.length === 1) {
+    const url = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(parentIds[0])}&IncludeItemTypes=Audio&MediaTypes=Audio&Recursive=true&SortBy=DatePlayed&SortOrder=Descending&Filters=IsPlayed&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
+    const res = await httpClient(url, { method: 'GET', headers });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+  }
+
+  const settled = await Promise.allSettled(
+    parentIds.map(async (pid) => {
+      const url = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(pid)}&IncludeItemTypes=Audio&MediaTypes=Audio&Recursive=true&SortBy=DatePlayed&SortOrder=Descending&Filters=IsPlayed&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
+      const res = await httpClient(url, { method: 'GET', headers });
+      if (!res.ok) return [] as EmbyItem[];
+      const data = await res.json();
+      return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+    })
+  );
+  const seen = new Set<string>();
+  const merged: EmbyItem[] = [];
+  for (const r of settled) {
+    if (r.status === 'fulfilled') {
+      for (const it of r.value) {
+        if (!seen.has(it.Id)) {
+          seen.add(it.Id);
+          merged.push(it);
+        }
+      }
+    }
+  }
+  return sortMergedMusicItems(merged, 'DatePlayed', 'Descending').slice(0, limit);
 }
 
 /**
- * 随机获取一批音乐曲目（用于随心听/随机漫游）
+ * 随机获取一批音乐曲目（用于随心听/随机漫游，多音乐库按 ParentId 扇出）
  */
 export async function getRandomMusicTracks(
   serverUrl: string,
@@ -320,17 +477,45 @@ export async function getRandomMusicTracks(
   limit = 40
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
+  const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
   const parentIds = await resolveScopedMusicParentIds(serverUrl, userId, accessToken, parentId);
   if (parentIds.length === 0) return [];
-  const parentParam = parentIds.length === 1 ? `&ParentId=${encodeURIComponent(parentIds[0])}` : '';
-  const url = `${base}/emby/Users/${userId}/Items?IncludeItemTypes=Audio&MediaTypes=Audio${parentParam}&Recursive=true&SortBy=Random&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
-  const res = await httpClient(url, {
-    method: 'GET',
-    headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-  });
-  if (!res.ok) throw new Error(`获取随机曲目失败: ${res.status}`);
-  const data = await res.json();
-  return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+
+  if (parentIds.length === 1) {
+    const url = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(parentIds[0])}&IncludeItemTypes=Audio&MediaTypes=Audio&Recursive=true&SortBy=Random&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
+    const res = await httpClient(url, { method: 'GET', headers });
+    if (!res.ok) throw new Error(`获取随机曲目失败: ${res.status}`);
+    const data = await res.json();
+    return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+  }
+
+  const perLibLimit = Math.max(10, Math.ceil(limit / parentIds.length) + 5);
+  const settled = await Promise.allSettled(
+    parentIds.map(async (pid) => {
+      const url = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(pid)}&IncludeItemTypes=Audio&MediaTypes=Audio&Recursive=true&SortBy=Random&Limit=${perLibLimit}&Fields=${MUSIC_ITEM_FIELDS}`;
+      const res = await httpClient(url, { method: 'GET', headers });
+      if (!res.ok) return [] as EmbyItem[];
+      const data = await res.json();
+      return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
+    })
+  );
+  const seen = new Set<string>();
+  const merged: EmbyItem[] = [];
+  for (const r of settled) {
+    if (r.status === 'fulfilled') {
+      for (const it of r.value) {
+        if (!seen.has(it.Id)) {
+          seen.add(it.Id);
+          merged.push(it);
+        }
+      }
+    }
+  }
+  for (let i = merged.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [merged[i], merged[j]] = [merged[j], merged[i]];
+  }
+  return merged.slice(0, limit);
 }
 
 /**
@@ -353,7 +538,7 @@ export async function getMusicItemDetail(
 }
 
 /**
- * 获取专辑内全部曲目（按碟片与曲序排列）
+ * 获取专辑内全部曲目（按碟片与曲序排列，严格过滤音频）
  */
 export async function getAlbumTracks(
   serverUrl: string,
@@ -362,14 +547,14 @@ export async function getAlbumTracks(
   accessToken: string
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
-  const url = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(albumId)}&IncludeItemTypes=Audio&Recursive=true&SortBy=ParentIndexNumber,IndexNumber,SortName&Fields=${MUSIC_ITEM_FIELDS}`;
+  const url = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(albumId)}&IncludeItemTypes=Audio&MediaTypes=Audio&Recursive=true&SortBy=ParentIndexNumber,IndexNumber,SortName&Fields=${MUSIC_ITEM_FIELDS}`;
   const res = await httpClient(url, {
     method: 'GET',
     headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
   });
   if (!res.ok) throw new Error(`获取专辑曲目失败: ${res.status}`);
   const data = await res.json();
-  return data.Items || [];
+  return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
 }
 
 /**
@@ -388,8 +573,9 @@ export async function getArtistAlbums(
   const res = await httpClient(primaryUrl, { method: 'GET', headers });
   if (res.ok) {
     const data = await res.json();
-    if (Array.isArray(data.Items) && data.Items.length > 0) {
-      return data.Items;
+    const filtered = ((data.Items || []) as EmbyItem[]).filter(isStrictMusicAlbum);
+    if (filtered.length > 0) {
+      return filtered;
     }
   }
 
@@ -397,11 +583,11 @@ export async function getArtistAlbums(
   const fallbackRes = await httpClient(fallbackUrl, { method: 'GET', headers });
   if (!fallbackRes.ok) return [];
   const fallbackData = await fallbackRes.json();
-  return fallbackData.Items || [];
+  return ((fallbackData.Items || []) as EmbyItem[]).filter(isStrictMusicAlbum);
 }
 
 /**
- * 获取艺术家热门歌曲
+ * 获取艺术家热门歌曲（严格过滤音频）
  */
 export async function getArtistTopTracks(
   serverUrl: string,
@@ -411,18 +597,18 @@ export async function getArtistTopTracks(
   limit = 15
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
-  const url = `${base}/emby/Users/${userId}/Items?ArtistIds=${encodeURIComponent(artistId)}&IncludeItemTypes=Audio&Recursive=true&SortBy=PlayCount,SortName&SortOrder=Descending&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
+  const url = `${base}/emby/Users/${userId}/Items?ArtistIds=${encodeURIComponent(artistId)}&IncludeItemTypes=Audio&MediaTypes=Audio&Recursive=true&SortBy=PlayCount,SortName&SortOrder=Descending&Limit=${limit}&Fields=${MUSIC_ITEM_FIELDS}`;
   const res = await httpClient(url, {
     method: 'GET',
     headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
   });
   if (!res.ok) return [];
   const data = await res.json();
-  return data.Items || [];
+  return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
 }
 
 /**
- * 获取歌单内的歌曲列表
+ * 获取歌单内的歌曲列表（严格过滤音频）
  */
 export async function getPlaylistTracks(
   serverUrl: string,
@@ -432,18 +618,18 @@ export async function getPlaylistTracks(
 ): Promise<EmbyItem[]> {
   const base = normalizeServerUrl(serverUrl);
   const headers = buildEmbyHeaders(userId, accessToken, { serverUrl: base });
-  const url = `${base}/emby/Playlists/${encodeURIComponent(playlistId)}/Items?UserId=${userId}&Fields=${MUSIC_ITEM_FIELDS}`;
+  const url = `${base}/emby/Playlists/${encodeURIComponent(playlistId)}/Items?UserId=${userId}&MediaTypes=Audio&Fields=${MUSIC_ITEM_FIELDS}`;
   const res = await httpClient(url, { method: 'GET', headers });
   if (res.ok) {
     const data = await res.json();
-    return (data.Items || []).filter((it: EmbyItem) => it.Type === 'Audio' || it.MediaType === 'Audio');
+    return ((data.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
   }
 
-  const fallbackUrl = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(playlistId)}&IncludeItemTypes=Audio&Fields=${MUSIC_ITEM_FIELDS}`;
+  const fallbackUrl = `${base}/emby/Users/${userId}/Items?ParentId=${encodeURIComponent(playlistId)}&IncludeItemTypes=Audio&MediaTypes=Audio&Fields=${MUSIC_ITEM_FIELDS}`;
   const fallbackRes = await httpClient(fallbackUrl, { method: 'GET', headers });
   if (!fallbackRes.ok) throw new Error(`获取歌单曲目失败: ${fallbackRes.status}`);
   const fallbackData = await fallbackRes.json();
-  return fallbackData.Items || [];
+  return ((fallbackData.Items || []) as EmbyItem[]).filter(isStrictAudioTrack);
 }
 
 /**
@@ -513,7 +699,7 @@ export async function getAudioLyrics(
   userId: string,
   itemId: string,
   accessToken: string
-): Promise<LyricLine[]> {
+): Promise<ParsedLyrics> {
   const base = normalizeServerUrl(serverUrl);
   const url = `${base}/emby/Audio/${encodeURIComponent(itemId)}/Lyrics`;
   try {
@@ -521,7 +707,7 @@ export async function getAudioLyrics(
       method: 'GET',
       headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { synced: false, lines: [] };
     const contentType = res.headers.get('content-type') || '';
     if (contentType.includes('application/json')) {
       const json = await res.json();
@@ -535,7 +721,7 @@ export async function getAudioLyrics(
       return parseEmbyLyricsResponse(text);
     }
   } catch {
-    return [];
+    return { synced: false, lines: [] };
   }
 }
 
@@ -735,15 +921,16 @@ export async function searchMusicItems(
     );
   }
 
-  // 3. 艺术家模糊搜索接口补充（限定音乐库）
+  // 3. 艺术家模糊搜索接口补充（严格按每个音乐库 ParentId 扇出，绝不丢弃 ParentId）
   if ((params.filterType === 'All' || params.filterType === 'MusicArtist') && targetViews.length > 0) {
-    const parentParam = targetViews.length === 1 ? `&ParentId=${encodeURIComponent(targetViews[0].Id)}` : '';
-    const artistUrl = `${base}/emby/Artists?UserId=${userId}${parentParam}&SearchTerm=${encodedTerm}&Limit=20&Fields=PrimaryImageAspectRatio,ImageTags,Overview,UserData`;
-    tasks.push(
-      httpClient(artistUrl, { method: 'GET', headers, signal: params.signal })
-        .then(async (res) => (res.ok ? (await res.json()).Items || [] : []))
-        .catch(() => [])
-    );
+    for (const v of targetViews) {
+      const artistUrl = `${base}/emby/Artists?UserId=${userId}&ParentId=${encodeURIComponent(v.Id)}&SearchTerm=${encodedTerm}&Limit=20&Fields=PrimaryImageAspectRatio,ImageTags,Overview,UserData`;
+      tasks.push(
+        httpClient(artistUrl, { method: 'GET', headers, signal: params.signal })
+          .then(async (res) => (res.ok ? (await res.json()).Items || [] : []))
+          .catch(() => [])
+      );
+    }
   }
 
   const settled = await Promise.allSettled(tasks);

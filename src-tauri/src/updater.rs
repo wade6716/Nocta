@@ -22,6 +22,7 @@ pub const UPDATER_PROGRESS_EVENT: &str = "updater://progress";
 
 pub struct PendingUpdate {
     pub update: Update,
+    pub original_download_url: Url,
 }
 
 #[derive(Default)]
@@ -145,19 +146,17 @@ pub fn build_channel_endpoints(channel: &str, mirror_prefix: Option<&str>) -> Ve
 }
 
 fn parse_proxy_url(raw: Option<&str>) -> Option<Url> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let normalized = crate::proxy::normalize_proxy_url(raw?)?;
     // 将 socks5:// 与 socks:// 升级为 socks5h://，由代理远端解析 GitHub DNS
-    let normalized = if let Some(rest) = trimmed.strip_prefix("socks5://") {
-        format!("socks5h://{}", rest)
-    } else if let Some(rest) = trimmed.strip_prefix("socks://") {
-        format!("socks5h://{}", rest)
+    let lower = normalized.to_ascii_lowercase();
+    let upgraded = if lower.starts_with("socks5://") {
+        format!("socks5h://{}", &normalized["socks5://".len()..])
+    } else if lower.starts_with("socks://") {
+        format!("socks5h://{}", &normalized["socks://".len()..])
     } else {
-        trimmed.to_string()
+        normalized
     };
-    Url::parse(&normalized).ok()
+    Url::parse(&upgraded).ok()
 }
 
 fn build_updater(
@@ -374,6 +373,7 @@ pub async fn check_app_update(
     };
 
     if let Some(mut update) = check_result {
+        let original_download_url = update.download_url.clone();
         if let Some(mirrored_download) =
             apply_mirror_prefix(update.download_url.as_str(), mirror_prefix.as_deref())
         {
@@ -393,7 +393,10 @@ pub async fn check_app_update(
         };
 
         let mut guard = state.0.lock().await;
-        *guard = Some(PendingUpdate { update });
+        *guard = Some(PendingUpdate {
+            update,
+            original_download_url,
+        });
 
         Ok(dto)
     } else {
@@ -427,22 +430,10 @@ struct ProgressTracker {
     last_emit_at: Instant,
 }
 
-#[tauri::command]
-pub async fn download_and_install_update(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, UpdaterState>,
-) -> Result<InstallUpdateResult, String> {
-    let pending = {
-        let mut guard = state.0.lock().await;
-        guard.take()
-    };
-
-    let Some(pending) = pending else {
-        return Err("未找到待安装的更新包信息，请先重新检查更新".to_string());
-    };
-
-    cleanup_before_install_or_restart(&app).await;
-
+async fn run_update_download_and_install(
+    app: &tauri::AppHandle,
+    update: &Update,
+) -> Result<u64, String> {
     let _ = app.emit(
         UPDATER_PROGRESS_EVENT,
         UpdateProgressEvent {
@@ -467,8 +458,7 @@ pub async fn download_and_install_update(
     let app_for_finish = app.clone();
     let downloaded_for_finish = Arc::clone(&downloaded);
 
-    pending
-        .update
+    update
         .download_and_install(
             move |chunk_len, content_len| {
                 let total_down = downloaded_for_chunk.fetch_add(chunk_len as u64, Ordering::Relaxed)
@@ -541,9 +531,59 @@ pub async fn download_and_install_update(
             },
         )
         .await
-        .map_err(|e| format!("下载或安装更新失败: {}", e))?;
+        .map_err(|e| e.to_string())?;
 
-    let final_bytes = downloaded.load(Ordering::Relaxed);
+    Ok(downloaded.load(Ordering::Relaxed))
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, UpdaterState>,
+) -> Result<InstallUpdateResult, String> {
+    let pending = {
+        let mut guard = state.0.lock().await;
+        guard.take()
+    };
+
+    let Some(mut pending) = pending else {
+        return Err("未找到待安装的更新包信息，请先重新检查更新".to_string());
+    };
+
+    cleanup_before_install_or_restart(&app).await;
+
+    let final_bytes = match run_update_download_and_install(&app, &pending.update).await {
+        Ok(bytes) => bytes,
+        Err(mirror_err) if pending.update.download_url != pending.original_download_url => {
+            crate::app_log_warn!(
+                "updater",
+                "Mirror update download failed ({}), falling back to direct GitHub URL",
+                mirror_err
+            );
+            eprintln!(
+                "[Nocta Updater] 镜像下载更新包失败，回退 GitHub 直链重试: {}",
+                mirror_err
+            );
+            pending.update.download_url = pending.original_download_url.clone();
+            match run_update_download_and_install(&app, &pending.update).await {
+                Ok(bytes) => bytes,
+                Err(direct_err) => {
+                    let mut guard = state.0.lock().await;
+                    *guard = Some(pending);
+                    return Err(format!(
+                        "下载或安装更新失败（镜像失败: {}; 直链回退失败: {}）",
+                        mirror_err, direct_err
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            let mut guard = state.0.lock().await;
+            *guard = Some(pending);
+            return Err(format!("下载或安装更新失败: {}", err));
+        }
+    };
+
     let _ = app.emit(
         UPDATER_PROGRESS_EVENT,
         UpdateProgressEvent {
@@ -658,6 +698,18 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "http://127.0.0.1:7890/"
+        );
+        assert_eq!(
+            parse_proxy_url(Some("127.0.0.1:7890"))
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:7890/"
+        );
+        assert_eq!(
+            parse_proxy_url(Some("socks5://user:abc=@127.0.0.1:10808"))
+                .unwrap()
+                .as_str(),
+            "socks5h://user:abc%3D@127.0.0.1:10808"
         );
     }
 }

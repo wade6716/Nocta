@@ -1,6 +1,7 @@
 // src/api/emby/headers.ts
 
 import { isTauriEnvironment } from '../http';
+import { readStorageRaw, writeStorageRaw } from '../../utils/storageAdapter';
 import {
   resolveEmbyClientName,
   resolveEmbyClientVersion,
@@ -14,10 +15,10 @@ function buildEmbyAuthorizationValue(
 ): string {
   let deviceId = '';
   try {
-    deviceId = localStorage.getItem('emby_device_id') || '';
+    deviceId = readStorageRaw('emby_device_id') || '';
     if (!deviceId) {
       deviceId = crypto.randomUUID();
-      localStorage.setItem('emby_device_id', deviceId);
+      writeStorageRaw('emby_device_id', deviceId);
     }
   } catch {
     deviceId = 'desktop-default-id';

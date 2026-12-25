@@ -11,7 +11,12 @@ pub(crate) async fn init<R: Runtime>(
     mpv_config: MpvConfig,
     window_label: String,
 ) -> Result<String> {
-    app.mpv().init(mpv_config, &window_label)
+    match tauri::async_runtime::spawn_blocking(move || app.mpv().init(mpv_config, &window_label))
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => Err(crate::Error::Tauri(e.into())),
+    }
 }
 
 #[command]

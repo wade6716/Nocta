@@ -5,10 +5,29 @@ import {
   Trash2,
   Edit2,
   Activity,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { useDanmuStore, DanmuServerEntry } from '../../stores/useDanmuStore';
 import { InfoHint } from '../../components/common/InfoHint';
-import { testServerConnection } from '../../api/embyClient';
+
+function maskDanmuBaseUrl(rawUrl: string): { masked: string; hasTokenSegment: boolean } {
+  try {
+    const parsed = new URL(rawUrl);
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 0 && !parsed.search) {
+      return { masked: rawUrl, hasTokenSegment: false };
+    }
+    const maskedPath = segments.length > 0 ? `/${segments.map(() => '••••••').join('/')}` : '';
+    const maskedQuery = parsed.search ? '?••••••' : '';
+    return {
+      masked: `${parsed.origin}${maskedPath}${maskedQuery}`,
+      hasTokenSegment: true,
+    };
+  } catch {
+    return { masked: rawUrl, hasTokenSegment: false };
+  }
+}
 
 export const DanmuNodesTab: React.FC = () => {
   const {
@@ -38,6 +57,8 @@ export const DanmuNodesTab: React.FC = () => {
   const [danmuFormUrl, setDanmuFormUrl] = useState('');
   const [danmuFormPlatform, setDanmuFormPlatform] = useState('');
   const [danmuFormError, setDanmuFormError] = useState<string | null>(null);
+  const [revealedUrlIds, setRevealedUrlIds] = useState<Record<string, boolean>>({});
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
 
   // 保存 弹幕节点 表单
   const handleSaveDanmuServer = (e: React.FormEvent) => {
@@ -92,7 +113,7 @@ export const DanmuNodesTab: React.FC = () => {
                   <button
                     onClick={() => {
                       setDanmuFormName('');
-                      setDanmuFormUrl('http://127.0.0.1:9321/87654321');
+                      setDanmuFormUrl('');
                       setDanmuFormPlatform('');
                       setDanmuFormError(null);
                       setIsAddingDanmu(true);
@@ -186,6 +207,9 @@ export const DanmuNodesTab: React.FC = () => {
               <div className="space-y-3">
                 {danmuServers.map((server) => {
                   const isActive = server.id === activeDanmuServerId;
+                  const { masked, hasTokenSegment } = maskDanmuBaseUrl(server.baseUrl);
+                  const isUrlRevealed = Boolean(revealedUrlIds[server.id]);
+                  const isConfirmingDelete = confirmingDeleteId === server.id;
                   return (
                     <div
                       key={server.id}
@@ -195,10 +219,10 @@ export const DanmuNodesTab: React.FC = () => {
                           : 'bg-white/5 border-white/10 hover:border-white/20'
                       }`}
                     >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center space-x-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center space-x-3 min-w-0">
                           <span
-                            className={`w-2.5 h-2.5 rounded-full ${
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
                               server.status === 'ok'
                                 ? 'bg-emerald-400'
                                 : server.status === 'error'
@@ -206,27 +230,48 @@ export const DanmuNodesTab: React.FC = () => {
                                 : 'bg-gray-500'
                             }`}
                           />
-                          <div>
+                          <div className="min-w-0">
                             <div className="flex items-center space-x-2">
-                              <h3 className="text-sm font-semibold text-white">{server.name}</h3>
+                              <h3 className="text-sm font-semibold text-white truncate">{server.name}</h3>
                               {isActive && (
-                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-primary/30 text-primary font-medium">
+                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-primary/30 text-primary font-medium shrink-0">
                                   使用中
                                 </span>
                               )}
                               {server.latency !== undefined && (
-                                <span className="text-[10px] text-gray-400 font-mono">
+                                <span className="text-[10px] text-gray-400 font-mono shrink-0">
                                   {server.latency} ms
                                 </span>
                               )}
                             </div>
-                            <div className="text-xs text-gray-400 mt-0.5 font-mono">
-                              {server.baseUrl}
+                            <div className="flex items-center gap-1.5 text-xs text-gray-400 mt-0.5 font-mono">
+                              <span className="truncate">
+                                {hasTokenSegment && !isUrlRevealed ? masked : server.baseUrl}
+                              </span>
+                              {hasTokenSegment && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRevealedUrlIds((prev) => ({
+                                      ...prev,
+                                      [server.id]: !prev[server.id],
+                                    }))
+                                  }
+                                  className="p-0.5 rounded hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer shrink-0"
+                                  title={isUrlRevealed ? '隐藏地址 Token' : '显示完整地址'}
+                                >
+                                  {isUrlRevealed ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              )}
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center space-x-2">
+                        <div className="flex items-center space-x-2 shrink-0">
                           <button
                             onClick={() => testDanmuServer(server.id)}
                             className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-gray-300 hover:text-white transition cursor-pointer"
@@ -251,25 +296,44 @@ export const DanmuNodesTab: React.FC = () => {
                               setDanmuFormPlatform(server.preferredPlatform || '');
                               setDanmuFormError(null);
                               setIsAddingDanmu(false);
+                              setConfirmingDeleteId(null);
                             }}
                             className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer"
                             title="编辑"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
-                          {danmuServers.length > 1 && (
-                            <button
-                              onClick={() => {
-                                if (confirm(`确定要移除「${server.name}」吗？`)) {
-                                  removeDanmuServer(server.id);
-                                }
-                              }}
-                              className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400 transition cursor-pointer"
-                              title="删除"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
+                          {danmuServers.length > 1 &&
+                            (isConfirmingDelete ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    removeDanmuServer(server.id);
+                                    setConfirmingDeleteId(null);
+                                  }}
+                                  className="px-2 py-1 rounded-lg bg-red-500/80 hover:bg-red-500 text-white text-[11px] font-medium transition cursor-pointer"
+                                >
+                                  确认删除
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmingDeleteId(null)}
+                                  className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-gray-300 text-[11px] transition cursor-pointer"
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmingDeleteId(server.id)}
+                                className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400 transition cursor-pointer"
+                                title="删除"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            ))}
                         </div>
                       </div>
                     </div>

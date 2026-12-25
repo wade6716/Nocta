@@ -96,15 +96,27 @@ const SECRET_QUERY_KEYS = new Set([
   'x-amz-security-token',
 ]);
 
-const URL_TOKEN_RE = /\b(?:https?|socks5h?|wss?|smb):\/\/[^\s"'\\<>)\]},]+/gi;
+const URL_TOKEN_RE = /\b(?:https?|socks5h?|wss?|smb):\/\/[^\s"'`\\<>)\]},;]+/gi;
+
+const DANMU_API_PATH_TOKEN_RE = /\/([^/]+)\/api\/(config|v2\b)/i;
 
 function redactSingleUrl(rawUrl: string): string {
+  const trailingMatch = rawUrl.match(/([:.;,!?]+)$/);
+  const trailing = trailingMatch ? trailingMatch[1] : '';
+  const coreUrl = trailing ? rawUrl.slice(0, -trailing.length) : rawUrl;
+  if (!coreUrl) return rawUrl;
+
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(coreUrl);
     let mutated = false;
     if (parsed.username || parsed.password) {
       parsed.username = '';
       parsed.password = '';
+      mutated = true;
+    }
+    const maskedPathname = parsed.pathname.replace(DANMU_API_PATH_TOKEN_RE, '/****/api/$2');
+    if (maskedPathname !== parsed.pathname) {
+      parsed.pathname = maskedPathname;
       mutated = true;
     }
     const keysToRedact: string[] = [];
@@ -120,15 +132,15 @@ function redactSingleUrl(rawUrl: string): string {
       }
     }
     if (!mutated) return rawUrl;
-    // URLSearchParams 会将 *** 编码为 %2A%2A%2A，这里还原可读掩码
-    return parsed.toString().replace(/%2A%2A%2A/gi, '***');
+    // URLSearchParams 会将 *** 编码为 %2A%2A%2A，这里还原可读掩码并恢复尾部标点
+    return `${parsed.toString().replace(/%2A%2A%2A/gi, '***')}${trailing}`;
   } catch {
     return rawUrl;
   }
 }
 
 const SECRET_KEY_GROUP =
-  '(?:x-mediabrowser-token|x-emby-token|x-auth-token|x-api-key|set-cookie|secretaccesskey|secret_access_key|encryptionkey|encryption_key|refreshtoken|refresh_token|accesstoken|access_token|privatekey|private_key|secretkey|secret_key|api_key|apikey|password|passwd|cookie|token)';
+  '(?:proxy-authorization|x-mediabrowser-token|x-emby-token|x-auth-token|x-api-key|set-cookie|secretaccesskey|secret_access_key|encryptionpassphrase|encryption_passphrase|encryptionkey|encryption_key|passphrase|refreshtoken|refresh_token|accesstoken|access_token|privatekey|private_key|secretkey|secret_key|api_key|apikey|password|passwd|pwd|pw|cookie|token)';
 
 // 1. JSON 转义引号键值对：如 {\"X-Emby-Authorization\":\"MediaBrowser Client=\\\"Nocta\\\", Token=\\\"secret\\\"\"}
 const ESCAPED_QUOTED_SECRET_RE = new RegExp(
@@ -136,12 +148,12 @@ const ESCAPED_QUOTED_SECRET_RE = new RegExp(
   'gi'
 );
 
-// 2. Authorization（排除 MediaBrowser，支持 JSON 引号与普通 Bearer/Basic 头部）
+// 2. Authorization / Proxy-Authorization（排除 MediaBrowser，支持 JSON 引号与普通 Bearer/Basic 头部）
 const QUOTED_AUTH_HEADER_RE =
-  /((?:^|[^a-zA-Z0-9_-])["']?authorization["']?\s*[:=]\s*)(["'])(?!\s*mediabrowser\b)(?:\\.|[^\\])*?\2/gi;
+  /((?:^|[^a-zA-Z0-9_-])["']?(?:proxy-)?authorization["']?\s*[:=]\s*)(["'])(?!\s*mediabrowser\b)(?:\\.|[^\\])*?\2/gi;
 
 const UNQUOTED_AUTH_HEADER_RE =
-  /((?:^|[^a-zA-Z0-9_-])authorization\s*[:=]\s*)(?!["'])(?!\\?["']?mediabrowser\b)(?:bearer\s+|basic\s+)?[^\s,;'"}\]]+/gi;
+  /((?:^|[^a-zA-Z0-9_-])(?:proxy-)?authorization\s*[:=]\s*)(?!["'])(?!\\?["']?mediabrowser\b)(?:bearer\s+|basic\s+)?[^\s,;'"}\]]+/gi;
 
 // 3. 普通引号敏感键值对（JSON / Header 参数）
 const QUOTED_SECRET_RE = new RegExp(

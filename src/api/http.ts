@@ -15,9 +15,11 @@ export interface ProxyConfig {
 
 export interface HttpRequestOptions extends RequestInit {
   proxy?: ProxyConfig;
+  /** 是否强制走代理（禁用系统跳过代理与直连回退） */
+  forceProxy?: boolean;
   /** 是否遵循操作系统跳过代理列表（默认 true；代理连通性测速设为 false） */
   respectSystemBypass?: boolean;
-  /** 代理请求失败时是否允许静默回退直连（默认 true；强制代理/测速应设为 false） */
+  /** 代理请求失败时是否允许静默回退直连（默认 true；强制代理/手动代理/非幂等请求/测速自动禁用） */
   fallbackToDirect?: boolean;
 }
 
@@ -55,11 +57,29 @@ export interface PlaybackProxyPolicy {
   proxyConfig?: ProxyConfig;
 }
 
-let activeProxyGetter: ((targetUrl?: string) => ProxyConfig | undefined) | null = null;
-let globalProxyGetter: (() => ProxyConfig | undefined) | null = null;
-let playbackProxyGetter: (() => PlaybackProxyPolicy | undefined) | null = null;
+export interface ResolvedActiveProxyConfig {
+  proxyConfig: ProxyConfig;
+  forceProxy?: boolean;
+}
 
-export function registerProxyGetter(fn: (targetUrl?: string) => ProxyConfig | undefined) {
+export type ActiveProxyGetterResult = ProxyConfig | ResolvedActiveProxyConfig | undefined;
+
+let activeProxyGetter: ((targetUrl?: string) => ActiveProxyGetterResult) | null = null;
+let globalProxyGetter: (() => ProxyConfig | undefined) | null = null;
+let playbackProxyGetter: ((serverIdOrUrl?: string) => PlaybackProxyPolicy | undefined) | null = null;
+
+function unwrapActiveProxyResult(result: ActiveProxyGetterResult): {
+  config?: ProxyConfig;
+  forceProxy: boolean;
+} {
+  if (!result) return { config: undefined, forceProxy: false };
+  if ('proxyConfig' in result) {
+    return { config: result.proxyConfig, forceProxy: Boolean(result.forceProxy) };
+  }
+  return { config: result, forceProxy: false };
+}
+
+export function registerProxyGetter(fn: (targetUrl?: string) => ActiveProxyGetterResult) {
   activeProxyGetter = fn;
 }
 
@@ -67,20 +87,23 @@ export function registerGlobalProxyGetter(fn: () => ProxyConfig | undefined) {
   globalProxyGetter = fn;
 }
 
-export function registerPlaybackProxyGetter(fn: () => PlaybackProxyPolicy | undefined) {
+export function registerPlaybackProxyGetter(
+  fn: (serverIdOrUrl?: string) => PlaybackProxyPolicy | undefined
+) {
   playbackProxyGetter = fn;
 }
 
 export function getGlobalProxyConfig(): ProxyConfig | undefined {
-  return globalProxyGetter
-    ? globalProxyGetter()
-    : activeProxyGetter
-    ? activeProxyGetter()
-    : undefined;
+  if (globalProxyGetter) {
+    return globalProxyGetter();
+  }
+  return activeProxyGetter ? unwrapActiveProxyResult(activeProxyGetter()).config : undefined;
 }
 
-export function getCurrentPlaybackProxyPolicy(): PlaybackProxyPolicy | undefined {
-  return playbackProxyGetter ? playbackProxyGetter() : undefined;
+export function getCurrentPlaybackProxyPolicy(
+  serverIdOrUrl?: string
+): PlaybackProxyPolicy | undefined {
+  return playbackProxyGetter ? playbackProxyGetter(serverIdOrUrl) : undefined;
 }
 
 /**
@@ -421,21 +444,28 @@ export async function resolveEffectiveProxyDetailed(
   url?: string;
   source: 'direct' | 'system' | 'manual';
   bypass?: string[];
+  forceProxy?: boolean;
 }> {
-  const targetConfig = config || (activeProxyGetter ? activeProxyGetter(targetUrl) : undefined);
+  let targetConfig = config;
+  let forceProxy = false;
+  if (!targetConfig && activeProxyGetter) {
+    const resolved = unwrapActiveProxyResult(activeProxyGetter(targetUrl));
+    targetConfig = resolved.config;
+    forceProxy = resolved.forceProxy;
+  }
   if (!targetConfig) {
-    return { source: 'direct' };
+    return { source: 'direct', forceProxy };
   }
 
   if (targetConfig.type === 'direct') {
-    return { source: 'direct' };
+    return { source: 'direct', forceProxy: false };
   }
 
   if (targetConfig.type === 'system') {
     const sys = await fetchSystemProxy();
     return sys.enabled && sys.url
-      ? { url: sys.url, source: 'system', bypass: sys.bypass }
-      : { source: 'direct', bypass: sys.bypass };
+      ? { url: sys.url, source: 'system', bypass: sys.bypass, forceProxy }
+      : { source: 'direct', bypass: sys.bypass, forceProxy };
   }
 
   // manual / http / socks5：同样遵循操作系统的跳过代理列表
@@ -444,6 +474,7 @@ export async function resolveEffectiveProxyDetailed(
     url: formatProxyUrl(targetConfig),
     source: 'manual',
     bypass: sys.bypass,
+    forceProxy,
   };
 }
 
@@ -543,8 +574,10 @@ export async function httpClient(
         ? input.toString()
         : input.url;
     const proxyDetail = await resolveEffectiveProxyDetailed(init?.proxy, targetUrlStr);
+    const isForceProxy = Boolean(init?.forceProxy ?? proxyDetail.forceProxy);
     const bypassed =
       Boolean(proxyDetail.url) &&
+      !isForceProxy &&
       init?.respectSystemBypass !== false &&
       shouldBypassProxy(targetUrlStr, proxyDetail.bypass || []);
     const rawEffectiveProxy = bypassed ? undefined : proxyDetail.url;
@@ -552,7 +585,17 @@ export async function httpClient(
     const effectiveProxy = rawEffectiveProxy
       ? rawEffectiveProxy.replace(/^socks5:\/\//i, 'socks5h://')
       : undefined;
-    const allowFallbackToDirect = init?.fallbackToDirect !== false;
+    const method = (
+      init?.method ||
+      (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
+    ).toUpperCase();
+    const isNonIdempotentMethod =
+      method === 'POST' || method === 'PUT' || method === 'DELETE' || method === 'PATCH';
+    const allowFallbackToDirect =
+      init?.fallbackToDirect !== false &&
+      !isForceProxy &&
+      proxyDetail.source !== 'manual' &&
+      !isNonIdempotentMethod;
     const directBypassNoProxy = buildDirectBypassNoProxy(targetUrlStr);
 
     const baseRequestOptions: any = {
@@ -564,6 +607,7 @@ export async function httpClient(
       },
     };
     delete baseRequestOptions.proxy;
+    delete baseRequestOptions.forceProxy;
     delete baseRequestOptions.respectSystemBypass;
     delete baseRequestOptions.fallbackToDirect;
 

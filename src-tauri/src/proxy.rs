@@ -181,6 +181,17 @@ pub fn normalize_proxy_url(raw: &str) -> Option<String> {
         return None;
     }
 
+    // 优先识别显式协议头，避免含 Base64 填充符 '=' 或 ';' 的代理鉴权密码误入复合注册表解析分支
+    let lower = raw.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "socks5://", "socks5h://"] {
+        if lower.starts_with(scheme) {
+            return Some(format!("{scheme}{}", &raw[scheme.len()..]));
+        }
+    }
+    if lower.starts_with("socks://") {
+        return Some(format!("socks5://{}", &raw["socks://".len()..]));
+    }
+
     // 处理复合代理字符串，如 "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:10808"
     if raw.contains(';') || raw.contains('=') {
         let mut http_proxy = None;
@@ -204,17 +215,7 @@ pub fn normalize_proxy_url(raw: &str) -> Option<String> {
         return http_proxy.or(socks_proxy);
     }
 
-    let lower = raw.to_ascii_lowercase();
-    for scheme in ["http://", "https://", "socks5://", "socks5h://"] {
-        if lower.starts_with(scheme) {
-            return Some(format!("{scheme}{}", &raw[scheme.len()..]));
-        }
-    }
-    if lower.starts_with("socks://") {
-        Some(format!("socks5://{}", &raw["socks://".len()..]))
-    } else {
-        Some(format!("http://{raw}"))
-    }
+    Some(format!("http://{raw}"))
 }
 
 fn parse_bypass_rules(raw: &str) -> Vec<String> {
@@ -686,12 +687,16 @@ pub fn should_bypass_proxy(target_url: &str, bypass_rules: &[String]) -> bool {
 }
 
 #[tauri::command]
-pub fn get_system_proxy() -> SystemProxyInfo {
-    let fresh = detect_system_proxy();
-    if let Ok(mut guard) = system_proxy_cache().write() {
-        *guard = Some((Instant::now(), fresh.clone()));
-    }
-    fresh
+pub async fn get_system_proxy() -> SystemProxyInfo {
+    tokio::task::spawn_blocking(|| {
+        let fresh = detect_system_proxy();
+        if let Ok(mut guard) = system_proxy_cache().write() {
+            *guard = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
+    })
+    .await
+    .unwrap_or_else(|_| detect_system_proxy_cached())
 }
 
 #[tauri::command]
@@ -767,6 +772,7 @@ pub struct ResolvedRuntimeProxyPolicy {
     pub proxy_url: Option<String>,
     pub user_agent: String,
     pub force_proxy: bool,
+    pub allow_direct_fallback: bool,
 }
 
 fn evaluate_proxy_mode(
@@ -831,10 +837,14 @@ pub fn resolve_runtime_proxy_policy(target_url: &str) -> ResolvedRuntimeProxyPol
         evaluate_proxy_mode(mode, manual_url, force_proxy, target_url, &sys)
     };
 
+    let allow_direct_fallback =
+        !force_proxy && !matches!(mode, "manual" | "http" | "socks5");
+
     ResolvedRuntimeProxyPolicy {
         proxy_url,
         user_agent,
         force_proxy,
+        allow_direct_fallback,
     }
 }
 
@@ -1068,18 +1078,18 @@ async fn connect_via_socks5(
         0x04 => 16 + 2,
         0x03 => {
             let mut len_buf = [0u8; 1];
-            stream
-                .read_exact(&mut len_buf)
+            tokio::time::timeout(BRIDGE_IO_TIMEOUT, stream.read_exact(&mut len_buf))
                 .await
+                .map_err(|_| "SOCKS5 BND 域名长度读取超时".to_string())?
                 .map_err(|e| format!("SOCKS5 BND 域名长度读取失败: {e}"))?;
             (len_buf[0] as usize) + 2
         }
         other => return Err(format!("SOCKS5 响应包含未知地址类型: {other}")),
     };
     let mut discard = vec![0u8; tail_len];
-    stream
-        .read_exact(&mut discard)
+    tokio::time::timeout(BRIDGE_IO_TIMEOUT, stream.read_exact(&mut discard))
         .await
+        .map_err(|_| "SOCKS5 BND 地址读取超时".to_string())?
         .map_err(|e| format!("SOCKS5 BND 地址读取失败: {e}"))?;
 
     Ok(stream)
@@ -1107,15 +1117,25 @@ fn parse_connect_authority(target: &str) -> Option<(String, u16)> {
     }
 }
 
+const MAX_BRIDGE_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BRIDGE_HEADER_COUNT: usize = 64;
+
 async fn handle_socks5_bridge_connection(stream: TcpStream) -> Result<(), ()> {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream);
 
     let mut request_line = String::new();
-    let Ok(Ok(n)) = tokio::time::timeout(BRIDGE_IO_TIMEOUT, reader.read_line(&mut request_line)).await else {
+    let Ok(Ok(n)) = tokio::time::timeout(
+        BRIDGE_IO_TIMEOUT,
+        (&mut reader)
+            .take(MAX_BRIDGE_HEADER_BYTES as u64)
+            .read_line(&mut request_line),
+    )
+    .await
+    else {
         return Ok(());
     };
-    if n == 0 {
+    if n == 0 || (n >= MAX_BRIDGE_HEADER_BYTES && !request_line.ends_with('\n')) {
         return Ok(());
     }
 
@@ -1129,12 +1149,27 @@ async fn handle_socks5_bridge_connection(stream: TcpStream) -> Result<(), ()> {
     let mut line = String::new();
     loop {
         line.clear();
-        let Ok(Ok(read_n)) = tokio::time::timeout(BRIDGE_IO_TIMEOUT, reader.read_line(&mut line)).await else {
+        let remaining = MAX_BRIDGE_HEADER_BYTES.saturating_sub(total_header_bytes);
+        if remaining == 0 {
+            return Ok(());
+        }
+        let Ok(Ok(read_n)) = tokio::time::timeout(
+            BRIDGE_IO_TIMEOUT,
+            (&mut reader).take(remaining as u64).read_line(&mut line),
+        )
+        .await
+        else {
             return Ok(());
         };
-        total_header_bytes += read_n;
-        if read_n == 0 || total_header_bytes > 16 * 1024 || line == "\r\n" || line == "\n" {
+        if read_n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if read_n >= remaining && !line.ends_with('\n') {
+            return Ok(());
+        }
+        total_header_bytes += read_n;
+        if headers.len() >= MAX_BRIDGE_HEADER_COUNT {
+            return Ok(());
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.push((k.trim().to_string(), v.trim().to_string()));
@@ -1277,6 +1312,14 @@ mod tests {
         assert_eq!(
             normalize_proxy_url("socks5://127.0.0.1:10808"),
             Some("socks5://127.0.0.1:10808".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5://user:abc=@proxy.host:1080"),
+            Some("socks5://user:abc=@proxy.host:1080".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url("http://user:a=b;c=@proxy.host:7890"),
+            Some("http://user:a=b;c=@proxy.host:7890".to_string())
         );
     }
 

@@ -236,9 +236,9 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = React.memo(({
         )}
 
         {/* 光学三层暗角遮罩：顶部护航悬浮顶栏、底部电影融底、左侧文字可读区 */}
-        <div className="absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/52 via-black/18 to-transparent pointer-events-none" />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/82 via-black/26 via-42% to-transparent dark:from-[#0A0A0C] dark:via-[#0A0A0C]/45 dark:via-42% dark:to-transparent pointer-events-none" />
-        <div className="absolute inset-0 bg-gradient-to-r from-black/72 via-black/22 via-48% to-transparent pointer-events-none" />
+        <div className="absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/[0.52] via-black/[0.18] to-transparent pointer-events-none" />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/[0.82] via-black/[0.26] via-[42%] to-transparent dark:from-[#0A0A0C] dark:via-[#0A0A0C]/45 dark:via-[42%] dark:to-transparent pointer-events-none" />
+        <div className="absolute inset-0 bg-gradient-to-r from-black/[0.72] via-black/[0.22] via-[48%] to-transparent pointer-events-none" />
 
         {/* 右上角轻量刷新按钮（悬停剧照时柔和显现） */}
         <div
@@ -328,7 +328,7 @@ export const HeroCarousel: React.FC<HeroCarouselProps> = React.memo(({
 
           {/* 第 3 层：纯白圆点排版元数据 + 极简无彩框技术微标 */}
           {(heroMetaParts.length > 0 || heroTechBadges.length > 0) && (
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs sm:text-[13px] font-medium text-white/88 drop-shadow-[0_1px_4px_rgba(0,0,0,0.5)]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs sm:text-[13px] font-medium text-white/[0.88] drop-shadow-[0_1px_4px_rgba(0,0,0,0.5)]">
               {heroMetaParts.map((part, idx) => (
                 <React.Fragment key={`${part}-${idx}`}>
                   {idx > 0 && <span className="text-white/45">·</span>}

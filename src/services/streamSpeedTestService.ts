@@ -17,6 +17,7 @@ import { useMediaStore } from '../stores/useMediaStore';
 import {
   RouteProxyMode,
   StreamSpeedTestConfig,
+  getServerAllLines,
   normalizeStreamSpeedTestConfig,
   resolveLineProxyPolicy,
   resolveServerPlaybackProxyOptions,
@@ -326,12 +327,19 @@ async function resolveStreamSample(
       );
       const bestSource = selectBestMediaSource(pb.MediaSources || []);
       if (!bestSource) continue;
+      const targetServer = target.serverId
+        ? authState.servers.find((s) => s.id === target.serverId)
+        : undefined;
+      const knownLineUrls = targetServer
+        ? getServerAllLines(targetServer).map((l) => l.url)
+        : [baseUrl];
       const streamUrl = buildNativeDirectStreamUrl(
         baseUrl,
         candidate.Id,
         bestSource,
         pb.PlaySessionId || '',
-        target.accessToken
+        target.accessToken,
+        knownLineUrls
       );
       if (streamUrl) {
         const title = candidate.SeriesName
@@ -576,13 +584,15 @@ export async function runStreamSpeedTestForLine(
 
     const proxyInfo = await resolveMpvProxyDetailed(streamUrl, 'follow', playbackProxyOpts);
 
-    const ua = resolveEmbyUserAgent(target.userAgent, target.lineUrl);
     const streamHeaders = buildEmbyStreamHeaders(target.userId, target.accessToken, {
       userAgent: target.userAgent,
       serverUrl: target.lineUrl,
     });
+    // 严格遵守 AGENTS.md §二.1：仅 Tauri 桌面环境注入 User-Agent，避免浏览器模式触发多余 CORS 预检
     const fullHeaders: Record<string, string> = {
-      'User-Agent': ua,
+      ...(isTauriEnvironment()
+        ? { 'User-Agent': resolveEmbyUserAgent(target.userAgent, target.lineUrl) }
+        : {}),
       ...streamHeaders,
     };
 

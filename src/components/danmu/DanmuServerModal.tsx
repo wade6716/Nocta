@@ -37,6 +37,8 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
   const [baseUrl, setBaseUrl] = useState('');
   const [preferredPlatform, setPreferredPlatform] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+  const [listNotice, setListNotice] = useState<string | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
 
   if (!isOpen) return null;
@@ -46,6 +48,8 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
     setBaseUrl('http://127.0.0.1:9321/87654321');
     setPreferredPlatform('');
     setFormError(null);
+    setListNotice(null);
+    setPendingDeleteId(null);
     setEditingId(null);
     setIsEditing(true);
   };
@@ -55,6 +59,8 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
     setBaseUrl(server.baseUrl);
     setPreferredPlatform(server.preferredPlatform || '');
     setFormError(null);
+    setListNotice(null);
+    setPendingDeleteId(null);
     setEditingId(server.id);
     setIsEditing(true);
   };
@@ -107,17 +113,34 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
   const handleDelete = (id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
     if (servers.length <= 1) {
-      alert('至少需要保留一个弹幕节点');
+      setListNotice('至少需要保留一个弹幕节点');
       return;
     }
-    if (confirm('确定要删除该弹幕服务器节点吗？')) {
-      removeServer(id);
+    setListNotice(null);
+    setPendingDeleteId((prev) => (prev === id ? null : id));
+  };
+
+  const handleConfirmDelete = (id: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (servers.length <= 1) {
+      setListNotice('至少需要保留一个弹幕节点');
+      setPendingDeleteId(null);
+      return;
     }
+    removeServer(id);
+    setPendingDeleteId(null);
+    setListNotice(null);
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
-      <div className="relative w-full max-w-xl bg-[#161922] border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75"
+      onClick={onClose}
+    >
+      <div
+        className="relative w-full max-w-xl bg-[#161922] border border-white/15 rounded-2xl overflow-hidden flex flex-col max-h-[88vh]"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 bg-white/[0.02]">
           <div className="flex items-center space-x-2.5">
@@ -149,10 +172,27 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
                 </button>
               </div>
 
+              {listNotice && (
+                <div className="p-2.5 bg-amber-500/15 border border-amber-500/30 rounded-lg text-xs text-amber-300 flex items-center justify-between gap-2">
+                  <div className="flex items-center space-x-2 min-w-0">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                    <span className="truncate">{listNotice}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setListNotice(null)}
+                    className="p-0.5 rounded hover:bg-white/10 text-amber-300/80 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               <div className="space-y-2.5">
                 {servers.map((s) => {
                   const isActive = s.id === activeServerId;
                   const isTesting = testingId === s.id || s.status === 'testing';
+                  const isConfirmingDelete = pendingDeleteId === s.id;
 
                   return (
                     <div
@@ -160,8 +200,8 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
                       onClick={() => setActiveServer(s.id)}
                       className={`p-4 rounded-xl border transition cursor-pointer flex items-center justify-between ${
                         isActive
-                          ? 'bg-primary/10 border-primary/40 shadow-lg shadow-primary/5'
-                          : 'bg-white/5 border-white/5 hover:border-white/20'
+                          ? 'bg-primary/10 border-primary/40'
+                          : 'bg-white/5 border-white/10 hover:border-white/20'
                       }`}
                     >
                       <div className="flex items-center space-x-3 min-w-0 pr-3">
@@ -245,16 +285,38 @@ export const DanmuServerModal: React.FC<DanmuServerModalProps> = ({ isOpen, onCl
                           <Edit2 className="w-3.5 h-3.5" />
                         </button>
 
-                        {/* Delete button */}
-                        {servers.length > 1 && (
-                          <button
-                            onClick={(e) => handleDelete(s.id, e)}
-                            title="删除节点"
-                            className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400 transition"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        {/* Delete button / inline confirm */}
+                        {servers.length > 1 &&
+                          (isConfirmingDelete ? (
+                            <div
+                              className="flex items-center space-x-1"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={(e) => handleConfirmDelete(s.id, e)}
+                                className="px-2 py-1 rounded-md bg-red-500/25 hover:bg-red-500/40 text-red-200 text-[11px] font-medium transition cursor-pointer"
+                              >
+                                确认删除
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPendingDeleteId(null)}
+                                className="px-1.5 py-1 rounded-md bg-white/10 hover:bg-white/15 text-gray-300 text-[11px] transition cursor-pointer"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => handleDelete(s.id, e)}
+                              title="删除节点"
+                              className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-gray-400 hover:text-red-400 transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          ))}
                       </div>
                     </div>
                   );

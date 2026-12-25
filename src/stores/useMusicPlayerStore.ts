@@ -174,6 +174,7 @@ interface MusicPlayerState {
   hydratedFromStorage: boolean;
 
   setActiveSpace: (space: ActiveSpace) => void;
+  syncSourceServer: (server: MusicServerContext) => void;
   hydratePersistedQueue: (servers: MusicServerContext[]) => void;
   persistQueueSnapshot: (savedTime?: number) => void;
   consumePendingResumeTime: () => number | null;
@@ -281,6 +282,20 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
       const next = { ...s, activeSpace };
       persistFromState(next);
       return { activeSpace };
+    }),
+
+  syncSourceServer: (server) =>
+    set((s) => {
+      if (!s.sourceServer || s.sourceServer.id !== server.id) return s;
+      if (
+        s.sourceServer.url === server.url &&
+        s.sourceServer.accessToken === server.accessToken &&
+        s.sourceServer.userId === server.userId &&
+        s.sourceServer.name === server.name
+      ) {
+        return s;
+      }
+      return { sourceServer: server };
     }),
 
   hydratePersistedQueue: (servers) => {
@@ -409,15 +424,18 @@ export const useMusicPlayerStore = create<MusicPlayerState>((set, get) => ({
 
     if (index === state.currentIndex) {
       const nextIdx = Math.min(index, nextQueue.length - 1);
+      const nextTrack = nextQueue[nextIdx];
       useMusicTimeStore.getState().resetTime(0);
-      set({
+      set((s) => ({
         queue: nextQueue,
         currentIndex: nextIdx,
-        currentTrack: nextQueue[nextIdx],
-        isLoading: true,
+        currentTrack: nextTrack,
+        isLoading: s.isPlaying,
+        duration: nextTrack.RunTimeTicks ? nextTrack.RunTimeTicks / 10_000_000 : 0,
         error: null,
+        trackPlayNonce: s.trackPlayNonce + 1,
         pendingResumeTime: null,
-      });
+      }));
       scheduleQueueSnapshot(nextQueue, nextIdx, state.sourceServer, 0);
     } else if (index < state.currentIndex) {
       const nextIdx = state.currentIndex - 1;

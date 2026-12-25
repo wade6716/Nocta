@@ -2,9 +2,11 @@ import type { EmbyChapter, EmbyItem, EmbyMediaSource, MappedTrack } from '../api
 import type { FormattedDanmakuItem, RawDanmuComment } from '../api/danmuClient';
 import type { DanmakuAlignmentSuggestion, DanmakuPeakPhrase } from './danmakuWorkerCore';
 import type { ProxyConfig } from '../api/http';
+import type { SavedServer } from '../stores/useAuthStore';
 import type { DanmuServerEntry } from '../stores/useDanmuStore';
 import type { PlayerOverlayStorePatch, SkipSegments, SkipSettings } from '../stores/usePlayerStore';
 import type { ResolvedTheme } from '../stores/useThemeStore';
+import type { PlayerResumeSuggestion } from '../services/watchHistoryLedger';
 import type {
   NextEpisodePreloadStatus,
   PlayerTelemetry,
@@ -73,6 +75,25 @@ export interface OsdMiniHudPayload {
 export type OverlayStoreSnapshot = Required<PlayerOverlayStorePatch> & {
   revision: number;
 };
+
+export interface OverlayDanmuStoreSnapshot {
+  revision: number;
+  servers: DanmuServerEntry[];
+  activeServerId: string;
+}
+
+export interface OverlayAuthStoreSnapshot {
+  revision: number;
+  servers: SavedServer[];
+  currentServerId: string | null;
+  globalProxyConfig: ProxyConfig;
+}
+
+export interface OverlayLedgerResumePrompt {
+  itemId: string;
+  suggestion: PlayerResumeSuggestion;
+  autoApplied?: boolean;
+}
 
 export interface OsdSyncPayload {
   title: string;
@@ -157,8 +178,16 @@ export interface OsdSyncPayload {
     reason: string;
     switching?: boolean;
   } | null;
+  stallNotice?: string | null;
+  canQuickMkvSlice?: boolean;
+  initialTimeSeconds?: number;
+  redirectHosts?: string[];
+  ledgerResumePrompt?: OverlayLedgerResumePrompt | null;
+  osdSeekSyncTick?: number;
   resolvedTheme?: ResolvedTheme;
   storeSnapshot?: OverlayStoreSnapshot;
+  danmuStoreSnapshot?: OverlayDanmuStoreSnapshot;
+  authStoreSnapshot?: OverlayAuthStoreSnapshot;
 }
 
 export type OsdCommand =
@@ -226,6 +255,11 @@ export type OsdCommand =
   | { type: 'reload-stream' }
   | { type: 'switch-best-backup-line' }
   | { type: 'dismiss-stall-hint' }
+  | { type: 'apply-ledger-resume' }
+  | { type: 'dismiss-ledger-resume' }
+  | { type: 'quick-mkv-slice' }
+  | { type: 'play-from-start' }
+  | { type: 'start-relay' }
   | { type: 'toggle-bottom-align' }
   | { type: 'cycle-aspect' };
 

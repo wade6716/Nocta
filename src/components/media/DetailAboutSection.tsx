@@ -616,12 +616,12 @@ export const DetailAboutSection: React.FC<DetailAboutSectionProps> = ({
                                 </span>
                               )}
                               {a.IsDefault && (
-                                <span className="px-1.5 py-0.2 rounded bg-black/[0.06] dark:bg-white/[0.12] text-[10px] font-medium text-[#3A3A3C] dark:text-white/85">
+                                <span className="px-1.5 py-0.5 rounded bg-black/[0.06] dark:bg-white/[0.12] text-[10px] font-medium text-[#3A3A3C] dark:text-white/85">
                                   默认
                                 </span>
                               )}
                               {a.IsForced && (
-                                <span className="px-1.5 py-0.2 rounded bg-black/[0.06] dark:bg-white/[0.12] text-[10px] font-medium text-[#3A3A3C] dark:text-white/85">
+                                <span className="px-1.5 py-0.5 rounded bg-black/[0.06] dark:bg-white/[0.12] text-[10px] font-medium text-[#3A3A3C] dark:text-white/85">
                                   强制
                                 </span>
                               )}

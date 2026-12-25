@@ -49,6 +49,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ collapsed: controll
       (currentPath === '/' ||
         currentPath === '/continue-watching' ||
         currentPath === '/search' ||
+        currentPath.startsWith('/library/') ||
         currentPath.startsWith('/detail/')) &&
       activeSpace !== 'video'
     ) {

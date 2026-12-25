@@ -89,7 +89,9 @@ export function resolveNextPreloadStartSeconds(
   }
 
   const manualIntro = skipSegments[getSkipKey(targetItem)]?.introEnd;
-  const chapterIntro = extractIntroRange(targetItem.Chapters, durationSec)?.end;
+  const chapterIntroRange = extractIntroRange(targetItem.Chapters, durationSec);
+  const chapterIntro =
+    chapterIntroRange && chapterIntroRange.start <= 5 ? chapterIntroRange.end : undefined;
   const introEnd =
     manualIntro !== undefined && manualIntro > 1
       ? manualIntro
@@ -253,14 +255,31 @@ export function useNextEpisodePreloader({
     html5BufferTargetSec,
   ]);
 
-  // 当前集进入持续缓冲（> 2.5s）且后台仍在下载下一集时，立即中止预加载释放全部带宽
+  // 当前集进入未首帧加载态立即取消预加载，或持续缓冲（> 2.5s）时中止预加载并重置预热门槛，释放全部带宽避免反复抢载振荡
   useEffect(() => {
-    if (
-      !isBuffering ||
-      !isTauriEnvironment() ||
-      !preloadStatus?.token ||
-      (preloadStatus.status !== 'probing' && preloadStatus.status !== 'downloading')
-    ) {
+    if (!isTauriEnvironment()) return;
+    const hasActiveDownload = Boolean(
+      preloadStatus?.token &&
+        (preloadStatus.status === 'probing' || preloadStatus.status === 'downloading')
+    );
+    const hasPendingStart = inFlightKeyRef.current !== null && !preparedRef.current;
+
+    if (isLoadingVideo || !hasFirstFrame) {
+      if (!hasActiveDownload && !hasPendingStart) return;
+      const token = preloadStatus?.token ?? null;
+      inFlightKeyRef.current = null;
+      completedKeyRef.current = null;
+      preparedRef.current = null;
+      requestSeqRef.current += 1;
+      stablePlaySecRef.current = 0;
+      setWarmupMet(false);
+      setHtml5BufferMet(false);
+      setPreloadStatus(null);
+      void streamCommands.cancelNextEpisodePreload(token).catch(() => {});
+      return;
+    }
+
+    if (!isBuffering || !hasActiveDownload || !preloadStatus?.token) {
       return;
     }
 
@@ -270,12 +289,15 @@ export function useNextEpisodePreloader({
       completedKeyRef.current = null;
       preparedRef.current = null;
       requestSeqRef.current += 1;
+      stablePlaySecRef.current = 0;
+      setWarmupMet(false);
+      setHtml5BufferMet(false);
       setPreloadStatus(null);
       void streamCommands.cancelNextEpisodePreload(token).catch(() => {});
     }, 2500);
 
     return () => window.clearTimeout(timer);
-  }, [isBuffering, preloadStatus?.token, preloadStatus?.status]);
+  }, [isLoadingVideo, hasFirstFrame, isBuffering, preloadStatus?.token, preloadStatus?.status]);
 
   // 当播放稳定于新集后，自动释放已切集会话的内存分块（保留透明代理回源能力）
   useEffect(() => {
@@ -447,16 +469,27 @@ export function useNextEpisodePreloader({
         );
         if (seq !== requestSeqRef.current) return;
 
+        const safeEpisodeNumber =
+          typeof session.item.IndexNumber === 'number' &&
+          Number.isFinite(session.item.IndexNumber)
+            ? Math.max(0, Math.floor(session.item.IndexNumber))
+            : undefined;
+        const safeBitrateBps =
+          typeof session.mediaSource.Bitrate === 'number' &&
+          Number.isFinite(session.mediaSource.Bitrate)
+            ? Math.max(0, Math.floor(session.mediaSource.Bitrate))
+            : null;
+
         const initialDto = (await streamCommands.startNextEpisodePreload({
             itemId: session.item.Id,
             itemName: session.item.Name,
-            episodeNumber: session.item.IndexNumber,
+            episodeNumber: safeEpisodeNumber,
             url: session.streamUrl,
             durationSec: mediaDurationSec,
             startSec: latestState.startSec,
             preloadDurationSec: playerPreferences.preloadNextDurationSeconds,
             maxMemoryBytes: playerPreferences.cacheMemoryCapMB * 1024 * 1024,
-            bitrateBps: session.mediaSource.Bitrate ?? null,
+            bitrateBps: safeBitrateBps,
             proxyUrl: (proxyInfo.rustProxy ?? proxyInfo.effectiveProxy) || null,
             headers: {
               'User-Agent': resolveEmbyUserAgent(currentServer.userAgent, currentServer.url),

@@ -24,6 +24,46 @@ function escapeCssClassSelector(className) {
   return '.' + className.replace(/[[\]#/:.]/g, '\\$&');
 }
 
+function isDarkHexColor(hex) {
+  const raw = String(hex || '').replace(/^#/, '');
+  let r;
+  let g;
+  let b;
+  if (raw.length === 3) {
+    r = Number.parseInt(raw[0] + raw[0], 16);
+    g = Number.parseInt(raw[1] + raw[1], 16);
+    b = Number.parseInt(raw[2] + raw[2], 16);
+  } else if (raw.length === 6) {
+    r = Number.parseInt(raw.slice(0, 2), 16);
+    g = Number.parseInt(raw.slice(2, 4), 16);
+    b = Number.parseInt(raw.slice(4, 6), 16);
+  } else {
+    return false;
+  }
+  return r < 0x40 && g < 0x40 && b < 0x50;
+}
+
+export function findBareNonFiveMultipleOpacities(rootDir = ROOT) {
+  const files = walkSourceFiles(path.join(rootDir, 'src'));
+  const opacityRe =
+    /(?<![a-zA-Z0-9-])(?:(?:hover|focus|active|disabled|group-hover|dark|peer-checked|focus-within):)*(?:bg|text|border|ring|from|via|to|fill|stroke|shadow|divide|placeholder|outline)-(?:white|black|[a-z]+-\d{2,3}|\[#[0-9a-fA-F]{3,8}\])\/(\d{1,3})\b/g;
+
+  const hits = [];
+  for (const file of files) {
+    const rel = path.relative(rootDir, file).replace(/\\/g, '/');
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    lines.forEach((line, idx) => {
+      for (const match of line.matchAll(opacityRe)) {
+        const value = Number(match[1]);
+        if (value % 5 !== 0) {
+          hits.push({ file: rel, line: idx + 1, token: match[0] });
+        }
+      }
+    });
+  }
+  return hits;
+}
+
 test('light-mode bridge avoids dangerous substring [class*="bg-*"] exclusions', () => {
   const css = fs.readFileSync(INDEX_CSS_PATH, 'utf8');
   const bridgeStart = css.indexOf('Light-Mode Glass Token Bridge');
@@ -91,7 +131,8 @@ test('all non-player bare dark hex backgrounds are mapped in src/index.css light
   });
 
   const unmapped = [];
-  const darkBgRe = /(?<![a-zA-Z0-9:-])bg-\[#[012][0-9a-fA-F]{5}\](?:\/[\d.\[\]]+)?/g;
+  // Matches bare bg-[#...] as well as hover:bg-[#...] / focus:bg-[#...] dark hex backgrounds (3- or 6-digit)
+  const darkBgRe = /(?<![a-zA-Z0-9:-])(?:(?:hover|focus):)?bg-\[(#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?)\](?:\/[\d.\[\]]+)?/g;
 
   for (const file of files) {
     const rel = path.relative(ROOT, file).replace(/\\/g, '/');
@@ -100,6 +141,8 @@ test('all non-player bare dark hex backgrounds are mapped in src/index.css light
     lines.forEach((line, idx) => {
       for (const match of line.matchAll(darkBgRe)) {
         const cls = match[0];
+        const hex = match[1];
+        if (!isDarkHexColor(hex)) continue;
         if (allowedIntentional.get(cls)?.has(rel)) continue;
         const escaped = escapeCssClassSelector(cls);
         if (!bridgeCss.includes(escaped)) {
@@ -112,7 +155,23 @@ test('all non-player bare dark hex backgrounds are mapped in src/index.css light
   assert.deepEqual(
     unmapped,
     [],
-    `Found bare dark hex backgrounds missing from light-mode bridge in src/index.css:\n${unmapped.join('\n')}`
+    `Found bare or hover/focus dark hex backgrounds missing from light-mode bridge in src/index.css:\n${unmapped.join('\n')}`
+  );
+});
+
+test('Tailwind v3 opacity modifiers avoid bare non-5-multiple values (prevents silent drop)', () => {
+  // Strictly enforced repo-wide: 0 bare non-5-multiple Tailwind v3 opacities permitted.
+  const LEGACY_NON_FIVE_OPACITY_FILES = new Set([]);
+
+  const strict = process.env.NOCTA_STRICT_TAILWIND_OPACITY === '1';
+  const violations = findBareNonFiveMultipleOpacities(ROOT)
+    .filter((hit) => strict || !LEGACY_NON_FIVE_OPACITY_FILES.has(hit.file))
+    .map((hit) => `${hit.file}:${hit.line} (${hit.token})`);
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found bare non-5-multiple Tailwind v3 opacity utilities (use multiples of 5 or bracket syntax like /[0.92]):\n${violations.join('\n')}`
   );
 });
 

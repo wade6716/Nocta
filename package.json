@@ -4,11 +4,15 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.34.5",
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "pnpm exec tsx --test scripts/test-config-merge.ts && node --test scripts/*.test.mjs",
+    "test": "pnpm exec tsx --test scripts/test-*.ts scripts/*.test.mjs",
+    "verify:version": "node scripts/verify-version-sync.mjs",
     "setup-mpv": "node scripts/setup-mpv.mjs",
     "tauri": "tauri"
   },

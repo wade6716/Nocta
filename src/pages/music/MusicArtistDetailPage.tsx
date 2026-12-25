@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, Disc3, Mic2, Play } from 'lucide-react';
+import { ArrowLeft, Play } from 'lucide-react';
 import { EmbyItem } from '../../api/embyClient';
 import {
   getArtistAlbums,
@@ -11,6 +11,7 @@ import {
 import { useAuthStore } from '../../stores/useAuthStore';
 import { MusicServerContext, useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 import { MusicTrackTable } from '../../components/music/MusicTrackTable';
+import { MusicCoverImage } from '../../components/music/MusicCoverImage';
 import {
   MusicDetailSkeleton,
   MusicTrackTableSkeleton,
@@ -134,19 +135,32 @@ export const MusicArtistDetailPage: React.FC = () => {
   }
 
   const avatarUrl = resolveMusicCoverUrl(currentServer!.url, artist, { maxWidth: 600, quality: 90 });
+  const ambientAvatarUrl = resolveMusicCoverUrl(currentServer!.url, artist, {
+    maxWidth: 160,
+    quality: 50,
+  });
 
   return (
-    <div className="w-full pb-20 px-8 pt-6 relative min-h-full">
-      {avatarUrl && (
-        <img
-          src={avatarUrl}
-          alt=""
+    <div className="w-full pb-20 px-8 pt-6 relative min-h-full overflow-hidden">
+      {ambientAvatarUrl && (
+        <div
           aria-hidden="true"
-          className="fixed inset-0 -z-10 w-full h-full object-cover opacity-20 blur-3xl scale-110 pointer-events-none"
-        />
+          className="absolute inset-x-0 top-0 h-80 overflow-hidden pointer-events-none"
+          style={{
+            maskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0) 100%)',
+            WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0) 100%)',
+          }}
+        >
+          <MusicCoverImage
+            src={ambientAvatarUrl}
+            alt=""
+            decorative
+            className="w-full h-full object-cover opacity-20 dark:opacity-25 blur-3xl scale-110"
+          />
+        </div>
       )}
 
-      <div className="max-w-6xl mx-auto space-y-10">
+      <div className="relative z-10 max-w-6xl mx-auto space-y-10">
         <button
           onClick={() => navigate(-1)}
           className="p-2.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-slate-200 inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer transition"
@@ -157,13 +171,12 @@ export const MusicArtistDetailPage: React.FC = () => {
 
         <div className="flex flex-col sm:flex-row items-center sm:items-end gap-7">
           <div className="w-44 h-44 rounded-full overflow-hidden bg-[#141828] border-2 border-white/[0.15] shadow-2xl flex-shrink-0">
-            {avatarUrl ? (
-              <img src={avatarUrl} alt={artist.Name} className="w-full h-full object-cover" />
-            ) : (
-              <div className="w-full h-full flex items-center justify-center text-slate-500">
-                <Mic2 className="w-14 h-14" />
-              </div>
-            )}
+            <MusicCoverImage
+              src={avatarUrl}
+              alt={artist.Name}
+              fallbackIcon="mic"
+              iconClassName="w-14 h-14"
+            />
           </div>
 
           <div className="flex-1 min-w-0 space-y-3 text-center sm:text-left">
@@ -237,18 +250,14 @@ export const MusicArtistDetailPage: React.FC = () => {
                     className="group cursor-pointer transition-transform duration-200 hover:-translate-y-1"
                   >
                     <div className="aspect-square rounded-2xl overflow-hidden bg-[#141828] border border-white/[0.08] group-hover:border-purple-400/45 shadow-lg">
-                      {cover ? (
-                        <img
-                          src={cover}
-                          alt={alb.Name}
-                          loading="lazy"
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center text-slate-500">
-                          <Disc3 className="w-10 h-10" />
-                        </div>
-                      )}
+                      <MusicCoverImage
+                        src={cover}
+                        alt={alb.Name}
+                        fallbackIcon="disc"
+                        iconClassName="w-10 h-10"
+                        loading="lazy"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      />
                     </div>
                     <h3 className="mt-2.5 text-sm font-medium text-slate-100 truncate group-hover:text-purple-300 transition">
                       {alb.Name}

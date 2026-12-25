@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { mediaSessionCommands } from '../../bridge/tauriCommands';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { MiniHudState } from '../../components/player/MiniActionHud';
+import { useMusicPlayerStore } from '../../stores/useMusicPlayerStore';
 
 interface MediaControlEventPayload {
   action: 'play' | 'pause' | 'toggle' | 'stop' | 'next' | 'previous';
@@ -142,10 +143,11 @@ export function useMediaSessionController({
     return () => window.clearInterval(timer);
   }, [isTauri, itemId, paused, isLoadingVideo, hasError]);
 
-  // 离开播放页时通知系统注销活跃播放状态
+  // 离开播放页时通知系统注销活跃播放状态（若音乐空间存在当前曲目，保留元数据交由音乐控制器接管防竞态清空）
   useEffect(() => {
     return () => {
-      if (isTauri) {
+      const hasActiveMusicTrack = Boolean(useMusicPlayerStore.getState().currentTrack);
+      if (isTauri && !hasActiveMusicTrack) {
         mediaSessionCommands.syncPlayback({
           playbackState: 'stopped',
           positionSecs: null,
@@ -156,7 +158,7 @@ export function useMediaSessionController({
           durationSecs: null,
         }).catch(() => {});
       }
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      if (!hasActiveMusicTrack && typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         try {
           navigator.mediaSession.playbackState = 'none';
         } catch {

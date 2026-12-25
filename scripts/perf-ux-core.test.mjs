@@ -241,3 +241,121 @@ test('registerPageCacheClearHook runs on clearAllPageCaches and unregisters clea
   clearAllPageCaches();
   assert.equal(calls, 1);
 });
+
+test('danmakuWorkerClient keeps full and heatmapOnly queued slots separate so heatmapOnly never evicts formattedComments', async () => {
+  const prevWorker = globalThis.Worker;
+  const postedRequests = [];
+  let activeWorker = null;
+
+  class MockWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      activeWorker = this;
+    }
+    postMessage(req) {
+      postedRequests.push(req);
+    }
+    terminate() {}
+  }
+
+  globalThis.Worker = MockWorker;
+  try {
+    const { runDanmakuTransformAsync } = await import(
+      `../src/player/danmakuWorkerClient.ts?non-evict-test=${Date.now()}`
+    );
+
+    const bigComments = Array.from({ length: 1600 }, (_, i) => ({
+      cid: i + 1,
+      p: `${(i % 100) + 0.5},1,25,16777215`,
+      m: `danmu-${i}`,
+    }));
+
+    // 1. Start an in-flight full job
+    const job1Promise = runDanmakuTransformAsync({
+      rawComments: bigComments,
+      commentsRevision: 101,
+      options: { fontSize: 24 },
+      durationSeconds: 120,
+      computeHeatmap: false,
+    });
+    assert.equal(postedRequests.length, 1);
+
+    // 2. While job 1 is in flight, queue a full formattedComments job (Effect A)
+    const fullQueuedPromise = runDanmakuTransformAsync({
+      rawComments: bigComments,
+      commentsRevision: 101,
+      options: { fontSize: 26 },
+      durationSeconds: 120,
+      computeHeatmap: true,
+    });
+
+    // 3. Immediately queue heatmapOnly jobs (Effect B) — must NOT evict fullQueuedPromise!
+    const heatmapStalePromise = runDanmakuTransformAsync({
+      rawComments: bigComments,
+      commentsRevision: 101,
+      options: { blockTop: false },
+      durationSeconds: 120,
+      computeHeatmap: true,
+      heatmapOnly: true,
+    });
+    const heatmapLatestPromise = runDanmakuTransformAsync({
+      rawComments: bigComments,
+      commentsRevision: 101,
+      options: { blockTop: true },
+      durationSeconds: 120,
+      computeHeatmap: true,
+      heatmapOnly: true,
+    });
+
+    // Older queued heatmapOnly job IS superseded by newer heatmapOnly job
+    const staleHeatRes = await heatmapStalePromise;
+    assert.equal(staleHeatRes.superseded, true);
+
+    // Complete job 1 -> should dispatch fullQueuedPromise next (NOT superseded!)
+    activeWorker.onmessage({
+      data: { reqId: postedRequests[0].reqId, formattedComments: [{ text: 'job1' }] },
+    });
+    const res1 = await job1Promise;
+    assert.equal(res1.superseded, undefined);
+    assert.equal(res1.formattedComments.length, 1);
+
+    assert.equal(postedRequests.length, 2);
+    assert.equal(postedRequests[1].heatmapOnly, undefined);
+    assert.equal(postedRequests[1].options.fontSize, 26);
+
+    // Complete fullQueuedPromise -> should dispatch heatmapLatestPromise next
+    activeWorker.onmessage({
+      data: {
+        reqId: postedRequests[1].reqId,
+        formattedComments: [{ text: 'full-job-survived' }],
+        heatmap: [0.5],
+        peakPhrases: [null],
+      },
+    });
+    const fullRes = await fullQueuedPromise;
+    assert.equal(fullRes.superseded, undefined);
+    assert.equal(fullRes.formattedComments[0].text, 'full-job-survived');
+
+    assert.equal(postedRequests.length, 3);
+    assert.equal(postedRequests[2].heatmapOnly, true);
+
+    activeWorker.onmessage({
+      data: {
+        reqId: postedRequests[2].reqId,
+        formattedComments: [],
+        heatmap: [1],
+        peakPhrases: [{ text: 'peak', count: 10, isPeak: true }],
+      },
+    });
+    const heatRes = await heatmapLatestPromise;
+    assert.equal(heatRes.superseded, undefined);
+    assert.deepEqual(heatRes.heatmap, [1]);
+  } finally {
+    if (prevWorker === undefined) {
+      delete globalThis.Worker;
+    } else {
+      globalThis.Worker = prevWorker;
+    }
+  }
+});

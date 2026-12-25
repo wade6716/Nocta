@@ -1,14 +1,23 @@
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::Mutex as AsyncMutex;
 
 pub const OSD_OVERLAY_LABEL: &str = "osd-overlay";
 
 #[cfg(target_os = "macos")]
 static OSD_OVERLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+static OSD_OVERLAY_OP_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+
+fn osd_op_lock() -> &'static AsyncMutex<()> {
+    OSD_OVERLAY_OP_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
 
 #[tauri::command]
 pub async fn open_osd_overlay(app: tauri::AppHandle) -> Result<(), String> {
+    let _op_guard = osd_op_lock().lock().await;
+
     if app.get_webview_window(OSD_OVERLAY_LABEL).is_some() {
         return Ok(());
     }
@@ -48,6 +57,10 @@ pub async fn open_osd_overlay(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     let builder = builder.always_on_top(true);
 
+    // 必须在 builder.build() 之前递增代数，防止紧随其后的 show_osd_overlay 捕获到旧代数而被主线程静默丢弃
+    #[cfg(target_os = "macos")]
+    let expected_gen = OSD_OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let overlay = match builder.build() {
         Ok(window) => window,
@@ -62,7 +75,6 @@ pub async fn open_osd_overlay(app: tauri::AppHandle) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let expected_gen = OSD_OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
         let app_handle = app.clone();
         overlay
             .run_on_main_thread(move || {
@@ -89,6 +101,7 @@ pub async fn open_osd_overlay(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn close_osd_overlay(app: tauri::AppHandle) -> Result<(), String> {
+    let _op_guard = osd_op_lock().lock().await;
     let had_overlay = app.get_webview_window(OSD_OVERLAY_LABEL).is_some();
 
     #[cfg(target_os = "macos")]
@@ -130,6 +143,7 @@ pub async fn close_osd_overlay(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn show_osd_overlay(app: tauri::AppHandle) -> Result<(), String> {
+    let _op_guard = osd_op_lock().lock().await;
     let overlay = app
         .get_webview_window(OSD_OVERLAY_LABEL)
         .ok_or_else(|| "OSD 浮层窗口不存在".to_string())?;

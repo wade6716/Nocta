@@ -2,7 +2,13 @@ import React, { useEffect, useState, useCallback, useLayoutEffect, useMemo, useR
 import { useNavigate } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { TriangleAlert } from 'lucide-react';
-import { useAuthStore, SavedServer, hasBackupLines } from '../stores/useAuthStore';
+import {
+  useAuthStore,
+  SavedServer,
+  hasBackupLines,
+  getServerLibraryProxyConfig,
+} from '../stores/useAuthStore';
+import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import { useMediaStore } from '../stores/useMediaStore';
 import { usePlayerStore } from '../stores/usePlayerStore';
 import { fetchAndPreparePlaybackSession } from '../player/playbackSessionService';
@@ -151,11 +157,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
   const [isServerModalOpen, setIsServerModalOpen] = useState(false);
   const [isProxyModalOpen, setIsProxyModalOpen] = useState(false);
   const [continueWatchingCollapsed, setContinueWatchingCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(CONTINUE_WATCHING_COLLAPSED_KEY) === '1';
-    } catch {
-      return false;
-    }
+    return readStorageRaw(CONTINUE_WATCHING_COLLAPSED_KEY) === '1';
   });
   const setPlaybackContext = usePlayerStore((s) => s.setPlaybackContext);
   const loadReqIdRef = useRef(0);
@@ -165,11 +167,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
   const handleToggleContinueWatching = useCallback(() => {
     setContinueWatchingCollapsed((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem(CONTINUE_WATCHING_COLLAPSED_KEY, next ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
+      writeStorageRaw(CONTINUE_WATCHING_COLLAPSED_KEY, next ? '1' : '0');
       return next;
     });
   }, []);
@@ -245,6 +243,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
         getHomeScrollContainer()?.scrollTo({ top: 0 });
       }
 
+      let retryingAfterReauth = false;
       try {
         // If we already have cache and it's not a forced manual refresh,
         // quietly update "继续观看" and "最近播放" in background without flashing the UI
@@ -338,7 +337,10 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
                 targetServer.url,
                 targetServer.username,
                 targetServer.password,
-                { userAgent: targetServer.userAgent }
+                {
+                  proxy: getServerLibraryProxyConfig(targetServer),
+                  userAgent: targetServer.userAgent,
+                }
               );
               if (!isStale() && auth?.AccessToken) {
                 const tokenChanged = auth.AccessToken !== targetServer.accessToken;
@@ -351,6 +353,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
                   { silent: true }
                 );
                 if (tokenChanged) {
+                  retryingAfterReauth = true;
                   return;
                 }
               }
@@ -361,7 +364,7 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
           console.error('加载媒体库失败', err);
         }
       } finally {
-        if (!isStale()) {
+        if (!isStale() && !retryingAfterReauth) {
           setLoading(false);
           setRefreshing(false);
         }
@@ -462,7 +465,11 @@ export const HomePage: React.FC<{ isActive?: boolean }> = React.memo(({ isActive
         setPlaybackContext(session);
         navigate(`/player/${item.Id}`);
       } catch (err: any) {
-        alert(`无法起播: ${err?.message || '请检查服务器连接'}`);
+        window.dispatchEvent(
+          new CustomEvent('nocta:toast', {
+            detail: { message: `无法起播: ${err?.message || '请检查服务器连接'}`, type: 'error' },
+          })
+        );
       } finally {
         startingPlayRef.current = false;
         setStartingPlayItemId(null);

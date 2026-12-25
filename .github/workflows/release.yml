@@ -210,19 +210,23 @@ jobs:
               try {
                 const list = ghJson(["api", `repos/${repo}/releases?per_page=30`]);
                 if (Array.isArray(list)) {
-                  release = list.find((r) => r && r.tag_name === tagName) || null;
+                  release =
+                    list.find((r) => r && r.tag_name === tagName) ||
+                    list.find((r) => r && r.draft && r.name === releaseName) ||
+                    null;
                   if (release) {
-                    console.log(`Reusing existing release for ${tagName}: id=${release.id}`);
-                    if (release.draft && targetSha && release.target_commitish !== targetSha) {
+                    console.log(`Reusing existing release for ${tagName}: id=${release.id} (tag=${release.tag_name}, draft=${release.draft})`);
+                    if (release.draft) {
                       release = ghJson(
                         ["api", `repos/${repo}/releases/${release.id}`, "--method", "PATCH", "--input", "-"],
                         {
+                          tag_name: tagName,
                           target_commitish: targetSha,
                           name: releaseName,
                           prerelease: isPrerelease,
                         }
                       );
-                      console.log(`Updated draft release ${release.id} target_commitish -> ${targetSha}`);
+                      console.log(`Updated draft release ${release.id} tag_name=${tagName}, target_commitish=${targetSha}`);
                     }
                   }
                 }
@@ -911,6 +915,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_ID: ${{ needs.build-frontend.outputs.release_id }}
           TAG_NAME: ${{ needs.build-frontend.outputs.tag_name }}
+          TARGET_SHA: ${{ github.sha }}
           IS_PRERELEASE: ${{ needs.build-frontend.outputs.is_prerelease }}
           RELEASE_DRAFT: ${{ needs.build-frontend.outputs.release_draft }}
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
@@ -926,7 +931,7 @@ jobs:
             --out-release release_notes.md \
             --out-updater updater_notes.md
 
-          # 2. 通过 release_id REST API 更新 Release 标题与正文（兼容 Draft 与 Published Release）
+          # 2. 通过 release_id REST API 更新 Release 标题与正文（兼容 Draft 与 Published Release；务必显式保留 tag_name 防退化为 untagged-*）
           node -e '
             const fs = require("fs");
             const { execFileSync } = require("child_process");
@@ -940,6 +945,7 @@ jobs:
               {
                 stdio: ["pipe", "inherit", "inherit"],
                 input: JSON.stringify({
+                  tag_name: tagName,
                   name: `Nocta · 诺塔 ${tagName}`,
                   body,
                 }),
@@ -1058,10 +1064,35 @@ jobs:
             echo "::warning::No signed updater platforms found in release assets (ensure TAURI_SIGNING_PRIVATE_KEY secret is configured). Skipping updater manifest upload."
           fi
 
-          # 6. 所有平台构建与签名清单验证就绪后，非草稿发布统一将 Draft Release 转为正式发布
+          # 6. 所有平台构建与签名清单验证就绪后，非草稿发布统一显式携带 tag_name + target_commitish 将 Draft Release 转为正式发布并校验 Tag
           if [ "$RELEASE_DRAFT" != "true" ]; then
-            printf '%s\n' '{"draft":false}' | gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --input - >/dev/null
-            echo "Published release ${TAG_NAME} (id=${RELEASE_ID})."
+            node -e '
+              const { execFileSync } = require("child_process");
+              const repo = process.env.GITHUB_REPOSITORY;
+              const releaseId = process.env.RELEASE_ID;
+              const tagName = process.env.TAG_NAME;
+              const targetSha = process.env.TARGET_SHA;
+              const isPrerelease = process.env.IS_PRERELEASE === "true";
+              const out = execFileSync(
+                "gh",
+                ["api", "--method", "PATCH", `repos/${repo}/releases/${releaseId}`, "--input", "-"],
+                {
+                  encoding: "utf8",
+                  input: JSON.stringify({
+                    tag_name: tagName,
+                    target_commitish: targetSha,
+                    draft: false,
+                    prerelease: isPrerelease,
+                  }),
+                }
+              );
+              const published = JSON.parse(out);
+              if (published.draft !== false || published.tag_name !== tagName) {
+                console.error(`::error::Unexpected published release state: id=${published.id}, draft=${published.draft}, tag_name=${published.tag_name} (expected ${tagName})`);
+                process.exit(1);
+              }
+              console.log(`Published release ${published.tag_name} (id=${published.id}, url=${published.html_url}).`);
+            '
           fi
 
           # 7. 非草稿发布且含有效签名清单时，同步推送至独立 updater-manifests 孤儿分支（附 SemVer 防降级保护）

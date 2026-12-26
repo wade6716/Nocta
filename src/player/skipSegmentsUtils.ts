@@ -1,9 +1,327 @@
+import {
+  buildCanonicalMediaKey,
+  extractCanonicalProviderIds,
+  extractYearFromItem,
+  normalizeMediaTitle,
+} from '../services/watchHistoryLedger.ts';
+
 export interface SkipSegmentLike {
   itemId?: string;
   introEnd?: number;
   outroStart?: number;
   outroOffsetFromEnd?: number;
+  introUpdatedAt?: number;
+  outroUpdatedAt?: number;
+  canonicalKey?: string;
+  seriesName?: string;
   updatedAt?: number;
+}
+
+export interface SkipSegmentItemLike {
+  Id: string;
+  Name?: string;
+  OriginalTitle?: string;
+  SeriesId?: string | number;
+  SeriesName?: string;
+  Type?: string;
+  ProductionYear?: number;
+  PremiereDate?: string;
+  ProviderIds?: Record<string, string>;
+}
+
+export interface ResolvedSkipSegmentsMatch<T extends SkipSegmentLike = SkipSegmentLike> {
+  segments: T;
+  matchedKey: string;
+  allMatchedKeys: string[];
+}
+
+export function hasActiveSkipSegments(entry?: SkipSegmentLike | null): boolean {
+  return Boolean(
+    entry &&
+      (entry.introEnd !== undefined ||
+        entry.outroStart !== undefined ||
+        entry.outroOffsetFromEnd !== undefined)
+  );
+}
+
+export function getSkipStorageKey(item: Pick<SkipSegmentItemLike, 'Id' | 'SeriesId' | 'Type'>): string {
+  const sid = item.Type === 'Series' ? item.Id : item.SeriesId;
+  if (sid !== undefined && sid !== null && String(sid).trim() !== '') {
+    return `series_${String(sid).trim()}`;
+  }
+  return `item_${String(item.Id)}`;
+}
+
+/**
+ * 构建跨服务器 / 媒体库重建 / 缺 SeriesId 时的片头片尾兜底规范键：
+ * - 剧集/单集按规范化剧名（Episode 的 ProviderIds 是单集 ID 而非整剧 ID，严禁拿单集 ID 做整剧键）；
+ * - 电影按外部 ProviderId 优先，其次规范片名 + 年份（防同名翻拍冲突）。
+ */
+export function buildSkipCanonicalKey(item?: SkipSegmentItemLike | null): string | undefined {
+  if (!item) return undefined;
+  const isSeriesLike =
+    item.Type === 'Episode' ||
+    item.Type === 'Series' ||
+    (item.SeriesId !== undefined && item.SeriesId !== null && String(item.SeriesId).trim() !== '') ||
+    Boolean(item.SeriesName?.trim());
+
+  if (isSeriesLike) {
+    const rawTitle = item.Type === 'Series' ? item.Name || item.SeriesName : item.SeriesName;
+    const norm = normalizeMediaTitle(rawTitle);
+    return norm ? `series:title:${norm}` : undefined;
+  }
+
+  const key = buildCanonicalMediaKey({
+    mediaKind: 'Movie',
+    providerIds: extractCanonicalProviderIds(item.ProviderIds),
+    title: item.Name,
+    originalTitle: item.OriginalTitle,
+    productionYear: extractYearFromItem(item),
+  });
+  return key || undefined;
+}
+
+export function getNormalizedSkipSeriesName(item?: SkipSegmentItemLike | null): string | undefined {
+  if (!item) return undefined;
+  const isSeriesLike =
+    item.Type === 'Episode' ||
+    item.Type === 'Series' ||
+    (item.SeriesId !== undefined && item.SeriesId !== null && String(item.SeriesId).trim() !== '') ||
+    Boolean(item.SeriesName?.trim());
+  if (!isSeriesLike) return undefined;
+  const rawTitle = item.Type === 'Series' ? item.Name || item.SeriesName : item.SeriesName;
+  const norm = normalizeMediaTitle(rawTitle);
+  return norm || undefined;
+}
+
+/**
+ * 逐字段 LWW 合并两条片头片尾记录：
+ * - 一端仅标记片头、另一端仅标记片尾时合并保留双方字段，不整条覆盖丢弃；
+ * - 显式清除某字段时写入该字段的 `introUpdatedAt` / `outroUpdatedAt`，保证清除优先于旧值且不复活。
+ */
+export function mergeSkipSegmentEntries<T extends SkipSegmentLike>(local: T, remote: T): T {
+  const localBaseTs = Number.isFinite(local.updatedAt) ? Number(local.updatedAt) : 0;
+  const remoteBaseTs = Number.isFinite(remote.updatedAt) ? Number(remote.updatedAt) : 0;
+  const localIntroTs =
+    typeof local.introUpdatedAt === 'number' && Number.isFinite(local.introUpdatedAt)
+      ? local.introUpdatedAt
+      : local.introEnd !== undefined
+      ? localBaseTs
+      : 0;
+  const remoteIntroTs =
+    typeof remote.introUpdatedAt === 'number' && Number.isFinite(remote.introUpdatedAt)
+      ? remote.introUpdatedAt
+      : remote.introEnd !== undefined
+      ? remoteBaseTs
+      : 0;
+  const localOutroTs =
+    typeof local.outroUpdatedAt === 'number' && Number.isFinite(local.outroUpdatedAt)
+      ? local.outroUpdatedAt
+      : local.outroStart !== undefined || local.outroOffsetFromEnd !== undefined
+      ? localBaseTs
+      : 0;
+  const remoteOutroTs =
+    typeof remote.outroUpdatedAt === 'number' && Number.isFinite(remote.outroUpdatedAt)
+      ? remote.outroUpdatedAt
+      : remote.outroStart !== undefined || remote.outroOffsetFromEnd !== undefined
+      ? remoteBaseTs
+      : 0;
+
+  const useRemoteIntro =
+    remoteIntroTs > localIntroTs ||
+    (remoteIntroTs === localIntroTs &&
+      remote.introEnd !== undefined &&
+      local.introEnd === undefined);
+  const useRemoteOutro =
+    remoteOutroTs > localOutroTs ||
+    (remoteOutroTs === localOutroTs &&
+      (remote.outroStart !== undefined || remote.outroOffsetFromEnd !== undefined) &&
+      local.outroStart === undefined &&
+      local.outroOffsetFromEnd === undefined);
+
+  const useRemoteMeta = remoteBaseTs >= localBaseTs;
+  const introWinner = useRemoteIntro ? remote : local;
+  const outroWinner = useRemoteOutro ? remote : local;
+  const metaWinner = useRemoteMeta ? remote : local;
+  const metaFallback = useRemoteMeta ? local : remote;
+
+  const mergedUpdatedAt = Math.max(localBaseTs, remoteBaseTs, localIntroTs, remoteIntroTs, localOutroTs, remoteOutroTs);
+  const mergedIntroUpdatedAt = Math.max(localIntroTs, remoteIntroTs);
+  const mergedOutroUpdatedAt = Math.max(localOutroTs, remoteOutroTs);
+
+  const out: SkipSegmentLike = {
+    itemId: metaWinner.itemId || metaFallback.itemId || '',
+    updatedAt: mergedUpdatedAt,
+  };
+
+  if (introWinner.introEnd !== undefined) {
+    out.introEnd = introWinner.introEnd;
+  }
+  if (outroWinner.outroStart !== undefined) {
+    out.outroStart = outroWinner.outroStart;
+  }
+  if (outroWinner.outroOffsetFromEnd !== undefined) {
+    out.outroOffsetFromEnd = outroWinner.outroOffsetFromEnd;
+  }
+  if (
+    mergedIntroUpdatedAt > 0 &&
+    (local.introUpdatedAt !== undefined || remote.introUpdatedAt !== undefined || out.introEnd === undefined)
+  ) {
+    out.introUpdatedAt = mergedIntroUpdatedAt;
+  }
+  if (
+    mergedOutroUpdatedAt > 0 &&
+    (local.outroUpdatedAt !== undefined ||
+      remote.outroUpdatedAt !== undefined ||
+      (out.outroStart === undefined && out.outroOffsetFromEnd === undefined))
+  ) {
+    out.outroUpdatedAt = mergedOutroUpdatedAt;
+  }
+
+  const canonicalKey = metaWinner.canonicalKey || metaFallback.canonicalKey;
+  if (canonicalKey) {
+    out.canonicalKey = canonicalKey;
+  }
+  const seriesName = metaWinner.seriesName || metaFallback.seriesName;
+  if (seriesName) {
+    out.seriesName = seriesName;
+  }
+
+  return out as T;
+}
+
+/**
+ * 统一解析当前条目命中的片头片尾标记：
+ * 1. 按主存储键 (`series_<SeriesId>` / `item_<Id>`) 与单集键 (`item_<Id>`) 查找；
+ * 2. 同时扫描匹配同一 `canonicalKey` / 规范剧名的跨服或重建库条目；
+ * 3. 若命中多条记录，按字段级 LWW 合并返回最新有效值，防止缺 `SeriesId` 或切服后丢片头/片尾。
+ */
+export function resolveSkipSegmentsForItem<T extends SkipSegmentLike>(
+  skipSegments: Record<string, T> | undefined | null,
+  item?: SkipSegmentItemLike | null
+): ResolvedSkipSegmentsMatch<T> | undefined {
+  if (!skipSegments || !item || !item.Id) return undefined;
+
+  const primaryKey = getSkipStorageKey(item);
+  const itemKey = `item_${String(item.Id)}`;
+  const targetCanonicalKey = buildSkipCanonicalKey(item);
+  const targetSeriesName = getNormalizedSkipSeriesName(item);
+
+  const matchedKeys: string[] = [];
+  const pushUnique = (k: string) => {
+    if (Object.prototype.hasOwnProperty.call(skipSegments, k) && !matchedKeys.includes(k)) {
+      const entry = skipSegments[k];
+      if (entry && typeof entry === 'object') {
+        matchedKeys.push(k);
+      }
+    }
+  };
+
+  pushUnique(primaryKey);
+  if (itemKey !== primaryKey) {
+    pushUnique(itemKey);
+  }
+
+  if (targetCanonicalKey || targetSeriesName) {
+    for (const [k, entry] of Object.entries(skipSegments)) {
+      if (!entry || typeof entry !== 'object' || matchedKeys.includes(k)) continue;
+      if (targetCanonicalKey && entry.canonicalKey && entry.canonicalKey === targetCanonicalKey) {
+        matchedKeys.push(k);
+        continue;
+      }
+      if (targetSeriesName && entry.seriesName) {
+        const entryNorm = normalizeMediaTitle(entry.seriesName);
+        if (entryNorm && entryNorm === targetSeriesName) {
+          matchedKeys.push(k);
+        }
+      }
+    }
+  }
+
+  if (matchedKeys.length === 0) return undefined;
+
+  // 按时间戳升序归并，让最新字段胜出
+  const ordered = [...matchedKeys].sort((a, b) => {
+    const ta = Number(skipSegments[a]?.updatedAt) || 0;
+    const tb = Number(skipSegments[b]?.updatedAt) || 0;
+    return ta - tb;
+  });
+
+  let merged = skipSegments[ordered[0]];
+  for (let i = 1; i < ordered.length; i++) {
+    merged = mergeSkipSegmentEntries(merged, skipSegments[ordered[i]]);
+  }
+
+  if (
+    merged.introEnd === undefined &&
+    merged.outroStart === undefined &&
+    merged.outroOffsetFromEnd === undefined
+  ) {
+    return undefined;
+  }
+
+  const matchedKey = matchedKeys.includes(primaryKey) ? primaryKey : ordered[ordered.length - 1];
+  return {
+    segments: merged,
+    matchedKey,
+    allMatchedKeys: matchedKeys,
+  };
+}
+
+/**
+ * 加载时清洗片头片尾字典：丢弃损坏项并为缺失 `updatedAt` 的历史数据补全安全基线时间戳（>= 1）。
+ */
+export function sanitizeSkipSegmentsRecord<T extends SkipSegmentLike>(
+  raw: unknown
+): Record<string, T> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, T> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const rec = val as Record<string, unknown>;
+    const introEnd =
+      typeof rec.introEnd === 'number' && Number.isFinite(rec.introEnd) && rec.introEnd > 0
+        ? rec.introEnd
+        : undefined;
+    const outroStart =
+      typeof rec.outroStart === 'number' && Number.isFinite(rec.outroStart) && rec.outroStart > 0
+        ? rec.outroStart
+        : undefined;
+    const outroOffsetFromEnd =
+      typeof rec.outroOffsetFromEnd === 'number' &&
+      Number.isFinite(rec.outroOffsetFromEnd) &&
+      rec.outroOffsetFromEnd > 0
+        ? rec.outroOffsetFromEnd
+        : undefined;
+    if (introEnd === undefined && outroStart === undefined && outroOffsetFromEnd === undefined) {
+      continue;
+    }
+    const updatedAt =
+      typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0
+        ? rec.updatedAt
+        : 1;
+    const entry: SkipSegmentLike = {
+      itemId: typeof rec.itemId === 'string' ? rec.itemId : '',
+      updatedAt,
+    };
+    if (introEnd !== undefined) entry.introEnd = introEnd;
+    if (outroStart !== undefined) entry.outroStart = outroStart;
+    if (outroOffsetFromEnd !== undefined) entry.outroOffsetFromEnd = outroOffsetFromEnd;
+    if (typeof rec.introUpdatedAt === 'number' && Number.isFinite(rec.introUpdatedAt) && rec.introUpdatedAt > 0) {
+      entry.introUpdatedAt = rec.introUpdatedAt;
+    }
+    if (typeof rec.outroUpdatedAt === 'number' && Number.isFinite(rec.outroUpdatedAt) && rec.outroUpdatedAt > 0) {
+      entry.outroUpdatedAt = rec.outroUpdatedAt;
+    }
+    if (typeof rec.canonicalKey === 'string' && rec.canonicalKey.trim()) {
+      entry.canonicalKey = rec.canonicalKey.trim();
+    }
+    if (typeof rec.seriesName === 'string' && rec.seriesName.trim()) {
+      entry.seriesName = rec.seriesName.trim();
+    }
+    result[key] = entry as T;
+  }
+  return result;
 }
 
 /**

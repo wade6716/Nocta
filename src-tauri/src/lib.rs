@@ -2,7 +2,6 @@ mod logger;
 mod proxy;
 mod sync;
 mod system;
-mod osd_overlay;
 mod stream;
 mod speedtest;
 mod updater;
@@ -13,6 +12,69 @@ mod mpv_embed;
 
 #[cfg(target_os = "macos")]
 const MPV_EMBED_WINDOW_TITLE: &str = "Nocta Video Surface";
+
+#[cfg(target_os = "macos")]
+static MACOS_FULLSCREEN_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+extern "C" fn handle_macos_fullscreen_changed(is_fullscreen: i32) {
+    use tauri::Emitter;
+    if let Some(app) = MACOS_FULLSCREEN_APP_HANDLE.get() {
+        let _ = app.emit("nocta://fullscreen-changed", is_fullscreen != 0);
+    }
+}
+
+#[tauri::command]
+async fn set_window_fullscreen(
+    window: tauri::WebviewWindow,
+    fullscreen: bool,
+) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::time::Duration;
+
+        let ns_win = window.ns_window().map_err(|e| e.to_string())? as usize;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        window
+            .run_on_main_thread(move || {
+                let actual =
+                    mpv_embed::set_legacy_fullscreen(ns_win as *mut std::ffi::c_void, fullscreen);
+                let _ = tx.send(actual);
+            })
+            .map_err(|e| e.to_string())?;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(Duration::from_secs(2))
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::Emitter;
+        window
+            .set_fullscreen(fullscreen)
+            .map_err(|e| e.to_string())?;
+        let actual = window.is_fullscreen().unwrap_or(fullscreen);
+        let _ = window.emit("nocta://fullscreen-changed", actual);
+        Ok(actual)
+    }
+}
+
+#[tauri::command]
+fn is_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let ns_win = window.ns_window().map_err(|e| e.to_string())?;
+        Ok(mpv_embed::is_legacy_fullscreen(ns_win))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.is_fullscreen().map_err(|e| e.to_string())
+    }
+}
 
 #[tauri::command]
 async fn attach_mpv_window(window: tauri::WebviewWindow) -> Result<bool, String> {
@@ -380,6 +442,8 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             {
+                let _ = MACOS_FULLSCREEN_APP_HANDLE.set(app.handle().clone());
+                mpv_embed::register_fullscreen_callback(handle_macos_fullscreen_changed);
                 if let Some(main_win) = app.get_webview_window("main") {
                     if let Ok(ns_win) = main_win.ns_window() {
                         let ns_win_addr = ns_win as usize;
@@ -421,9 +485,8 @@ pub fn run() {
             attach_mpv_window,
             detach_mpv_window,
             set_window_glass_effect,
-            osd_overlay::open_osd_overlay,
-            osd_overlay::show_osd_overlay,
-            osd_overlay::close_osd_overlay,
+            set_window_fullscreen,
+            is_window_fullscreen,
             proxy::get_system_proxy,
             proxy::sync_runtime_proxy_config,
             proxy::ensure_socks5_http_bridge,

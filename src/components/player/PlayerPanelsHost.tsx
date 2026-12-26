@@ -72,7 +72,6 @@ export interface PlayerPanelsHostProps {
   playbackRate: number;
   isFullscreen: boolean;
   isPinned: boolean;
-  osdOverlayActive: boolean;
   activePanel: ActivePanelType;
   setActivePanel: React.Dispatch<React.SetStateAction<ActivePanelType>>;
   contextMenu: { visible: boolean; x: number; y: number };
@@ -203,7 +202,6 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
   playbackRate,
   isFullscreen,
   isPinned,
-  osdOverlayActive,
   activePanel,
   setActivePanel,
   contextMenu,
@@ -342,7 +340,7 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
       )}
 
       <OutroSkipToast
-        visible={Boolean(outroToast) && !osdOverlayActive}
+        visible={Boolean(outroToast)}
         remainingMs={outroRemainingMs}
         totalMs={outroToast?.totalMs ?? OUTRO_TOAST_MS}
         defaultAction={skipSettings.skipOutroAction}
@@ -352,7 +350,7 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
       />
 
       {/* 弹幕加载或绑定提示 Toast */}
-      {!osdOverlayActive && danmuToast && (
+      {danmuToast && (
         <div
           className={`fixed ${
             stallSwitchHint?.visible ? 'top-36' : 'top-20'
@@ -363,24 +361,24 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
         </div>
       )}
 
-      <SkipNoticeToast message={osdOverlayActive ? null : skipNotice} />
+      <SkipNoticeToast message={skipNotice} />
 
       {/* 本地观影账本续播轻量提示条（遵循 Windows 透明 WebView2 高不透明底无大阴影规范） */}
-      {!osdOverlayActive && ledgerResumePrompt && ledgerResumePrompt.itemId === item.Id && (
-        <div className="fixed bottom-24 left-6 z-40 max-w-md bg-[#0B0E17]/95 border border-white/15 text-white text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2">
-          <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+      {ledgerResumePrompt && ledgerResumePrompt.itemId === item.Id && (
+        <div className="fixed bottom-24 left-6 z-40 max-w-md bg-white/[0.97] dark:bg-[#141416]/[0.95] border border-black/[0.12] dark:border-white/15 text-[#1D1D1F] dark:text-white text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2">
+          <RefreshCw className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <div className="min-w-0 leading-snug">
             {ledgerResumePrompt.autoApplied ? (
-              <span className="text-white/90">
+              <span className="text-[#3A3A3C] dark:text-white/90">
                 已按「{ledgerResumePrompt.suggestion.record.sourceServerName}」进度续播至{' '}
-                <strong className="font-mono text-white">
+                <strong className="font-mono text-[#1D1D1F] dark:text-white">
                   {formatTime(ledgerResumePrompt.suggestion.resumeSeconds)}
                 </strong>
               </span>
             ) : (
-              <span className="text-white/90">
+              <span className="text-[#3A3A3C] dark:text-white/90">
                 上次在「{ledgerResumePrompt.suggestion.record.sourceServerName}」看到{' '}
-                <strong className="font-mono text-white mx-0.5">
+                <strong className="font-mono text-[#1D1D1F] dark:text-white mx-0.5">
                   {formatTime(ledgerResumePrompt.suggestion.resumeSeconds)}
                 </strong>
               </span>
@@ -390,7 +388,7 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
             <button
               type="button"
               onClick={onApplyLedgerResume}
-              className="px-2.5 py-1 rounded-lg bg-white text-[#1D1D1F] hover:bg-white/90 font-semibold transition cursor-pointer shrink-0"
+              className="px-2.5 py-1 rounded-lg bg-[#1D1D1F] text-white hover:bg-black dark:bg-white dark:text-[#1D1D1F] dark:hover:bg-white/90 font-semibold transition cursor-pointer shrink-0"
             >
               跳至进度
             </button>
@@ -399,7 +397,7 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
             type="button"
             onClick={onDismissLedgerResume}
             title="忽略"
-            className="p-1 rounded-md text-white/60 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
+            className="p-1 rounded-md text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.06] dark:text-white/60 dark:hover:text-white dark:hover:bg-white/10 transition cursor-pointer shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -407,23 +405,25 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
       )}
 
       {/* 播放缓冲拥堵：备用线路无感测速择优热切胶囊（高不透明底 + 细描边，兼容 Windows 透明 WebView2） */}
-      {!osdOverlayActive && stallSwitchHint?.visible && onSwitchBestBackupLine && (
-        <div className="fixed top-20 right-6 z-40 max-w-sm bg-[#0B0E17]/95 border border-sky-400/35 text-white text-xs p-3 rounded-xl flex items-start space-x-2.5 animate-in fade-in slide-in-from-top-2">
+      {stallSwitchHint?.visible && onSwitchBestBackupLine && (
+        <div className="fixed top-20 right-6 z-40 max-w-sm bg-white/[0.97] dark:bg-[#141416]/[0.95] border border-black/[0.14] dark:border-sky-400/35 text-[#1D1D1F] dark:text-white text-xs p-3 rounded-xl flex items-start space-x-2.5 animate-in fade-in slide-in-from-top-2">
           <div className="flex-1 space-y-2">
-            <div className="leading-relaxed text-white/90">{stallSwitchHint.reason}</div>
+            <div className="leading-relaxed text-[#1D1D1F] dark:text-white/90">
+              {stallSwitchHint.reason}
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={stallSwitchHint.switching}
                 onClick={onSwitchBestBackupLine}
-                className="px-2.5 py-1 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-slate-950 font-semibold transition cursor-pointer disabled:opacity-60"
+                className="px-2.5 py-1 rounded-lg bg-[#1D1D1F] hover:bg-black text-white dark:bg-[#38BDF8] dark:hover:bg-[#0EA5E9] dark:text-slate-950 font-semibold transition cursor-pointer disabled:opacity-60"
               >
                 {stallSwitchHint.switching ? '测速切线中...' : '测速择优切线'}
               </button>
               <button
                 type="button"
                 onClick={() => onDismissStallHint?.()}
-                className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-white/75 hover:text-white transition cursor-pointer"
+                className="px-2 py-1 rounded-lg bg-black/[0.06] hover:bg-black/[0.12] text-[#3A3A3C] hover:text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/15 dark:text-white/75 dark:hover:text-white transition cursor-pointer"
               >
                 暂不切换
               </button>
@@ -433,45 +433,49 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
       )}
 
       {/* 时长偏差提示 Banner（支持智能一键校准） */}
-      {!osdOverlayActive && durationAlert && (
-        <div className="fixed top-32 right-6 z-40 max-w-sm bg-[#0B0E17]/95 border border-amber-400/35 text-amber-200 text-xs p-3 rounded-xl flex items-start space-x-2 animate-in fade-in slide-in-from-top-2">
-          <AlertCircle className="w-4 h-4 flex-shrink-0 text-amber-400 mt-0.5" />
+      {durationAlert && (
+        <div className="fixed top-32 right-6 z-40 max-w-sm bg-white/[0.97] dark:bg-[#141416]/[0.95] border border-amber-500/40 dark:border-amber-400/35 text-amber-950 dark:text-amber-200 text-xs p-3 rounded-xl flex items-start space-x-2 animate-in fade-in slide-in-from-top-2">
+          <AlertCircle className="w-4 h-4 flex-shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
           <div className="flex-1 space-y-2">
             <div className="leading-relaxed">{alignmentSuggestion?.reason || durationAlert}</div>
             {alignmentSuggestion &&
               !alignmentSuggestion.likelyTailOnly &&
+              typeof alignmentSuggestion.recommendedOffsetSec === 'number' &&
               alignmentSuggestion.recommendedOffsetSec !== 0 &&
-              onApplyRecommendedDanmakuOffset && (
+              onApplyRecommendedDanmakuOffset && (() => {
+                const offsetSec = alignmentSuggestion.recommendedOffsetSec;
+                return (
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() =>
-                      onApplyRecommendedDanmakuOffset(alignmentSuggestion.recommendedOffsetSec, false)
+                      onApplyRecommendedDanmakuOffset(offsetSec, false)
                     }
-                    className="px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/40 text-amber-100 font-semibold transition cursor-pointer"
+                    className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 border border-amber-700/20 text-white dark:bg-amber-500/25 dark:hover:bg-amber-500/40 dark:border-amber-400/40 dark:text-amber-100 font-semibold transition cursor-pointer"
                   >
                     一键对齐{' '}
-                    {alignmentSuggestion.recommendedOffsetSec > 0
-                      ? `+${alignmentSuggestion.recommendedOffsetSec}s`
-                      : `${alignmentSuggestion.recommendedOffsetSec}s`}
+                    {offsetSec > 0
+                      ? `+${offsetSec}s`
+                      : `${offsetSec}s`}
                   </button>
                   {item.SeriesId && (
                     <button
                       type="button"
                       onClick={() =>
-                        onApplyRecommendedDanmakuOffset(alignmentSuggestion.recommendedOffsetSec, true)
+                        onApplyRecommendedDanmakuOffset(offsetSec, true)
                       }
-                      className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-white/85 transition cursor-pointer"
+                      className="px-2 py-1 rounded-lg bg-black/[0.06] hover:bg-black/[0.12] text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/15 dark:text-white/85 transition cursor-pointer"
                     >
                       应用整剧
                     </button>
                   )}
                 </div>
-              )}
+                );
+              })()}
           </div>
           <button
             onClick={() => setDurationAlert(null)}
-            className="text-white/55 hover:text-white ml-1 cursor-pointer"
+            className="text-[#6E6E73] hover:text-[#1D1D1F] dark:text-white/55 dark:hover:text-white ml-1 cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -497,6 +501,7 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
         videoDuration={effectiveDuration}
         danmuSources={danmuSources}
         suggestedOffset={suggestedOffset}
+        alignmentSuggestion={alignmentSuggestion}
         disabledDanmuSources={disabledDanmuSources}
         onToggleDanmuSource={onToggleDanmuSource}
         rawComments={rawComments}

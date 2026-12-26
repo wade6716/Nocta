@@ -278,20 +278,13 @@ export const windowCommands = {
     if (!isTauriEnv()) return;
     await invoke<void>('set_window_glass_effect', { mode });
   },
-};
-
-export const osdOverlayCommands = {
-  async open(): Promise<void> {
-    if (!isTauriEnv()) return;
-    await invoke<void>('open_osd_overlay');
+  async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+    if (!isTauriEnv()) return false;
+    return invoke<boolean>('set_window_fullscreen', { fullscreen });
   },
-  async close(): Promise<void> {
-    if (!isTauriEnv()) return;
-    await invoke<void>('close_osd_overlay');
-  },
-  async show(): Promise<void> {
-    if (!isTauriEnv()) return;
-    await invoke<void>('show_osd_overlay');
+  async isWindowFullscreen(): Promise<boolean> {
+    if (!isTauriEnv()) return false;
+    return invoke<boolean>('is_window_fullscreen');
   },
 };
 

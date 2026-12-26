@@ -403,7 +403,13 @@ html.light .nocta-theme-scope :where(.divide-white\/5):where(:not(.preserve-dark
 }
 
 /* Light-mode ink hierarchy (exact solid-background exclusions; specificity 0,1,1) */
-html.light :where(.nocta-theme-scope) :where(.text-white):where(:not(
+html.light :where(.nocta-theme-scope) :where(
+  .text-white,
+  .text-white\/95,
+  .text-white\/90,
+  .text-white\/85,
+  .text-white\/80
+):where(:not(
   .preserve-dark,
   .preserve-dark *,
   .bg-primary,
@@ -458,6 +464,50 @@ html.light :where(.nocta-theme-scope) :where(.text-white):where(:not(
   .from-primary *
 )) {
   color: #1D1D1F;
+}
+
+html.light :where(.nocta-theme-scope) :where(
+  .text-white\/75,
+  .text-white\/70,
+  .text-white\/65,
+  .text-white\/60
+):where(:not(
+  .preserve-dark,
+  .preserve-dark *,
+  .bg-primary,
+  .bg-primary *,
+  .bg-\[\#1D1D1F\],
+  .bg-\[\#1D1D1F\] *,
+  .bg-black,
+  .bg-black *,
+  .bg-sky-600,
+  .bg-sky-600 *,
+  .bg-emerald-600,
+  .bg-emerald-600 *,
+  .bg-amber-600,
+  .bg-amber-600 *,
+  .bg-red-600,
+  .bg-red-600 *
+)) {
+  color: #48484A;
+}
+
+html.light :where(.nocta-theme-scope) :where(
+  .text-white\/55,
+  .text-white\/50,
+  .text-white\/45,
+  .text-white\/40
+):where(:not(
+  .preserve-dark,
+  .preserve-dark *,
+  .bg-primary,
+  .bg-primary *,
+  .bg-\[\#1D1D1F\],
+  .bg-\[\#1D1D1F\] *,
+  .bg-black,
+  .bg-black *
+)) {
+  color: #6E6E73;
 }
 
 html.light :where(.nocta-theme-scope) :where(
@@ -563,9 +613,13 @@ html.light .nocta-theme-scope .group:hover :where(
 /* Monochrome ink accent & semantic pastel calibration on light surfaces */
 html.light :where(.nocta-theme-scope) :where(
   .text-\[\#38BDF8\],
+  .text-sky-100,
   .text-sky-300,
+  .text-sky-300\/80,
+  .text-sky-300\/90,
   .text-sky-300\/95,
-  .text-sky-400
+  .text-sky-400,
+  .text-sky-400\/90
 ):where(:not(.preserve-dark):not(.preserve-dark *)) {
   color: #1D1D1F;
 }
@@ -643,35 +697,49 @@ html.light :where(.nocta-theme-scope) :where(
 }
 
 html.light :where(.nocta-theme-scope) :where(
+  .text-indigo-300,
   .text-indigo-400
 ):where(:not(.preserve-dark):not(.preserve-dark *)) {
   color: #4338CA;
 }
 
 html.light :where(.nocta-theme-scope) :where(
+  .text-emerald-100,
   .text-emerald-200,
   .text-emerald-200\/90,
   .text-emerald-300,
   .text-emerald-300\/90,
   .text-emerald-400,
-  .text-green-400
+  .text-emerald-400\/90,
+  .text-green-300,
+  .text-green-400,
+  .text-teal-300,
+  .text-teal-400
 ):where(:not(.preserve-dark):not(.preserve-dark *)) {
   color: #047857;
 }
 
 html.light :where(.nocta-theme-scope) :where(
   .text-amber-100,
+  .text-amber-200,
+  .text-amber-200\/80,
   .text-amber-200\/90,
   .text-amber-300,
+  .text-amber-300\/80,
+  .text-amber-300\/85,
   .text-amber-300\/90,
   .text-amber-400,
   .text-amber-400\/80,
-  .text-amber-400\/90
+  .text-amber-400\/90,
+  .text-yellow-300,
+  .text-yellow-400
 ):where(:not(.preserve-dark):not(.preserve-dark *)) {
-  color: #B45309;
+  color: #92400E;
 }
 
 html.light :where(.nocta-theme-scope) :where(
+  .text-rose-100,
+  .text-rose-200,
   .text-rose-300,
   .text-rose-400,
   .text-red-100,
@@ -937,7 +1005,13 @@ html.light .nocta-player-scope :where(
   border-color: rgba(0, 0, 0, 0.2);
 }
 
-html.light :where(.nocta-player-scope) :where(.text-white):where(:not(
+html.light :where(.nocta-player-scope) :where(
+  .text-white,
+  .text-white\/95,
+  .text-white\/90,
+  .text-white\/85,
+  .text-white\/80
+):where(:not(
   .preserve-dark,
   .preserve-dark *,
   .bg-primary,
@@ -976,6 +1050,51 @@ html.light :where(.nocta-player-scope) :where(.text-white):where(:not(
   .bg-amber-600 *
 )) {
   color: #1D1D1F;
+}
+
+html.light :where(.nocta-player-scope) :where(
+  .text-white\/75,
+  .text-white\/70,
+  .text-white\/65,
+  .text-white\/60
+):where(:not(
+  .preserve-dark,
+  .preserve-dark *,
+  .bg-primary,
+  .bg-primary *,
+  .bg-\[\#1D1D1F\],
+  .bg-\[\#1D1D1F\] *,
+  .bg-black,
+  .bg-black *,
+  .bg-sky-600,
+  .bg-sky-600 *,
+  .bg-emerald-600,
+  .bg-emerald-600 *,
+  .bg-amber-600,
+  .bg-amber-600 *,
+  .bg-red-600,
+  .bg-red-600 *
+)) {
+  color: #48484A;
+}
+
+html.light :where(.nocta-player-scope) :where(
+  .text-white\/55,
+  .text-white\/50,
+  .text-white\/45,
+  .text-white\/40,
+  .text-white\/35
+):where(:not(
+  .preserve-dark,
+  .preserve-dark *,
+  .bg-primary,
+  .bg-primary *,
+  .bg-\[\#1D1D1F\],
+  .bg-\[\#1D1D1F\] *,
+  .bg-black,
+  .bg-black *
+)) {
+  color: #6E6E73;
 }
 
 html.light :where(.nocta-player-scope) :where(
@@ -1043,8 +1162,30 @@ html.light .nocta-player-scope .group:not(.hover\:bg-\[\#1D1D1F\]):not(.hover\:b
   color: #1D1D1F;
 }
 
+html.light .nocta-player-scope :where(
+  .hover\:text-sky-300:hover
+):where(:not(.preserve-dark):not(.preserve-dark *)) {
+  color: #0369A1;
+}
+
+html.light .nocta-player-scope :where(
+  .hover\:text-amber-200:hover,
+  .hover\:text-amber-300:hover
+):where(:not(.preserve-dark):not(.preserve-dark *)) {
+  color: #92400E;
+}
+
+html.light .nocta-player-scope :where(
+  .hover\:text-red-300:hover,
+  .hover\:text-red-400:hover,
+  .hover\:text-rose-400:hover
+):where(:not(.preserve-dark):not(.preserve-dark *)) {
+  color: #BE123C;
+}
+
 html.light :where(.nocta-player-scope) :where(
   .text-\[\#38BDF8\],
+  .text-sky-100,
   .text-sky-300,
   .text-sky-300\/80,
   .text-sky-300\/90,
@@ -1098,8 +1239,11 @@ html.light :where(.nocta-player-scope) :where(
 html.light :where(.nocta-player-scope) :where(
   .text-emerald-100,
   .text-emerald-200,
+  .text-emerald-200\/90,
   .text-emerald-300,
+  .text-emerald-300\/90,
   .text-emerald-400,
+  .text-emerald-400\/90,
   .text-green-300,
   .text-green-400,
   .text-teal-300,
@@ -1112,18 +1256,29 @@ html.light :where(.nocta-player-scope) :where(
   .text-amber-100,
   .text-amber-200,
   .text-amber-200\/80,
+  .text-amber-200\/90,
   .text-amber-300,
+  .text-amber-300\/80,
+  .text-amber-300\/85,
+  .text-amber-300\/90,
   .text-amber-400,
+  .text-amber-400\/80,
+  .text-amber-400\/90,
   .text-yellow-300,
   .text-yellow-400
 ):where(:not(.preserve-dark):not(.preserve-dark *)) {
-  color: #B45309;
+  color: #92400E;
 }
 
 html.light :where(.nocta-player-scope) :where(
+  .text-rose-100,
+  .text-rose-200,
   .text-rose-300,
   .text-rose-400,
+  .text-red-100,
+  .text-red-200,
   .text-red-300,
+  .text-red-300\/80,
   .text-red-400
 ):where(:not(.preserve-dark):not(.preserve-dark *)) {
   color: #BE123C;
@@ -1148,6 +1303,12 @@ html.light :where(.nocta-player-scope) :where(option):where(:not(.preserve-dark)
 
 html.light :where(.nocta-player-scope) :where(input, select, textarea)::placeholder {
   color: #86868B;
+}
+
+/* 播放页鼠标闲置自动隐藏（覆盖子层 cursor-pointer，确保 Windows WebView2 与全平台可靠隐藏指针） */
+.nocta-cursor-hidden,
+.nocta-cursor-hidden * {
+  cursor: none !important;
 }
 
 /* Music Player GPU-accelerated animations */

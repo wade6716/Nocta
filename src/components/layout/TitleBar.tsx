@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Minus,
+  Minimize2,
   Square,
   Copy,
   X,
@@ -15,7 +16,9 @@ import {
   Moon,
 } from 'lucide-react';
 import { isTauriEnvironment } from '../../api/http';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { windowCommands } from '../../bridge/tauriCommands';
 import { ServerSwitcherDropdown } from './ServerSwitcherDropdown';
 import { RouteSwitcherDropdown } from './RouteSwitcherDropdown';
 import { useAuthStore } from '../../stores/useAuthStore';
@@ -69,6 +72,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   const resolvedTheme = useThemeStore((s) => s.resolvedTheme);
   const toggleLightDark = useThemeStore((s) => s.toggleLightDark);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const isTauri = isTauriEnvironment();
   const isMac = typeof navigator !== 'undefined' && /macintosh|mac os x/i.test(navigator.userAgent);
 
@@ -76,20 +80,23 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
     if (!isTauri) return;
     let disposed = false;
     let unlistenResize: (() => void) | null = null;
+    let unlistenFsEvent: (() => void) | null = null;
     try {
       const appWindow = getCurrentWindow();
-      const syncMaximized = () => {
-        appWindow
-          .isMaximized()
-          .then((max) => {
-            if (!disposed) setIsMaximized(max);
+      const syncWindowFlags = () => {
+        Promise.all([appWindow.isMaximized(), windowCommands.isWindowFullscreen()])
+          .then(([max, fs]) => {
+            if (!disposed) {
+              setIsMaximized(max);
+              setIsFullscreen(fs);
+            }
           })
           .catch(() => {});
       };
-      syncMaximized();
+      syncWindowFlags();
       appWindow
         .onResized(() => {
-          syncMaximized();
+          syncWindowFlags();
         })
         .then((fn) => {
           if (disposed) {
@@ -99,12 +106,26 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
           }
         })
         .catch(() => {});
+      listen<boolean>('nocta://fullscreen-changed', (ev) => {
+        if (!disposed && typeof ev.payload === 'boolean') {
+          setIsFullscreen(ev.payload);
+        }
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenFsEvent = fn;
+          }
+        })
+        .catch(() => {});
     } catch (e) {
       console.warn(e);
     }
     return () => {
       disposed = true;
       unlistenResize?.();
+      unlistenFsEvent?.();
     };
   }, [isTauri]);
 
@@ -153,9 +174,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
 
   return (
     <header
-      data-tauri-drag-region
+      data-tauri-drag-region={isFullscreen ? undefined : ''}
       className={`absolute top-0 inset-x-0 h-12 flex items-center justify-between px-4 select-none z-40 ${
-        isMac ? 'pl-20' : ''
+        isMac && !isFullscreen ? 'pl-20' : ''
       }`}
     >
       {/* 独立背景合成层：固定轻模糊核，滚动时仅通过 GPU opacity 渐变，零模糊核重建开销 */}
@@ -394,6 +415,24 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
             {hasUpdate && (
               <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
             )}
+          </button>
+        )}
+
+        {isTauri && isMac && isFullscreen && (
+          <button
+            type="button"
+            onClick={() => {
+              windowCommands.setWindowFullscreen(false).catch(() => {});
+            }}
+            className={`h-8 w-8 rounded-full transition flex items-center justify-center cursor-pointer ${
+              isHeroOverlay
+                ? 'preserve-dark hover:bg-white/15 text-white/90 hover:text-white'
+                : 'hover:bg-black/[0.06] dark:hover:bg-white/[0.1] text-[#515154] dark:text-white/80 hover:text-[#1D1D1F] dark:hover:text-white'
+            }`}
+            aria-label="退出全屏"
+            title="退出全屏 (Ctrl+Cmd+F)"
+          >
+            <Minimize2 className="w-4 h-4" />
           </button>
         )}
 

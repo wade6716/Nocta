@@ -148,6 +148,7 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
 
   const clickTimerRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressActiveRef = useRef(false);
   const preLongPressRateRef = useRef(1.0);
@@ -170,7 +171,14 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
   }, [isAnyPanelOpen, paused, isLoadingVideo, videoError, setIsOsdVisible]);
 
   useEffect(() => {
-    const handleMouseMove = () => resetHideTimer();
+    const handleMouseMove = (e: MouseEvent) => {
+      const prev = lastMousePosRef.current;
+      if (prev && prev.x === e.clientX && prev.y === e.clientY) {
+        return;
+      }
+      lastMousePosRef.current = { x: e.clientX, y: e.clientY };
+      resetHideTimer();
+    };
     window.addEventListener('mousemove', handleMouseMove);
     resetHideTimer();
 

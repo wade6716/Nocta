@@ -38,6 +38,7 @@ import {
   RawDanmuComment,
 } from '../../api/danmuClient';
 import { MpvDanmakuBridge } from './MpvDanmakuBridge';
+import type { DanmakuAlignmentSuggestion } from '../../player/danmakuWorkerCore';
 import { parseDanmuCommentAttr } from '../../api/danmuMatchPolicy';
 import {
   usePlayerStore,
@@ -79,6 +80,7 @@ interface DanmakuDrawerProps {
   videoDuration?: number;
   danmuSources?: DanmuCommentSourceBreakdown[];
   suggestedOffset?: number;
+  alignmentSuggestion?: DanmakuAlignmentSuggestion | null;
   disabledDanmuSources?: string[];
   onToggleDanmuSource?: (platform: string) => void;
   rawComments?: RawDanmuComment[];
@@ -126,6 +128,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
   videoDuration,
   danmuSources = [],
   suggestedOffset,
+  alignmentSuggestion,
   disabledDanmuSources = [],
   onToggleDanmuSource,
   rawComments = [],
@@ -799,8 +802,18 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
 
   const durationDiff =
     sourceDuration && videoDuration ? Math.round(Math.abs(sourceDuration - videoDuration)) : null;
-  const suggestedSignedOffset =
-    sourceDuration && videoDuration ? Math.round(sourceDuration - videoDuration) : null;
+  const reliableRecommendedOffset =
+    alignmentSuggestion &&
+    !alignmentSuggestion.likelyTailOnly &&
+    typeof alignmentSuggestion.recommendedOffsetSec === 'number' &&
+    alignmentSuggestion.recommendedOffsetSec !== 0
+      ? alignmentSuggestion.recommendedOffsetSec
+      : typeof suggestedOffset === 'number' &&
+        Number.isFinite(suggestedOffset) &&
+        Math.abs(suggestedOffset) >= 1 &&
+        Math.abs(suggestedOffset) <= 180
+      ? Math.round(suggestedOffset * 2) / 2
+      : null;
 
   return (
     <>
@@ -851,7 +864,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
             <button
               type="button"
               onClick={() => setActionError(null)}
-              className="p-0.5 rounded hover:bg-white/10 text-red-300/80 hover:text-white cursor-pointer shrink-0"
+              className="p-0.5 rounded hover:bg-red-500/15 dark:hover:bg-white/10 text-red-700/80 hover:text-red-900 dark:text-red-300/80 dark:hover:text-white cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1440,9 +1453,9 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                                     isBindingThis
                                       ? 'bg-primary/25 border-primary text-white'
                                       : isBound
-                                      ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-100'
+                                      ? 'bg-emerald-50 border-emerald-400/70 text-emerald-950 dark:bg-emerald-500/15 dark:border-emerald-400/50 dark:text-emerald-100'
                                       : isCurrentEp
-                                      ? 'bg-sky-500/15 border-sky-400/50 text-sky-100'
+                                      ? 'bg-sky-50 border-sky-400/70 text-sky-950 dark:bg-sky-500/15 dark:border-sky-400/50 dark:text-sky-100'
                                       : isNonMain
                                       ? 'bg-white/5 hover:bg-primary/80 hover:border-primary/60 text-gray-400 border-white/10 opacity-75 hover:opacity-100 disabled:opacity-60'
                                       : 'bg-white/5 hover:bg-primary/80 hover:border-primary/60 text-gray-200 border-white/10 disabled:opacity-60'
@@ -1617,59 +1630,66 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                 </div>
               </div>
 
-              {typeof suggestedOffset === 'number' &&
-                Number.isFinite(suggestedOffset) &&
-                Math.abs(suggestedOffset) >= 1 &&
-                Math.abs(suggestedOffset) <= 180 && (() => {
-                  const quantized = Math.round(suggestedOffset * 2) / 2;
-                  const formatted = quantized > 0 ? `+${quantized}s` : `${quantized}s`;
-                  return (
-                    <div className="p-3.5 bg-sky-500/15 border border-sky-400/30 rounded-xl text-sky-200 text-xs space-y-2.5">
-                      <div className="flex items-start space-x-2">
-                        <Sparkles className="w-4 h-4 flex-shrink-0 text-sky-300 mt-0.5" />
-                        <div className="leading-relaxed">
-                          弹幕服务检测到波峰偏移建议{' '}
-                          <strong className="font-mono text-white">{formatted}</strong>
-                          ，点击下方按钮可一键校正时间轴。
-                        </div>
+              {reliableRecommendedOffset !== null && (() => {
+                const formatted =
+                  reliableRecommendedOffset > 0
+                    ? `+${reliableRecommendedOffset}s`
+                    : `${reliableRecommendedOffset}s`;
+                const reasonText =
+                  alignmentSuggestion &&
+                  typeof alignmentSuggestion.recommendedOffsetSec === 'number' &&
+                  alignmentSuggestion.recommendedOffsetSec !== 0
+                    ? alignmentSuggestion.reason
+                    : `弹幕服务检测到波峰偏移建议 ${formatted}`;
+                return (
+                  <div className="p-3.5 bg-sky-50 dark:bg-sky-500/15 border border-sky-300/70 dark:border-sky-400/30 rounded-xl text-sky-950 dark:text-sky-200 text-xs space-y-2.5">
+                    <div className="flex items-start space-x-2">
+                      <Sparkles className="w-4 h-4 flex-shrink-0 text-sky-600 dark:text-sky-300 mt-0.5" />
+                      <div className="leading-relaxed">
+                        {reasonText}，点击下方按钮可一键校正时间轴。
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          bridge.offset = quantized;
-                          setItemOffset(itemId, quantized);
-                          showToast(`已按波峰建议校准偏移 ${formatted}`);
-                        }}
-                        className="w-full py-1.5 rounded-lg bg-sky-500/25 hover:bg-sky-500/40 text-sky-100 font-semibold transition cursor-pointer border border-sky-400/30"
-                      >
-                        一键校准 ({formatted})
-                      </button>
                     </div>
-                  );
-                })()}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        bridge.offset = reliableRecommendedOffset;
+                        setItemOffset(itemId, reliableRecommendedOffset);
+                        showToast(`已按建议校准偏移 ${formatted}`);
+                      }}
+                      className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white border border-sky-700/20 dark:bg-sky-500/25 dark:hover:bg-sky-500/40 dark:text-sky-100 font-semibold transition cursor-pointer dark:border-sky-400/30"
+                    >
+                      一键校准 ({formatted})
+                    </button>
+                  </div>
+                );
+              })()}
 
-              {durationDiff && durationDiff > 10 && suggestedSignedOffset !== null && (
-                <div className="p-3.5 bg-amber-500/15 border border-amber-500/30 rounded-xl text-amber-200 text-xs space-y-2.5">
+              {durationDiff && durationDiff > 10 && alignmentSuggestion?.likelyTailOnly && (
+                <div className="p-3.5 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-300/70 dark:border-emerald-400/30 rounded-xl text-emerald-950 dark:text-emerald-200 text-xs">
                   <div className="flex items-start space-x-2">
-                    <AlertTriangle className="w-4 h-4 flex-shrink-0 text-amber-400 mt-0.5" />
+                    <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-emerald-600 dark:text-emerald-400 mt-0.5" />
                     <div className="leading-relaxed">
-                      弹幕时长 ({formatSec(sourceDuration)}) 与视频 ({formatSec(videoDuration)}) 相差 {durationDiff} 秒，可能是片头长度不同所致。
+                      弹幕时长 ({formatSec(sourceDuration)}) 与视频 ({formatSec(videoDuration)}) 相差 {durationDiff} 秒，但片头弹幕已基本对齐（大概率源于片尾彩蛋或鸣谢长度不同，通常无需偏移）。
                     </div>
                   </div>
-                  <button
-                    onClick={() => {
-                      bridge.offset = suggestedSignedOffset;
-                      setItemOffset(itemId, suggestedSignedOffset);
-                      showToast(
-                        `已按时长差应用偏移 ${suggestedSignedOffset >= 0 ? `+${suggestedSignedOffset}` : suggestedSignedOffset}s`
-                      );
-                    }}
-                    className="w-full py-1.5 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 text-amber-100 font-semibold transition cursor-pointer border border-amber-400/30"
-                  >
-                    一键按时长差对齐 ({suggestedSignedOffset >= 0 ? `+${suggestedSignedOffset}s` : `${suggestedSignedOffset}s`})
-                  </button>
                 </div>
               )}
+
+              {durationDiff &&
+                durationDiff > 10 &&
+                !alignmentSuggestion?.likelyTailOnly &&
+                reliableRecommendedOffset === null && (
+                  <div className="p-3.5 bg-amber-50 dark:bg-amber-500/15 border border-amber-300/70 dark:border-amber-500/30 rounded-xl text-amber-950 dark:text-amber-200 text-xs">
+                    <div className="flex items-start space-x-2">
+                      <AlertTriangle className="w-4 h-4 flex-shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+                      <div className="leading-relaxed">
+                        弹幕时长 ({formatSec(sourceDuration)}) 与当前视频 ({formatSec(videoDuration)}) 相差 {durationDiff} 秒（弹幕比视频
+                        {sourceDuration && videoDuration && sourceDuration > videoDuration ? '长' : '短'}{' '}
+                        {durationDiff} 秒）。仅凭时长差无法确定差异在片头、片尾还是中段，也不确定需要提前还是延后；若观看时弹幕不同步，请根据实际画面使用下方微调。
+                      </div>
+                    </div>
+                  </div>
+                )}
 
               <div className="space-y-2.5">
                 <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider block">
@@ -1705,6 +1725,32 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                     className="py-2.5 bg-white/5 hover:bg-white/15 rounded-xl text-xs font-mono font-bold transition text-gray-200 tabular-nums border border-white/5 cursor-pointer"
                   >
                     +5s
+                  </button>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  <button
+                    onClick={() => adjustOffset(-30)}
+                    className="py-2 bg-white/5 hover:bg-white/15 rounded-xl text-xs font-mono font-semibold transition text-gray-300 tabular-nums border border-white/5 cursor-pointer"
+                  >
+                    -30s
+                  </button>
+                  <button
+                    onClick={() => adjustOffset(-15)}
+                    className="py-2 bg-white/5 hover:bg-white/15 rounded-xl text-xs font-mono font-semibold transition text-gray-300 tabular-nums border border-white/5 cursor-pointer"
+                  >
+                    -15s
+                  </button>
+                  <button
+                    onClick={() => adjustOffset(15)}
+                    className="py-2 bg-white/5 hover:bg-white/15 rounded-xl text-xs font-mono font-semibold transition text-gray-300 tabular-nums border border-white/5 cursor-pointer"
+                  >
+                    +15s
+                  </button>
+                  <button
+                    onClick={() => adjustOffset(30)}
+                    className="py-2 bg-white/5 hover:bg-white/15 rounded-xl text-xs font-mono font-semibold transition text-gray-300 tabular-nums border border-white/5 cursor-pointer"
+                  >
+                    +30s
                   </button>
                 </div>
               </div>

@@ -89,8 +89,6 @@ interface UseDanmakuSessionParams {
   effectiveDuration: number;
   bridge: MpvDanmakuBridge;
   activeDanmuServer: DanmuServerEntry;
-  /** macOS 原生全屏 OSD 浮层激活时暂停主窗口 Worker 格式化，避免双窗口重复解析 */
-  pauseTransform?: boolean;
 }
 
 /**
@@ -103,7 +101,6 @@ export function useDanmakuSession({
   effectiveDuration,
   bridge,
   activeDanmuServer,
-  pauseTransform = false,
 }: UseDanmakuSessionParams) {
   const danmakuSettings = usePlayerStore((s) => s.danmakuSettings);
   const itemOffsets = usePlayerStore((s) => s.itemOffsets);
@@ -133,6 +130,7 @@ export function useDanmakuSession({
   const currentServerRef = useRef<SavedServer | null | undefined>(currentServer);
   const danmuToastTimerRef = useRef<number | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
+  const lastAlertedKeyRef = useRef<string | null>(null);
   const autoSeriesCacheRef = useRef<
     Record<
       string,
@@ -224,7 +222,6 @@ export function useDanmakuSession({
   const blockedWordsKey = danmakuSettings.blockedWords.join('\u0000');
   const disabledDanmuSourcesKey = disabledDanmuSources.join('\u0000');
   useEffect(() => {
-    if (pauseTransform) return;
     if (rawComments.length === 0) {
       transformReqIdRef.current += 1;
       heatmapReqIdRef.current += 1;
@@ -269,7 +266,6 @@ export function useDanmakuSession({
       }
     });
   }, [
-    pauseTransform,
     rawComments,
     disabledDanmuSourcesKey,
     blockedWordsKey,
@@ -287,7 +283,6 @@ export function useDanmakuSession({
   // 独立于 formattedComments 的热力图/高能热词异步计算（开关 showHeatmap 或视频时长就绪时绝不触发 Canvas 重建）
   const roundedEffectiveDuration = Math.round(effectiveDuration);
   useEffect(() => {
-    if (pauseTransform) return;
     if (!danmakuSettings.showHeatmap || rawComments.length === 0 || roundedEffectiveDuration <= 0) {
       heatmapReqIdRef.current += 1;
       setDanmakuHeatmap([]);
@@ -319,7 +314,6 @@ export function useDanmakuSession({
       setDanmakuPeakPhrases(res.peakPhrases || []);
     });
   }, [
-    pauseTransform,
     rawComments,
     roundedEffectiveDuration,
     danmakuSettings.showHeatmap,
@@ -354,12 +348,55 @@ export function useDanmakuSession({
     effectiveDuration,
   ]);
 
+  // 统一以 alignmentSuggestion 作为唯一真相源驱动提示横幅：
+  // - 仅当存在可靠锚点（波峰互相关或片头章节锚点）且与当前已保存偏移相差 > 1.5s 时提示一键校准；
+  // - 片头锚点已证实仅片尾差异（likelyTailOnly）时静默不打扰；
+  // - 仅存在总时长差（duration_only）且用户尚未手动设偏移时，仅作客观提示，绝不引导盲目平移。
+  useEffect(() => {
+    if (!alignmentSuggestion || rawComments.length === 0 || alignmentSuggestion.likelyTailOnly) {
+      setDurationAlert(null);
+      return;
+    }
+
+    const alertKey = `${item?.Id || ''}::${matchedTitle}::${alignmentSuggestion.source}::${alignmentSuggestion.recommendedOffsetSec ?? 'none'}::${alignmentSuggestion.diffSec}`;
+    if (lastAlertedKeyRef.current === alertKey) {
+      return;
+    }
+
+    const currentSavedOffset = savedOffsetRef.current;
+    if (
+      typeof alignmentSuggestion.recommendedOffsetSec === 'number' &&
+      alignmentSuggestion.recommendedOffsetSec !== 0
+    ) {
+      lastAlertedKeyRef.current = alertKey;
+      if (Math.abs(alignmentSuggestion.recommendedOffsetSec - currentSavedOffset) <= 1.5) {
+        setDurationAlert(null);
+        return;
+      }
+      setDurationAlert(alignmentSuggestion.reason);
+      return;
+    }
+
+    if (alignmentSuggestion.source === 'duration_only') {
+      lastAlertedKeyRef.current = alertKey;
+      if (currentSavedOffset !== 0) {
+        setDurationAlert(null);
+        return;
+      }
+      setDurationAlert(alignmentSuggestion.reason);
+      return;
+    }
+
+    setDurationAlert(null);
+  }, [alignmentSuggestion, item?.Id, matchedTitle, rawComments.length]);
+
   // 切换条目时立即清空上一条目的弹幕、来源状态与偏差提示，防止旧集弹幕短暂残留或错位
   useEffect(() => {
     danmakuReqIdRef.current += 1;
     transformReqIdRef.current += 1;
     heatmapReqIdRef.current += 1;
     loadedKeyRef.current = null;
+    lastAlertedKeyRef.current = null;
     setRawComments([]);
     setFormattedComments([]);
     setDanmakuHeatmap([]);
@@ -379,6 +416,7 @@ export function useDanmakuSession({
 
       const loadKey = `${item.Id}::${serverKey}`;
       loadedKeyRef.current = loadKey;
+      lastAlertedKeyRef.current = null;
 
       const reqId = ++danmakuReqIdRef.current;
       const targetItemId = item.Id;
@@ -391,39 +429,6 @@ export function useDanmakuSession({
       const seriesCacheKey = item.SeriesId
         ? `${item.SeriesId}::S${item.ParentIndexNumber ?? 1}`
         : undefined;
-
-      const applyAlignmentAlert = (dur?: number, serverOffset?: number) => {
-        const currentSavedOffset = savedOffsetRef.current;
-        if (
-          typeof serverOffset === 'number' &&
-          Number.isFinite(serverOffset) &&
-          Math.abs(serverOffset) >= 2 &&
-          Math.abs(serverOffset) <= 180
-        ) {
-          const recommendedOffset = Math.round(serverOffset * 2) / 2;
-          if (Math.abs(recommendedOffset - currentSavedOffset) <= 1.5) {
-            setDurationAlert(null);
-            return;
-          }
-          const sign = recommendedOffset > 0 ? '+' : '';
-          setDurationAlert(`检测到弹幕波峰偏移 ${sign}${recommendedOffset} 秒，可一键校准`);
-          return;
-        }
-        if (dur && embyDurationSec > 0) {
-          const rawDiff = dur - embyDurationSec;
-          const diff = Math.round(Math.abs(rawDiff));
-          if (diff > 15) {
-            const recommendedOffset = Math.round(rawDiff * 2) / 2;
-            if (Math.abs(recommendedOffset - currentSavedOffset) <= 1.5) {
-              setDurationAlert(null);
-              return;
-            }
-            setDurationAlert(`弹幕与视频时长相差 ${diff} 秒，可在弹幕「校准」中一键对齐`);
-            return;
-          }
-        }
-        setDurationAlert(null);
-      };
 
       const applyLoadedMetadata = (
         sources?: DanmuCommentSourceBreakdown[],
@@ -454,7 +459,6 @@ export function useDanmakuSession({
           setRawComments(res.comments || []);
           if (res.videoDuration) setSourceDuration(res.videoDuration);
           applyLoadedMetadata(res.sources, res.suggestedOffset);
-          applyAlignmentAlert(res.videoDuration || currentBinding.sourceDuration, res.suggestedOffset);
           return;
         } catch (err: any) {
           if (isStale()) return;
@@ -497,7 +501,6 @@ export function useDanmakuSession({
             setSourceDuration(res.videoDuration);
             setRawComments(res.comments || []);
             applyLoadedMetadata(res.sources, res.suggestedOffset);
-            applyAlignmentAlert(res.videoDuration, res.suggestedOffset);
             return;
           } catch (err: any) {
             if (isStale()) return;
@@ -544,7 +547,6 @@ export function useDanmakuSession({
             setSourceDuration(res.videoDuration);
             setRawComments(res.comments || []);
             applyLoadedMetadata(res.sources, res.suggestedOffset);
-            applyAlignmentAlert(res.videoDuration, res.suggestedOffset);
             return;
           } catch (err: any) {
             if (isStale()) return;
@@ -679,7 +681,6 @@ export function useDanmakuSession({
         setRawComments(comments);
         setSourceDuration(sDur);
         applyLoadedMetadata(sources, srvOffset);
-        applyAlignmentAlert(sDur, srvOffset);
       } catch (err) {
         if (!isStale()) {
           loadedKeyRef.current = null;
@@ -740,8 +741,9 @@ export function useDanmakuSession({
       // 使之前仍在飞行中的自动匹配请求失效，避免覆盖手动选择的弹幕源
       danmakuReqIdRef.current += 1;
       loadedKeyRef.current = item ? `${item.Id}::${serverKey}` : null;
+      lastAlertedKeyRef.current = null;
       setRawComments(newComments);
-      if (sDur) setSourceDuration(sDur);
+      setSourceDuration(sDur);
       setDanmuSources(Array.isArray(meta?.sources) ? meta.sources : []);
       setSuggestedOffset(
         typeof meta?.suggestedOffset === 'number' &&
@@ -757,42 +759,8 @@ export function useDanmakuSession({
           `已加载弹幕：《${meta.animeTitle}》${meta.episodeTitle}（${newComments.length} 条）`
         );
       }
-      const embyDurationSec =
-        ticksToSeconds(item?.RunTimeTicks || 0) || effectiveDurationRef.current;
-      const currentSavedOffset = savedOffsetRef.current;
-      if (
-        typeof meta?.suggestedOffset === 'number' &&
-        Number.isFinite(meta.suggestedOffset) &&
-        Math.abs(meta.suggestedOffset) >= 2 &&
-        Math.abs(meta.suggestedOffset) <= 180
-      ) {
-        const recommendedOffset = Math.round(meta.suggestedOffset * 2) / 2;
-        if (Math.abs(recommendedOffset - currentSavedOffset) <= 1.5) {
-          setDurationAlert(null);
-        } else {
-          const sign = recommendedOffset > 0 ? '+' : '';
-          setDurationAlert(
-            `检测到弹幕波峰偏移 ${sign}${recommendedOffset} 秒，可一键校准`
-          );
-        }
-      } else if (sDur && embyDurationSec > 0) {
-        const rawDiff = sDur - embyDurationSec;
-        const diff = Math.round(Math.abs(rawDiff));
-        if (diff > 15) {
-          const recommendedOffset = Math.round(rawDiff * 2) / 2;
-          if (Math.abs(recommendedOffset - currentSavedOffset) <= 1.5) {
-            setDurationAlert(null);
-          } else {
-            setDurationAlert(`弹幕与视频时长相差 ${diff} 秒，可在弹幕「校准」中一键对齐`);
-          }
-        } else {
-          setDurationAlert(null);
-        }
-      } else {
-        setDurationAlert(null);
-      }
     },
-    [item?.Id, item?.RunTimeTicks, serverKey, showToast]
+    [item?.Id, serverKey, showToast]
   );
 
   return {

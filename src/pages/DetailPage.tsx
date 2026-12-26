@@ -1058,6 +1058,35 @@ export const DetailPage: React.FC = () => {
     [navigate]
   );
 
+  // 纯本地读取已缓存弹幕绑定/偏移状态（零网络请求；必须置于条件早返回之前以遵守 React Hooks 规则）
+  const localDanmakuStatus = useMemo(() => {
+    if (!item) return null;
+    const activeId = activePlayableItem?.Id || item.Id;
+    const parentSeriesId = item.Type === 'Series' ? item.Id : item.SeriesId;
+    const itemBinding = activeId ? danmakuBindings[activeId] : undefined;
+    const seriesBinding = parentSeriesId ? seriesDanmakuBindings[parentSeriesId] : undefined;
+    const boundTitle = itemBinding?.animeTitle || seriesBinding?.animeTitle || null;
+
+    const itemOffset = activeId !== undefined ? itemOffsets[activeId] : undefined;
+    const seriesOffset = parentSeriesId !== undefined ? seriesOffsets[parentSeriesId] : undefined;
+    const effectiveOffset =
+      typeof itemOffset === 'number' && itemOffset !== 0
+        ? itemOffset
+        : typeof seriesOffset === 'number' && seriesOffset !== 0
+        ? seriesOffset
+        : null;
+
+    if (!boundTitle && effectiveOffset === null) return null;
+    return { boundTitle, offset: effectiveOffset };
+  }, [
+    activePlayableItem?.Id,
+    item,
+    danmakuBindings,
+    seriesDanmakuBindings,
+    itemOffsets,
+    seriesOffsets,
+  ]);
+
   if (loading || !item) {
     return <DetailPageSkeleton onBack={() => navigate(-1)} />;
   }
@@ -1080,26 +1109,6 @@ export const DetailPage: React.FC = () => {
     ? seriesItem?.Name || item.SeriesName || item.Name
     : item.Name;
 
-  // 纯本地读取已缓存弹幕绑定/偏移状态（零网络请求）
-  const localDanmakuStatus = useMemo(() => {
-    const activeId = activePlayableItem?.Id || item.Id;
-    const parentSeriesId = item.Type === 'Series' ? item.Id : item.SeriesId;
-    const itemBinding = activeId ? danmakuBindings[activeId] : undefined;
-    const seriesBinding = parentSeriesId ? seriesDanmakuBindings[parentSeriesId] : undefined;
-    const boundTitle = itemBinding?.animeTitle || seriesBinding?.animeTitle || null;
-
-    const itemOffset = activeId !== undefined ? itemOffsets[activeId] : undefined;
-    const seriesOffset = parentSeriesId !== undefined ? seriesOffsets[parentSeriesId] : undefined;
-    const effectiveOffset =
-      typeof itemOffset === 'number' && itemOffset !== 0
-        ? itemOffset
-        : typeof seriesOffset === 'number' && seriesOffset !== 0
-        ? seriesOffset
-        : null;
-
-    if (!boundTitle && effectiveOffset === null) return null;
-    return { boundTitle, offset: effectiveOffset };
-  }, [activePlayableItem?.Id, item.Id, item.Type, item.SeriesId, danmakuBindings, seriesDanmakuBindings, itemOffsets, seriesOffsets]);
   const displayYear =
     seriesItem?.ProductionYear ||
     seriesItem?.PremiereDate?.slice(0, 4) ||

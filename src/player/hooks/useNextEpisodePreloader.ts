@@ -14,11 +14,11 @@ import {
   resolveServerPlaybackProxyOptions,
 } from '../../utils/serverLines';
 import {
-  getSkipKey,
   PlayerPreferences,
   SkipSegments,
   SkipSettings,
 } from '../../stores/usePlayerStore';
+import { resolveSkipSegmentsForItem } from '../skipSegmentsUtils';
 import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
 import {
   fetchAndPreparePlaybackSession,
@@ -88,7 +88,7 @@ export function resolveNextPreloadStartSeconds(
     };
   }
 
-  const manualIntro = skipSegments[getSkipKey(targetItem)]?.introEnd;
+  const manualIntro = resolveSkipSegmentsForItem(skipSegments, targetItem)?.segments.introEnd;
   const chapterIntroRange = extractIntroRange(targetItem.Chapters, durationSec);
   const chapterIntro =
     chapterIntroRange && chapterIntroRange.start <= 5 ? chapterIntroRange.end : undefined;

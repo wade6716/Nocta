@@ -88,6 +88,9 @@ const HIGH_PRIORITY_SYNC_REASONS = new Set([
   'danmu_server_add',
   'danmu_server_update',
   'danmu_server_remove',
+  'skip_segment',
+  'skip_segment_clear',
+  'skip_settings',
 ]);
 
 let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;

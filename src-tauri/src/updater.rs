@@ -5,7 +5,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 use tokio::sync::Mutex;
 use url::Url;
@@ -417,10 +417,7 @@ pub async fn check_app_update(
     }
 }
 
-async fn cleanup_before_install_or_restart(app: &tauri::AppHandle) {
-    if let Some(overlay) = app.get_webview_window(crate::osd_overlay::OSD_OVERLAY_LABEL) {
-        let _ = overlay.close();
-    }
+async fn cleanup_before_install_or_restart(_app: &tauri::AppHandle) {
     let _ = crate::stream::clear_all_preloads().await;
     let _ = crate::stream::stop_stream_relay(None).await;
 }
@@ -508,11 +505,6 @@ async fn run_update_download_and_install(
                 }
             },
             move || {
-                if let Some(overlay) =
-                    app_for_finish.get_webview_window(crate::osd_overlay::OSD_OVERLAY_LABEL)
-                {
-                    let _ = overlay.close();
-                }
                 let final_bytes = downloaded_for_finish.load(Ordering::Relaxed);
                 let _ = app_for_finish.emit(
                     UPDATER_PROGRESS_EVENT,

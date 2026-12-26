@@ -16,6 +16,7 @@ import {
   type SkipSettings,
   type VideoLayoutConfig,
 } from '../stores/usePlayerStore';
+import { hasActiveSkipSegments, mergeSkipSegmentEntries } from '../player/skipSegmentsUtils';
 import {
   DEFAULT_STREAM_SPEED_TEST_CONFIG,
   getActiveServerLine,
@@ -974,7 +975,9 @@ function mergeTimestampedRecordWithDeletes<T>(
   getEntryTs: (entry: T) => number,
   localDelTs: Record<string, number> | undefined,
   remoteDelTs: Record<string, number> | undefined,
-  now: number
+  now: number,
+  combineEntries?: (localEntry: T, remoteEntry: T) => T,
+  isEmptyEntry?: (entry: T) => boolean
 ): {
   merged: Record<string, T>;
   deleteTimestamps: Record<string, number>;
@@ -996,14 +999,24 @@ function mergeTimestampedRecordWithDeletes<T>(
 
     let winner: T | undefined;
     if (localEntry && remoteEntry) {
-      winner = getEntryTs(remoteEntry) >= getEntryTs(localEntry) ? remoteEntry : localEntry;
+      winner = combineEntries
+        ? combineEntries(localEntry, remoteEntry)
+        : getEntryTs(remoteEntry) >= getEntryTs(localEntry)
+        ? remoteEntry
+        : localEntry;
     } else {
       winner = localEntry || remoteEntry;
     }
 
     if (winner) {
       const entryTs = getEntryTs(winner);
-      if (delTs > entryTs) {
+      if (isEmptyEntry?.(winner)) {
+        // 双端并发分别清除不同字段导致条目全空 -> 转为删除墓碑，彻底杜绝空壳记录反复同步乒乓
+        const effectiveDelTs = Math.max(delTs, entryTs);
+        if (effectiveDelTs >= cutoff) {
+          deleteTimestamps[k] = effectiveDelTs;
+        }
+      } else if (delTs > entryTs) {
         // 删除时间晚于该条目最后修改时间 -> 执行删除并保留墓碑
         if (delTs >= cutoff) {
           deleteTimestamps[k] = delTs;
@@ -1248,14 +1261,16 @@ export function mergeConfigDataWithReport(
     now
   );
 
-  // 6. 片头片尾标记合并（按 updatedAt LWW + 清空删除时间戳防复活）
+  // 6. 片头片尾标记合并（字段级 LWW 合并片头/片尾防互相覆盖 + 并发全清自动转墓碑防空壳乒乓）
   const skipSegmentsResult = mergeTimestampedRecordWithDeletes(
     local.skipSegments,
     remote.skipSegments,
     (entry) => entry.updatedAt || 0,
     localMapTs.skipSegments,
     remoteMapTs.skipSegments,
-    now
+    now,
+    mergeSkipSegmentEntries,
+    (entry) => !hasActiveSkipSegments(entry)
   );
 
   const mergedMapEntryTs: ConfigMapEntryTimestamps = {};

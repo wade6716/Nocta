@@ -2,40 +2,48 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stddef.h>
+
+typedef void (*NoctaFullscreenCallback)(int is_fullscreen);
 
 static NSWindow *g_parent_window = nil;
 static NSWindow *g_mpv_window = nil;
+static NSWindow *g_notch_backdrop_window = nil;
+static __weak NSWindow *g_configured_main_window = nil;
 static NSTimer *g_sync_timer = nil;
 static id g_change_screen_observer = nil;
 static id g_resize_observer = nil;
 static id g_move_observer = nil;
-static id g_main_will_enter_fs_observer = nil;
-static id g_main_enter_fs_observer = nil;
-static id g_main_will_exit_fs_observer = nil;
-static id g_main_exit_fs_observer = nil;
 static id g_main_become_key_observer = nil;
-static __weak NSWindow *g_osd_parent_window = nil;
-static __weak NSWindow *g_osd_overlay_window = nil;
-static BOOL g_osd_overlay_requested_visible = NO;
-static id g_osd_space_observer = nil;
-static id g_osd_overlay_close_observer = nil;
-static id g_osd_parent_change_screen_observer = nil;
-static id g_osd_parent_resize_observer = nil;
-static id g_osd_parent_become_key_observer = nil;
-static id g_osd_app_become_active_observer = nil;
-static id g_osd_app_hide_observer = nil;
-static id g_osd_app_unhide_observer = nil;
-static BOOL g_parent_entering_fullscreen = NO;
-static BOOL g_parent_exiting_fullscreen = NO;
-static CFAbsoluteTime g_fullscreen_transition_until = 0.0;
+static id g_app_become_active_observer = nil;
+static id g_app_resign_active_observer = nil;
+static id g_screen_params_observer = nil;
+
+// 传统无边框全屏（Legacy Borderless Fullscreen）状态与进入前窗口快照
+static BOOL g_legacy_fullscreen_active = NO;
+static atomic_int g_legacy_fullscreen_atomic = 0;
+static BOOL g_legacy_fs_transitioning = NO;
+static NSRect g_legacy_fs_saved_frame = {{0, 0}, {1280, 800}};
+static NSWindowStyleMask g_legacy_fs_saved_style_mask = 0;
+static NSSize g_legacy_fs_saved_min_size = {960, 600};
+static NSSize g_legacy_fs_saved_max_size = {FLT_MAX, FLT_MAX};
+static BOOL g_legacy_fs_saved_movable = YES;
+static BOOL g_legacy_fs_saved_titlebar_transparent = YES;
+static NSWindowTitleVisibility g_legacy_fs_saved_title_visibility = NSWindowTitleHidden;
+static BOOL g_legacy_fs_saved_has_shadow = YES;
+static NSWindowLevel g_legacy_fs_saved_level = 0;
+static BOOL g_legacy_fs_level_captured = NO;
+static NoctaFullscreenCallback g_fullscreen_callback = NULL;
+
 static BOOL g_parent_had_shadow = YES;
 static BOOL g_parent_shadow_captured = NO;
 static BOOL g_app_icon_locked = NO;
 static BOOL g_allow_app_icon_update = NO;
 
-static void sync_osd_overlay_state(BOOL focusOverlay);
-void nocta_detach_osd_overlay(void);
+int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen);
+static void sync_mpv_window(void);
+static void sync_notch_backdrop_window(NSWindow *parent);
 
 @implementation NSApplication (NoctaIconGuard)
 
@@ -58,6 +66,94 @@ static void nocta_install_app_icon_guard(void) {
             method_exchangeImplementations(original, swizzled);
             g_app_icon_locked = YES;
         }
+    });
+}
+
+// 仅在子类（TaoWindow）上挂载/替换实例方法，绝不污染全局基类 NSWindow 的方法表
+static IMP install_subclass_method_hook(Class cls, SEL sel, IMP newImp) {
+    if (!cls || !sel || !newImp) {
+        return NULL;
+    }
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        return NULL;
+    }
+    IMP origImp = method_getImplementation(m);
+    const char *types = method_getTypeEncoding(m);
+    if (!class_addMethod(cls, sel, newImp, types)) {
+        origImp = method_setImplementation(m, newImp);
+    }
+    return origImp;
+}
+
+static IMP g_original_toggle_fullscreen_imp = NULL;
+static IMP g_original_validate_ui_item_imp = NULL;
+static IMP g_original_validate_menu_item_imp = NULL;
+
+static void nocta_swizzled_toggleFullScreen(id self, SEL _cmd, id sender) {
+    NSWindow *mainWin = g_configured_main_window;
+    if (mainWin && self == mainWin) {
+        int nextState = g_legacy_fullscreen_active ? 0 : 1;
+        nocta_set_legacy_fullscreen((__bridge void *)mainWin, nextState);
+        return;
+    }
+    if (g_original_toggle_fullscreen_imp) {
+        typedef void (*ToggleFsFn)(id, SEL, id);
+        ((ToggleFsFn)g_original_toggle_fullscreen_imp)(self, _cmd, sender);
+    }
+}
+
+static BOOL nocta_swizzled_validateUserInterfaceItem(
+    id self,
+    SEL _cmd,
+    id<NSValidatedUserInterfaceItem> item
+) {
+    NSWindow *mainWin = g_configured_main_window;
+    if (mainWin && self == mainWin && item && [item action] == @selector(toggleFullScreen:)) {
+        // 即使主窗口处于 NSWindowStyleMaskBorderless 全屏态，也保持 Ctrl+Cmd+F / Fn+F / 菜单项可用以支持随时退全屏
+        return YES;
+    }
+    if (g_original_validate_ui_item_imp) {
+        typedef BOOL (*ValidateUiFn)(id, SEL, id<NSValidatedUserInterfaceItem>);
+        return ((ValidateUiFn)g_original_validate_ui_item_imp)(self, _cmd, item);
+    }
+    return YES;
+}
+
+static BOOL nocta_swizzled_validateMenuItem(id self, SEL _cmd, NSMenuItem *menuItem) {
+    NSWindow *mainWin = g_configured_main_window;
+    if (mainWin && self == mainWin && menuItem && [menuItem action] == @selector(toggleFullScreen:)) {
+        return YES;
+    }
+    if (g_original_validate_menu_item_imp) {
+        typedef BOOL (*ValidateMenuFn)(id, SEL, NSMenuItem *);
+        return ((ValidateMenuFn)g_original_validate_menu_item_imp)(self, _cmd, menuItem);
+    }
+    return YES;
+}
+
+static void nocta_install_main_window_fullscreen_hook(NSWindow *window) {
+    if (!window) {
+        return;
+    }
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class winCls = [window class];
+        g_original_toggle_fullscreen_imp = install_subclass_method_hook(
+            winCls,
+            @selector(toggleFullScreen:),
+            (IMP)nocta_swizzled_toggleFullScreen
+        );
+        g_original_validate_ui_item_imp = install_subclass_method_hook(
+            winCls,
+            @selector(validateUserInterfaceItem:),
+            (IMP)nocta_swizzled_validateUserInterfaceItem
+        );
+        g_original_validate_menu_item_imp = install_subclass_method_hook(
+            winCls,
+            @selector(validateMenuItem:),
+            (IMP)nocta_swizzled_validateMenuItem
+        );
     });
 }
 
@@ -94,6 +190,217 @@ static void ensure_webview_first_responder(NSWindow *window) {
         return;
     }
     [window makeFirstResponder:webview];
+}
+
+// 运行时检测 macOS 12+ NSScreen.safeAreaInsets.top（避免使用 @available 触发 ___isPlatformVersionAtLeast 链接错误）
+static CGFloat detect_screen_top_safe_inset(NSScreen *screen) {
+    if (!screen) {
+        return 0.0;
+    }
+    SEL sel = NSSelectorFromString(@"safeAreaInsets");
+    if (!sel || ![screen respondsToSelector:sel]) {
+        return 0.0;
+    }
+    NSMethodSignature *sig = [screen methodSignatureForSelector:sel];
+    if (!sig || [sig methodReturnLength] != sizeof(NSEdgeInsets)) {
+        return 0.0;
+    }
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    [inv setTarget:screen];
+    [inv setSelector:sel];
+    [inv invoke];
+    NSEdgeInsets insets = {0.0, 0.0, 0.0, 0.0};
+    [inv getReturnValue:&insets];
+    if (!isfinite(insets.top) || insets.top <= 0.0 || insets.top > 120.0) {
+        return 0.0;
+    }
+    return insets.top;
+}
+
+static NSScreen *resolve_target_screen(NSWindow *window) {
+    NSScreen *screen = (window ? [window screen] : nil) ?: [NSScreen mainScreen];
+    if (!screen) {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if ([screens count] > 0) {
+            screen = [screens firstObject];
+        }
+    }
+    return screen;
+}
+
+static NSRect target_legacy_fullscreen_frame(NSWindow *window) {
+    NSScreen *screen = resolve_target_screen(window);
+    if (!screen) {
+        return window ? [window frame] : NSMakeRect(0, 0, 1280, 800);
+    }
+    NSRect frame = [screen frame];
+    CGFloat topInset = detect_screen_top_safe_inset(screen);
+    if (topInset > 0.0 && frame.size.height > topInset + 240.0) {
+        frame.size.height -= topInset;
+    }
+    return frame;
+}
+
+// 校验退出全屏时保存的窗口坐标是否仍在当前已连接显示器可见区域内（防全屏期间拔掉外接显示器导致窗口恢复到屏幕外）
+static NSRect sanitize_restored_window_frame(NSRect savedFrame, NSWindow *window) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    for (NSScreen *scr in screens) {
+        NSRect inter = NSIntersectionRect(savedFrame, [scr visibleFrame]);
+        if (!NSIsEmptyRect(inter) && inter.size.width >= 80.0 && inter.size.height >= 80.0) {
+            return savedFrame;
+        }
+    }
+
+    NSScreen *fallback = resolve_target_screen(window);
+    if (!fallback) {
+        return savedFrame;
+    }
+    NSRect vis = [fallback visibleFrame];
+    CGFloat margin = 24.0;
+    CGFloat maxW = vis.size.width > margin * 2.0 ? (vis.size.width - margin * 2.0) : vis.size.width;
+    CGFloat maxH = vis.size.height > margin * 2.0 ? (vis.size.height - margin * 2.0) : vis.size.height;
+    CGFloat targetW = fmin(fmax(savedFrame.size.width, 640.0), fmax(maxW, 320.0));
+    CGFloat targetH = fmin(fmax(savedFrame.size.height, 420.0), fmax(maxH, 240.0));
+    CGFloat posX = vis.origin.x + round((vis.size.width - targetW) * 0.5);
+    CGFloat posY = vis.origin.y + round((vis.size.height - targetH) * 0.5);
+    return NSMakeRect(posX, posY, targetW, targetH);
+}
+
+// 为带物理刘海（safeAreaInsets.top > 0）的 MacBook 顶部耳朵条铺设纯黑护底子窗口，
+// 避免普通桌面 Space 自动隐藏菜单栏后在刘海两侧透出亮色桌面壁纸或后台窗口顶边。
+static NSWindow *ensure_notch_backdrop_window(void) {
+    if (!g_notch_backdrop_window) {
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 100, 32)
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        [win setOpaque:YES];
+        [win setBackgroundColor:[NSColor blackColor]];
+        [win setIgnoresMouseEvents:YES];
+        [win setHasShadow:NO];
+        [win setMovable:NO];
+        [win setReleasedWhenClosed:NO];
+        [win setHidesOnDeactivate:NO];
+        [win setCollectionBehavior:(NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                    NSWindowCollectionBehaviorIgnoresCycle)];
+        g_notch_backdrop_window = win;
+    }
+    return g_notch_backdrop_window;
+}
+
+static void hide_notch_backdrop_window(void) {
+    if (!g_notch_backdrop_window) {
+        return;
+    }
+    NSWindow *parent = [g_notch_backdrop_window parentWindow];
+    if (parent) {
+        [parent removeChildWindow:g_notch_backdrop_window];
+    }
+    if ([g_notch_backdrop_window isVisible]) {
+        [g_notch_backdrop_window orderOut:nil];
+    }
+}
+
+static void sync_notch_backdrop_window(NSWindow *parent) {
+    if (!parent || !g_legacy_fullscreen_active || parent != g_configured_main_window) {
+        hide_notch_backdrop_window();
+        return;
+    }
+    NSScreen *screen = resolve_target_screen(parent);
+    CGFloat topInset = detect_screen_top_safe_inset(screen);
+    if (!screen || topInset <= 0.0) {
+        hide_notch_backdrop_window();
+        return;
+    }
+
+    NSWindow *backdrop = ensure_notch_backdrop_window();
+    NSRect screenFrame = [screen frame];
+    // 向下重叠 1pt 消除分倍率缩放下的亚像素接缝
+    NSRect stripFrame = NSMakeRect(
+        screenFrame.origin.x,
+        screenFrame.origin.y + screenFrame.size.height - topInset - 1.0,
+        screenFrame.size.width,
+        topInset + 1.0
+    );
+
+    [backdrop setLevel:[parent level]];
+    if (!NSEqualRects([backdrop frame], stripFrame)) {
+        [backdrop setFrame:stripFrame display:YES];
+    }
+    if ([backdrop parentWindow] != parent) {
+        NSWindow *oldParent = [backdrop parentWindow];
+        if (oldParent) {
+            [oldParent removeChildWindow:backdrop];
+        }
+        [parent addChildWindow:backdrop ordered:NSWindowBelow];
+    }
+    NSInteger anchorNumber = (g_mpv_window && [g_mpv_window isVisible])
+        ? [g_mpv_window windowNumber]
+        : [parent windowNumber];
+    [backdrop orderWindow:NSWindowBelow relativeTo:anchorNumber];
+}
+
+// 恢复 Tauri Overlay 标题栏交通灯位置（与 wry::inset_traffic_lights { x: 16, y: 18 } 算法 100% 幂等对齐）
+static void restore_overlay_traffic_lights_position(NSWindow *window) {
+    if (!window) {
+        return;
+    }
+    NSButton *closeBtn = [window standardWindowButton:NSWindowCloseButton];
+    NSButton *miniBtn = [window standardWindowButton:NSWindowMiniaturizeButton];
+    NSButton *zoomBtn = [window standardWindowButton:NSWindowZoomButton];
+    if (!closeBtn || !miniBtn || !zoomBtn) {
+        return;
+    }
+    NSView *titlebarView = [closeBtn superview];
+    NSView *titlebarContainer = [titlebarView superview];
+    if (!titlebarView || !titlebarContainer) {
+        return;
+    }
+
+    const CGFloat padX = 16.0;
+    const CGFloat padY = 18.0;
+    CGFloat buttonHeight = [closeBtn frame].size.height;
+    if (buttonHeight <= 0.0) {
+        buttonHeight = 14.0;
+    }
+
+    // 与 wry-0.57.0 inset_traffic_lights 严格一致：titleBarHeight = buttonHeight + y，且仅调整按钮 x 坐标，保留原生 y 坐标
+    CGFloat titleBarHeight = buttonHeight + padY;
+    NSRect containerFrame = [titlebarContainer frame];
+    containerFrame.size.height = titleBarHeight;
+    containerFrame.origin.y = [window frame].size.height - titleBarHeight;
+    [titlebarContainer setFrame:containerFrame];
+
+    CGFloat spaceBetween = [miniBtn frame].origin.x - [closeBtn frame].origin.x;
+    if (spaceBetween < 16.0 || spaceBetween > 32.0) {
+        spaceBetween = 20.0;
+    }
+
+    NSArray<NSButton *> *buttons = @[closeBtn, miniBtn, zoomBtn];
+    for (NSUInteger i = 0; i < [buttons count]; i++) {
+        NSButton *btn = buttons[i];
+        [btn setHidden:NO];
+        NSRect f = [btn frame];
+        f.origin.x = padX + (CGFloat)i * spaceBetween;
+        [btn setFrameOrigin:f.origin];
+    }
+}
+
+static void apply_fullscreen_presentation_options(BOOL active) {
+    if (!NSApp) {
+        return;
+    }
+    if (active && [NSApp isActive]) {
+        NSApplicationPresentationOptions opts =
+            (NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock);
+        if ([NSApp presentationOptions] != opts) {
+            [NSApp setPresentationOptions:opts];
+        }
+    } else {
+        if ([NSApp presentationOptions] != NSApplicationPresentationDefault) {
+            [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+        }
+    }
 }
 
 static BOOL read_objc_cgfloat_property(id obj, NSString *selectorName, CGFloat *outValue) {
@@ -176,9 +483,6 @@ static void apply_layer_corner_mask(CALayer *layer, CGFloat radius, BOOL setBlac
     if (layer.masksToBounds != shouldMask) {
         layer.masksToBounds = shouldMask;
     }
-    // 使用运行时 selector + KVC 设置连续圆角曲线（@"continuous" 等价于 kCACornerCurveContinuous），
-    // 避免 @available(...) 被 Apple Clang 降级为 ___isPlatformVersionAtLeast，
-    // 导致 Rust release thin-LTO (-nodefaultlibs) 在 macOS arm64/x86_64 链接失败。
     if ([layer respondsToSelector:@selector(cornerCurve)] &&
         [layer respondsToSelector:@selector(setCornerCurve:)]) {
         NSString *continuousCurve = @"continuous";
@@ -203,25 +507,12 @@ static BOOL rect_matches_bounds(CGRect candidate, CGRect bounds) {
            fabs(candidate.size.height - bounds.size.height) <= 2.0;
 }
 
-static void refresh_fullscreen_transition_guard(void) {
-    if ((g_parent_entering_fullscreen || g_parent_exiting_fullscreen) &&
-        CFAbsoluteTimeGetCurrent() > g_fullscreen_transition_until) {
-        g_parent_entering_fullscreen = NO;
-        g_parent_exiting_fullscreen = NO;
-        g_fullscreen_transition_until = 0.0;
-    }
-}
-
 static BOOL is_parent_fullscreen_active(NSWindow *parent) {
-    refresh_fullscreen_transition_guard();
-    BOOL styleFullScreen = parent ? (([parent styleMask] & NSWindowStyleMaskFullScreen) != 0) : NO;
-    return g_parent_entering_fullscreen || (!g_parent_exiting_fullscreen && styleFullScreen);
-}
-
-static BOOL is_osd_parent_fullscreen_settled(NSWindow *parent) {
-    refresh_fullscreen_transition_guard();
-    if (!parent || g_parent_entering_fullscreen || g_parent_exiting_fullscreen) {
+    if (!parent) {
         return NO;
+    }
+    if (g_legacy_fullscreen_active && parent == g_configured_main_window) {
+        return YES;
     }
     return (([parent styleMask] & NSWindowStyleMaskFullScreen) != 0);
 }
@@ -296,9 +587,7 @@ static void sync_window_shadows(void) {
         return;
     }
 
-    // 透明 WebView 父窗体压在 mpv 视频窗体之上时，若保留父窗体原生阴影，
-    // WindowServer 会沿透明渐变层边缘向下方视频投射 1px 深色阴影边框线。
-    // 因此嵌入期间关闭父窗体阴影，并将桌面投影交给底层的 mpv 窗体承担。
+    // 透明 WebView 父窗体压在 mpv 视频窗体之上时，关闭父窗体阴影并将桌面投影交给底层的 mpv 窗体承担
     if ([g_parent_window hasShadow]) {
         [g_parent_window setHasShadow:NO];
         [g_parent_window invalidateShadow];
@@ -322,14 +611,12 @@ static void sync_mpv_window(void) {
         sync_window_shadows();
         reorder_mpv_window_below();
     }
-    if (g_osd_overlay_window) {
-        sync_osd_overlay_state(NO);
-    }
+    sync_notch_backdrop_window(g_configured_main_window);
 }
 
 static NSWindow *find_mpv_window(NSWindow *parent, NSString *title) {
     for (NSWindow *window in [NSApp windows]) {
-        if (window == parent) {
+        if (window == parent || window == g_notch_backdrop_window) {
             continue;
         }
         if ([[window title] isEqualToString:title]) {
@@ -407,7 +694,9 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
         g_parent_shadow_captured = NO;
     }
     if (!g_parent_shadow_captured) {
-        g_parent_had_shadow = [parent hasShadow];
+        g_parent_had_shadow = g_legacy_fullscreen_active
+            ? g_legacy_fs_saved_has_shadow
+            : [parent hasShadow];
         g_parent_shadow_captured = YES;
     }
 
@@ -436,11 +725,11 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
 
     g_parent_window = parent;
     g_mpv_window = mpv_window;
-    refresh_fullscreen_transition_guard();
     observe_parent_window(parent);
     sync_mpv_window();
 
     reorder_mpv_window_below();
+    sync_notch_backdrop_window(parent);
     [parent makeKeyAndOrderFront:nil];
     ensure_webview_first_responder(parent);
 
@@ -459,9 +748,6 @@ void nocta_detach_mpv_window(void) {
     [g_sync_timer invalidate];
     g_sync_timer = nil;
     stop_observing_parent_window();
-    if (!g_osd_overlay_window) {
-        refresh_fullscreen_transition_guard();
-    }
 
     if (g_mpv_window) {
         [g_mpv_window setHasShadow:NO];
@@ -472,388 +758,209 @@ void nocta_detach_mpv_window(void) {
     }
 
     if (g_parent_window && g_parent_shadow_captured) {
-        [g_parent_window setHasShadow:g_parent_had_shadow];
+        BOOL restoreShadow = g_legacy_fullscreen_active ? NO : g_parent_had_shadow;
+        [g_parent_window setHasShadow:restoreShadow];
         [g_parent_window invalidateShadow];
     }
     g_parent_shadow_captured = NO;
 
     g_parent_window = nil;
     g_mpv_window = nil;
+    sync_notch_backdrop_window(g_configured_main_window);
 }
 
-static NSWindowLevel desired_osd_overlay_level(NSWindow *parent) {
-    NSWindowLevel parentLevel = parent ? [parent level] : NSNormalWindowLevel;
-    NSWindowLevel mpvLevel = g_mpv_window ? [g_mpv_window level] : parentLevel;
-    NSWindowLevel baseLevel = (mpvLevel > parentLevel) ? mpvLevel : parentLevel;
-    NSWindowLevel level = (baseLevel < NSFloatingWindowLevel)
-        ? NSFloatingWindowLevel
-        : (baseLevel + 1);
-    if (level >= NSMainMenuWindowLevel) {
-        level = NSMainMenuWindowLevel - 1;
-    }
-    return level;
+void nocta_register_fullscreen_callback(NoctaFullscreenCallback cb) {
+    g_fullscreen_callback = cb;
 }
 
-static void apply_osd_overlay_window_attributes(NSWindow *window) {
-    if (!window) {
-        return;
-    }
-
-    // 显式指定 NSWindowCollectionBehaviorManaged（取代非 Normal level 默认的 Transient「跨空间漂浮」），
-    // 并配合 FullScreenAuxiliary + IgnoresCycle，确保浮层仅随全屏父窗口留在所属全屏 Space 内。
-    NSWindowCollectionBehavior desiredBehavior =
-        (NSWindowCollectionBehaviorFullScreenAuxiliary |
-         NSWindowCollectionBehaviorIgnoresCycle |
-         NSWindowCollectionBehaviorManaged);
-    if ([window collectionBehavior] != desiredBehavior) {
-        [window setCollectionBehavior:desiredBehavior];
-    }
-    if ([window hidesOnDeactivate]) {
-        [window setHidesOnDeactivate:NO];
-    }
-    if (![window canHide]) {
-        [window setCanHide:YES];
-    }
-    if ([window isOpaque]) {
-        [window setOpaque:NO];
-    }
-    NSColor *clearColor = [NSColor clearColor];
-    if (![[window backgroundColor] isEqual:clearColor]) {
-        [window setBackgroundColor:clearColor];
-    }
-    if ([window hasShadow]) {
-        [window setHasShadow:NO];
-    }
-    if ([window isMovable]) {
-        [window setMovable:NO];
-    }
-    if ([window isReleasedWhenClosed]) {
-        [window setReleasedWhenClosed:NO];
-    }
+int nocta_is_legacy_fullscreen(void *window_ptr) {
+    (void)window_ptr;
+    return atomic_load(&g_legacy_fullscreen_atomic) != 0 ? 1 : 0;
 }
 
-static void hide_osd_overlay_window(NSWindow *overlay) {
-    if (!overlay) {
-        return;
-    }
-    NSWindow *currentParent = [overlay parentWindow];
-    if (currentParent) {
-        [currentParent removeChildWindow:overlay];
-    }
-    if ([overlay isVisible]) {
-        [overlay orderOut:nil];
-    }
-}
-
-static BOOL should_show_osd_overlay(NSWindow *parent, NSWindow *overlay) {
-    if (!overlay || !parent) {
-        return NO;
-    }
-    if (!g_osd_overlay_requested_visible) {
-        return NO;
-    }
-    if ([NSApp isHidden]) {
-        return NO;
-    }
-    if (!is_osd_parent_fullscreen_settled(parent)) {
-        return NO;
-    }
-    if (![parent isVisible] || [parent isMiniaturized]) {
-        return NO;
-    }
-    if (![parent isOnActiveSpace]) {
-        return NO;
-    }
-    return YES;
-}
-
-static void sync_osd_overlay_state(BOOL focusOverlay) {
-    NSWindow *overlay = g_osd_overlay_window;
-    NSWindow *parent = g_osd_parent_window;
-    if (!overlay || !parent) {
-        return;
-    }
-
-    apply_osd_overlay_window_attributes(overlay);
-
-    if (!should_show_osd_overlay(parent, overlay)) {
-        hide_osd_overlay_window(overlay);
-        return;
-    }
-
-    NSRect targetFrame = [parent frame];
-    if (!NSEqualRects([overlay frame], targetFrame)) {
-        [overlay setFrame:targetFrame display:[overlay isVisible]];
-    }
-
-    BOOL needsAttach = ([overlay parentWindow] != parent);
-    BOOL wasHidden = ![overlay isVisible];
-    if (needsAttach) {
-        NSWindow *oldParent = [overlay parentWindow];
-        if (oldParent) {
-            [oldParent removeChildWindow:overlay];
-        }
-        [parent addChildWindow:overlay ordered:NSWindowAbove];
-    }
-
-    NSWindowLevel desiredLevel = desired_osd_overlay_level(parent);
-    BOOL levelChanged = ([overlay level] != desiredLevel);
-    if (levelChanged) {
-        [overlay setLevel:desiredLevel];
-    }
-
-    // addChildWindow / setLevel 后再次确保 collectionBehavior 未被 AppKit 重置
-    apply_osd_overlay_window_attributes(overlay);
-
-    BOOL appActive = [NSApp isActive];
-    if (needsAttach || wasHidden || levelChanged || (focusOverlay && appActive)) {
-        NSInteger anchorNumber = 0;
-        if (g_mpv_window && [g_mpv_window isVisible] && [overlay level] == [g_mpv_window level]) {
-            anchorNumber = [g_mpv_window windowNumber];
-        } else if ([overlay level] == [parent level]) {
-            anchorNumber = [parent windowNumber];
-        }
-        [overlay orderWindow:NSWindowAbove relativeTo:anchorNumber];
-    }
-
-    if (focusOverlay && appActive) {
-        if (![overlay isKeyWindow]) {
-            [overlay makeKeyAndOrderFront:nil];
-            if ([overlay level] != desiredLevel) {
-                [overlay setLevel:desiredLevel];
-            }
-            apply_osd_overlay_window_attributes(overlay);
-        }
-        ensure_webview_first_responder(overlay);
-    }
-}
-
-static void stop_observing_osd_overlay(void) {
-    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-    NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
-
-    if (g_osd_space_observer) {
-        [wsCenter removeObserver:g_osd_space_observer];
-        g_osd_space_observer = nil;
-    }
-    if (g_osd_overlay_close_observer) {
-        [center removeObserver:g_osd_overlay_close_observer];
-        g_osd_overlay_close_observer = nil;
-    }
-    if (g_osd_parent_change_screen_observer) {
-        [center removeObserver:g_osd_parent_change_screen_observer];
-        g_osd_parent_change_screen_observer = nil;
-    }
-    if (g_osd_parent_resize_observer) {
-        [center removeObserver:g_osd_parent_resize_observer];
-        g_osd_parent_resize_observer = nil;
-    }
-    if (g_osd_parent_become_key_observer) {
-        [center removeObserver:g_osd_parent_become_key_observer];
-        g_osd_parent_become_key_observer = nil;
-    }
-    if (g_osd_app_become_active_observer) {
-        [center removeObserver:g_osd_app_become_active_observer];
-        g_osd_app_become_active_observer = nil;
-    }
-    if (g_osd_app_hide_observer) {
-        [center removeObserver:g_osd_app_hide_observer];
-        g_osd_app_hide_observer = nil;
-    }
-    if (g_osd_app_unhide_observer) {
-        [center removeObserver:g_osd_app_unhide_observer];
-        g_osd_app_unhide_observer = nil;
-    }
-}
-
-static void observe_osd_overlay(NSWindow *parent, NSWindow *overlay) {
-    stop_observing_osd_overlay();
-
-    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-    NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
-    NSOperationQueue *queue = [NSOperationQueue mainQueue];
-
-    g_osd_space_observer =
-        [wsCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
-                              object:nil
-                               queue:queue
-                          usingBlock:^(__unused NSNotification *note) {
-        sync_osd_overlay_state(YES);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            sync_osd_overlay_state(YES);
-        });
-    }];
-
-    __weak NSWindow *weakOverlay = overlay;
-    g_osd_overlay_close_observer =
-        [center addObserverForName:NSWindowWillCloseNotification
-                            object:overlay
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        NSWindow *closingOverlay = weakOverlay;
-        if (closingOverlay && closingOverlay == g_osd_overlay_window) {
-            nocta_detach_osd_overlay();
-        }
-    }];
-
-    g_osd_parent_change_screen_observer =
-        [center addObserverForName:NSWindowDidChangeScreenNotification
-                            object:parent
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        sync_osd_overlay_state(NO);
-    }];
-    g_osd_parent_resize_observer =
-        [center addObserverForName:NSWindowDidResizeNotification
-                            object:parent
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        sync_osd_overlay_state(NO);
-    }];
-    g_osd_parent_become_key_observer =
-        [center addObserverForName:NSWindowDidBecomeKeyNotification
-                            object:parent
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSWindow *strongParent = g_osd_parent_window;
-            NSWindow *strongOverlay = g_osd_overlay_window;
-            if (should_show_osd_overlay(strongParent, strongOverlay) && [NSApp isActive]) {
-                sync_osd_overlay_state(YES);
-            }
-        });
-    }];
-    g_osd_app_become_active_observer =
-        [center addObserverForName:NSApplicationDidBecomeActiveNotification
-                            object:NSApp
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSWindow *strongParent = g_osd_parent_window;
-            NSWindow *strongOverlay = g_osd_overlay_window;
-            if (should_show_osd_overlay(strongParent, strongOverlay)) {
-                sync_osd_overlay_state(YES);
-            }
-        });
-    }];
-    g_osd_app_hide_observer =
-        [center addObserverForName:NSApplicationDidHideNotification
-                            object:NSApp
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        hide_osd_overlay_window(g_osd_overlay_window);
-    }];
-    g_osd_app_unhide_observer =
-        [center addObserverForName:NSApplicationDidUnhideNotification
-                            object:NSApp
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        sync_osd_overlay_state(NO);
-    }];
-}
-
-// 全屏 OSD 浮层：绑定至全屏主窗口（addChildWindow）并按 Active Space 状态联动显隐，
-// 防止切换桌面（Ctrl+左/右、调度中心等）时浮层泄漏到普通桌面空间。
-void nocta_configure_osd_overlay(void *parent_ptr, void *overlay_ptr) {
-    if (!parent_ptr || !overlay_ptr) {
-        return;
-    }
-
-    NSWindow *parent = (__bridge NSWindow *)parent_ptr;
-    NSWindow *overlay = (__bridge NSWindow *)overlay_ptr;
-
-    NSWindow *prevOverlay = g_osd_overlay_window;
-    if (prevOverlay && prevOverlay != overlay) {
-        hide_osd_overlay_window(prevOverlay);
-    }
-
-    g_osd_parent_window = parent;
-    g_osd_overlay_window = overlay;
-    g_osd_overlay_requested_visible = NO;
-
-    apply_osd_overlay_window_attributes(overlay);
-    observe_osd_overlay(parent, overlay);
-    // 初始化阶段保持隐藏，等待前端首帧状态同步后由 nocta_show_osd_overlay 决定是否展示
-    hide_osd_overlay_window(overlay);
-}
-
-void nocta_show_osd_overlay(void *parent_ptr, void *overlay_ptr) {
-    if (!parent_ptr || !overlay_ptr) {
-        return;
-    }
-
-    NSWindow *parent = (__bridge NSWindow *)parent_ptr;
-    NSWindow *overlay = (__bridge NSWindow *)overlay_ptr;
-
-    NSWindow *prevOverlay = g_osd_overlay_window;
-    if (prevOverlay != overlay || g_osd_parent_window != parent) {
-        if (prevOverlay && prevOverlay != overlay) {
-            hide_osd_overlay_window(prevOverlay);
-        }
-        g_osd_parent_window = parent;
-        g_osd_overlay_window = overlay;
-        observe_osd_overlay(parent, overlay);
-    }
-
-    g_osd_overlay_requested_visible = YES;
-    sync_osd_overlay_state(YES);
-}
-
-void nocta_detach_osd_overlay(void) {
-    stop_observing_osd_overlay();
-    g_osd_overlay_requested_visible = NO;
-    hide_osd_overlay_window(g_osd_overlay_window);
-    g_osd_overlay_window = nil;
-    g_osd_parent_window = nil;
-}
-
-void nocta_focus_webview(void *window_ptr) {
+int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen) {
     if (!window_ptr) {
-        return;
+        return g_legacy_fullscreen_active ? 1 : 0;
     }
     NSWindow *window = (__bridge NSWindow *)window_ptr;
-    // 仅在应用激活且窗口位于当前活动 Space 时恢复焦点，防止切桌面后被强行拉回原 Space
-    if ([NSApp isActive] && [window isVisible] && ![window isMiniaturized] && [window isOnActiveSpace]) {
-        [window makeKeyAndOrderFront:nil];
+    BOOL targetFs = (fullscreen != 0);
+
+    if (g_legacy_fs_transitioning) {
+        return g_legacy_fullscreen_active ? 1 : 0;
+    }
+    if (g_legacy_fullscreen_active == targetFs) {
+        if (targetFs) {
+            apply_fullscreen_presentation_options(YES);
+            NSRect targetFrame = target_legacy_fullscreen_frame(window);
+            if (!NSEqualRects([window frame], targetFrame)) {
+                [window setFrame:targetFrame display:YES animate:NO];
+            }
+            sync_mpv_window();
+            ensure_webview_first_responder(window);
+        }
+        return g_legacy_fullscreen_active ? 1 : 0;
+    }
+
+    g_legacy_fs_transitioning = YES;
+
+    if (targetFs) {
+        if ([window isMiniaturized]) {
+            [window deminiaturize:nil];
+        }
+
+        // 记录窗口态完整几何、层级（含窗口置顶 Pin 状态）与样式快照
+        g_legacy_fs_saved_frame = [window frame];
+        g_legacy_fs_saved_style_mask = [window styleMask];
+        g_legacy_fs_saved_min_size = [window minSize];
+        g_legacy_fs_saved_max_size = [window maxSize];
+        g_legacy_fs_saved_movable = [window isMovable];
+        g_legacy_fs_saved_titlebar_transparent = [window titlebarAppearsTransparent];
+        g_legacy_fs_saved_title_visibility = [window titleVisibility];
+        g_legacy_fs_saved_level = [window level];
+        g_legacy_fs_level_captured = YES;
+        g_legacy_fs_saved_has_shadow = g_parent_shadow_captured
+            ? g_parent_had_shadow
+            : [window hasShadow];
+
+        g_legacy_fullscreen_active = YES;
+        atomic_store(&g_legacy_fullscreen_atomic, 1);
+
+        NSRect fsFrame = target_legacy_fullscreen_frame(window);
+        NSView *contentView = [window contentView];
+
+        // 切换为 Borderless 彻底移除 macOS 11+ 系统强制窗口圆角遮罩与红黄绿交通灯
+        [window setStyleMask:NSWindowStyleMaskBorderless];
+        if (contentView && [window contentView] != contentView) {
+            [window setContentView:contentView];
+        }
+        [window setOpaque:NO];
+        [window setBackgroundColor:[NSColor clearColor]];
+        [window setMovable:NO];
+        [window setMinSize:NSMakeSize(0.0, 0.0)];
+        // 全屏态降为 Normal level，确保 Cmd+Tab 切至其他应用时正常让出前台
+        [window setLevel:NSNormalWindowLevel];
+
+        if (!g_mpv_window && [window hasShadow]) {
+            [window setHasShadow:NO];
+            [window invalidateShadow];
+        }
+
+        apply_fullscreen_presentation_options(YES);
+        [window setFrame:fsFrame display:YES animate:NO];
+        if (contentView) {
+            [contentView setFrame:NSMakeRect(0.0, 0.0, fsFrame.size.width, fsFrame.size.height)];
+        }
+
+        sync_mpv_window();
+        if ([NSApp isActive]) {
+            [window makeKeyAndOrderFront:nil];
+        }
+        ensure_webview_first_responder(window);
+    } else {
+        g_legacy_fullscreen_active = NO;
+        atomic_store(&g_legacy_fullscreen_atomic, 0);
+
+        hide_notch_backdrop_window();
+        apply_fullscreen_presentation_options(NO);
+
+        NSView *contentView = [window contentView];
+        NSWindowStyleMask restoreMask = g_legacy_fs_saved_style_mask != 0
+            ? (g_legacy_fs_saved_style_mask & ~NSWindowStyleMaskFullScreen)
+            : (NSWindowStyleMaskTitled |
+               NSWindowStyleMaskClosable |
+               NSWindowStyleMaskMiniaturizable |
+               NSWindowStyleMaskResizable |
+               NSWindowStyleMaskFullSizeContentView);
+
+        [window setStyleMask:restoreMask];
+        if (contentView && [window contentView] != contentView) {
+            [window setContentView:contentView];
+        }
+        // 重新确认 FullScreenPrimary，确保重建的绿色交通灯保留全屏双箭头图标
+        NSWindowCollectionBehavior behavior = [window collectionBehavior];
+        if ((behavior & NSWindowCollectionBehaviorFullScreenPrimary) == 0) {
+            [window setCollectionBehavior:(behavior | NSWindowCollectionBehaviorFullScreenPrimary)];
+        }
+
+        [window setTitlebarAppearsTransparent:g_legacy_fs_saved_titlebar_transparent];
+        [window setTitleVisibility:g_legacy_fs_saved_title_visibility];
+        [window setOpaque:NO];
+        [window setBackgroundColor:[NSColor clearColor]];
+        [window setMovable:g_legacy_fs_saved_movable];
+        [window setMinSize:g_legacy_fs_saved_min_size];
+        [window setMaxSize:g_legacy_fs_saved_max_size];
+        if (g_legacy_fs_level_captured) {
+            [window setLevel:g_legacy_fs_saved_level];
+            g_legacy_fs_level_captured = NO;
+        }
+
+        NSRect safeRestoreFrame = sanitize_restored_window_frame(g_legacy_fs_saved_frame, window);
+        [window setFrame:safeRestoreFrame display:YES animate:NO];
+        if (contentView) {
+            [contentView setFrame:NSMakeRect(
+                0.0,
+                0.0,
+                safeRestoreFrame.size.width,
+                safeRestoreFrame.size.height
+            )];
+        }
+        restore_overlay_traffic_lights_position(window);
+
+        if (g_mpv_window) {
+            sync_mpv_window();
+        } else {
+            [window setHasShadow:g_legacy_fs_saved_has_shadow];
+            [window invalidateShadow];
+        }
+
+        if ([NSApp isActive]) {
+            [window makeKeyAndOrderFront:nil];
+        }
         ensure_webview_first_responder(window);
     }
+
+    g_legacy_fs_transitioning = NO;
+
+    if (g_fullscreen_callback) {
+        g_fullscreen_callback(g_legacy_fullscreen_active ? 1 : 0);
+    }
+
+    return g_legacy_fullscreen_active ? 1 : 0;
 }
 
-// 修复 macOS 无边框主窗口在进入/退出全屏后 tao::set_style_mask 将 firstResponder 重置为 TaoView
-// 导致 WKWebView 丢失键盘快捷键（如 F / Cmd+F）响应的问题，并确保支持原生全屏。
 void nocta_configure_main_window(void *window_ptr) {
     if (!window_ptr) {
         return;
     }
 
     NSWindow *window = (__bridge NSWindow *)window_ptr;
+    g_configured_main_window = window;
+
+    // 保留 FullScreenPrimary 使左上角绿灯呈现原生全屏双箭头图标，同时拦截 toggleFullScreen: 路由至传统无边框全屏
     NSWindowCollectionBehavior behavior = [window collectionBehavior];
     if ((behavior & NSWindowCollectionBehaviorFullScreenPrimary) == 0) {
         [window setCollectionBehavior:(behavior | NSWindowCollectionBehaviorFullScreenPrimary)];
     }
+    nocta_install_main_window_fullscreen_hook(window);
 
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     NSOperationQueue *queue = [NSOperationQueue mainQueue];
 
-    if (g_main_will_enter_fs_observer) {
-        [center removeObserver:g_main_will_enter_fs_observer];
-        g_main_will_enter_fs_observer = nil;
-    }
-    if (g_main_enter_fs_observer) {
-        [center removeObserver:g_main_enter_fs_observer];
-        g_main_enter_fs_observer = nil;
-    }
-    if (g_main_will_exit_fs_observer) {
-        [center removeObserver:g_main_will_exit_fs_observer];
-        g_main_will_exit_fs_observer = nil;
-    }
-    if (g_main_exit_fs_observer) {
-        [center removeObserver:g_main_exit_fs_observer];
-        g_main_exit_fs_observer = nil;
-    }
     if (g_main_become_key_observer) {
         [center removeObserver:g_main_become_key_observer];
         g_main_become_key_observer = nil;
+    }
+    if (g_app_become_active_observer) {
+        [center removeObserver:g_app_become_active_observer];
+        g_app_become_active_observer = nil;
+    }
+    if (g_app_resign_active_observer) {
+        [center removeObserver:g_app_resign_active_observer];
+        g_app_resign_active_observer = nil;
+    }
+    if (g_screen_params_observer) {
+        [center removeObserver:g_screen_params_observer];
+        g_screen_params_observer = nil;
     }
 
     __weak NSWindow *weakWindow = window;
@@ -866,63 +973,56 @@ void nocta_configure_main_window(void *window_ptr) {
         });
     };
 
-    g_main_will_enter_fs_observer =
-        [center addObserverForName:NSWindowWillEnterFullScreenNotification
-                            object:window
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        g_parent_entering_fullscreen = YES;
-        g_parent_exiting_fullscreen = NO;
-        g_fullscreen_transition_until = CFAbsoluteTimeGetCurrent() + 2.0;
-        sync_mpv_window();
-    }];
-    g_main_enter_fs_observer =
-        [center addObserverForName:NSWindowDidEnterFullScreenNotification
-                            object:window
-                             queue:queue
-                        usingBlock:^(NSNotification *note) {
-        g_parent_entering_fullscreen = NO;
-        g_parent_exiting_fullscreen = NO;
-        g_fullscreen_transition_until = 0.0;
-        sync_mpv_window();
-        sync_osd_overlay_state(YES);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            sync_osd_overlay_state(YES);
-        });
-        restoreFocusBlock(note);
-    }];
-    g_main_will_exit_fs_observer =
-        [center addObserverForName:NSWindowWillExitFullScreenNotification
-                            object:window
-                             queue:queue
-                        usingBlock:^(__unused NSNotification *note) {
-        g_parent_exiting_fullscreen = YES;
-        g_parent_entering_fullscreen = NO;
-        g_fullscreen_transition_until = CFAbsoluteTimeGetCurrent() + 2.0;
-        sync_mpv_window();
-    }];
-    g_main_exit_fs_observer =
-        [center addObserverForName:NSWindowDidExitFullScreenNotification
-                            object:window
-                             queue:queue
-                        usingBlock:^(NSNotification *note) {
-        g_parent_exiting_fullscreen = NO;
-        g_parent_entering_fullscreen = NO;
-        g_fullscreen_transition_until = 0.0;
-        sync_mpv_window();
-        restoreFocusBlock(note);
-    }];
     g_main_become_key_observer =
         [center addObserverForName:NSWindowDidBecomeKeyNotification
                             object:window
                              queue:queue
                         usingBlock:restoreFocusBlock];
 
+    // Cmd+Tab 切走时自动恢复系统默认菜单栏与 Dock；切回 Nocta 时重新恢复全屏沉浸态
+    g_app_resign_active_observer =
+        [center addObserverForName:NSApplicationDidResignActiveNotification
+                            object:NSApp
+                             queue:queue
+                        usingBlock:^(__unused NSNotification *note) {
+        if (g_legacy_fullscreen_active) {
+            apply_fullscreen_presentation_options(NO);
+        }
+    }];
+
+    g_app_become_active_observer =
+        [center addObserverForName:NSApplicationDidBecomeActiveNotification
+                            object:NSApp
+                             queue:queue
+                        usingBlock:^(NSNotification *note) {
+        if (g_legacy_fullscreen_active) {
+            apply_fullscreen_presentation_options(YES);
+            sync_mpv_window();
+        }
+        restoreFocusBlock(note);
+    }];
+
+    // 外接显示器插拔或分辨率变化时自动贴合最新屏幕尺寸并刷新刘海屏黑底条
+    g_screen_params_observer =
+        [center addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                            object:NSApp
+                             queue:queue
+                        usingBlock:^(__unused NSNotification *note) {
+        NSWindow *strongWindow = weakWindow;
+        if (g_legacy_fullscreen_active && strongWindow) {
+            NSRect fsFrame = target_legacy_fullscreen_frame(strongWindow);
+            [strongWindow setFrame:fsFrame display:YES animate:NO];
+            NSView *cv = [strongWindow contentView];
+            if (cv) {
+                [cv setFrame:NSMakeRect(0.0, 0.0, fsFrame.size.width, fsFrame.size.height)];
+            }
+            sync_mpv_window();
+        }
+    }];
+
     restoreFocusBlock(nil);
 }
 
-// 拦截 libmpv (Common.setAppIcon) 在非 swift.Application 进程中强行覆盖 [NSApp setApplicationIconImage:] 的行为：
-// 在 .app 包中保持原生 bundle icon.icns（nil），在 dev 无包运行态下则注入并锁定 Nocta 应用图标。
 void nocta_protect_app_icon(const void *fallback_icon_bytes, size_t fallback_icon_len) {
     nocta_install_app_icon_guard();
     if (!NSApp) {

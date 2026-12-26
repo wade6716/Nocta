@@ -65,7 +65,6 @@ interface PlayerOsdProps {
   isMaximized?: boolean;
   isPinned?: boolean;
   isTauri?: boolean;
-  overlayMode?: boolean;
   networkSpeed?: number;
   proxyInfo?: ResolvedStreamProxyInfo | null;
 
@@ -274,7 +273,6 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
   isMaximized = false,
   isPinned = false,
   isTauri = false,
-  overlayMode = false,
   networkSpeed = 0,
   proxyInfo,
   chapters = [],
@@ -374,23 +372,21 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
     };
   }, []);
 
-  const showTopBar = !isFullscreen;
-
-  // 实时时钟（仅在顶部栏与控制栏同时可见时轮询，全屏或隐藏态零空转唤醒）
+  // 实时时钟（仅在控制栏可见时轮询，隐藏态零空转唤醒）
   const formatClockNow = () => {
     const now = new Date();
     return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
   };
   const [clockText, setClockText] = useState(formatClockNow);
   useLayoutEffect(() => {
-    if (!visible || !showTopBar) return;
+    if (!visible) return;
     setClockText((prev) => {
       const next = formatClockNow();
       return prev === next ? prev : next;
     });
-  }, [visible, showTopBar]);
+  }, [visible]);
   useEffect(() => {
-    if (!visible || !showTopBar) return;
+    if (!visible) return;
     const timer = window.setInterval(() => {
       setClockText((prev) => {
         const next = formatClockNow();
@@ -398,7 +394,7 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
       });
     }, 15000);
     return () => window.clearInterval(timer);
-  }, [visible, showTopBar]);
+  }, [visible]);
 
   // 进度条拖拽防抖状态（含松手后短窗口收敛锁，防止异步 IPC / 引擎回弹导致进度条闪回原位）
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -640,129 +636,131 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
 
   return (
     <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between overflow-hidden select-none">
-      {/* 顶部沉浸无框栏（仅窗口态显示；全屏态彻底隐藏顶部控制栏以保持纯净观影画面） */}
-      {showTopBar && (
+      {/* 顶部沉浸无框栏（对齐 YouTube/Bilibili：轻渐变护底 + 纯图标文字 + 保留顶部拖拽区） */}
+      <div
+        data-tauri-drag-region={isFullscreen ? undefined : ''}
+        onDoubleClick={(e) => {
+          if (!isFullscreen && e.target === e.currentTarget) {
+            onToggleWindowMode();
+          }
+        }}
+        className={`preserve-dark fixed top-0 left-0 right-0 pt-3 pb-8 pr-5 ${
+          isTauri && IS_MACOS && !isFullscreen ? 'pl-20' : 'pl-5'
+        } player-osd-top-scrim flex items-center justify-between transition-[opacity,transform] duration-300 ${
+          visible
+            ? 'opacity-100 translate-y-0 pointer-events-auto'
+            : 'opacity-0 -translate-y-2 pointer-events-none'
+        }`}
+      >
+        {/* 左侧：返回、首页、标题与分集副标题（无边框无底盒） */}
         <div
-          data-tauri-drag-region={overlayMode ? undefined : ''}
-          onDoubleClick={(e) => {
-            if (!overlayMode && e.target === e.currentTarget) {
-              onToggleWindowMode();
-            }
-          }}
-          className={`preserve-dark fixed top-0 left-0 right-0 pt-3 pb-8 pr-5 ${
-            isTauri && IS_MACOS ? 'pl-20' : 'pl-5'
-          } player-osd-top-scrim flex items-center justify-between transition-[opacity,transform] duration-300 ${
-            visible
-              ? 'opacity-100 translate-y-0 pointer-events-auto'
-              : 'opacity-0 -translate-y-2 pointer-events-none'
-          }`}
+          onClick={(e) => e.stopPropagation()}
+          className="flex items-center space-x-2 text-white max-w-[58vw] min-w-0 [text-shadow:0_1px_3px_rgba(0,0,0,0.85)]"
         >
-          {/* 左侧：返回、首页、标题与分集副标题（无边框无底盒） */}
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="flex items-center space-x-2 text-white max-w-[58vw] min-w-0 [text-shadow:0_1px_3px_rgba(0,0,0,0.85)]"
+          <button
+            onClick={onBack}
+            className="p-1.5 rounded-lg text-white/90 hover:text-white hover:bg-white/15 transition cursor-pointer shrink-0"
+            title="返回详情页 (Esc)"
           >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+
+          {onHome && (
             <button
-              onClick={onBack}
-              className="p-1.5 rounded-lg text-white/90 hover:text-white hover:bg-white/15 transition cursor-pointer shrink-0"
-              title="返回详情页 (Esc)"
+              onClick={onHome}
+              className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/15 transition cursor-pointer shrink-0"
+              title="返回媒体库首页"
             >
-              <ArrowLeft className="w-5 h-5" />
+              <Home className="w-4 h-4" />
             </button>
+          )}
 
-            {onHome && (
-              <button
-                onClick={onHome}
-                className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/15 transition cursor-pointer shrink-0"
-                title="返回媒体库首页"
-              >
-                <Home className="w-4 h-4" />
-              </button>
-            )}
-
-            <div className="truncate min-w-0 pl-0.5">
-              <h1 className="text-sm font-semibold text-white tracking-wide truncate">{title}</h1>
-              {subtitle && (
-                <p className="text-xs text-white/75 font-medium truncate tabular-nums">
-                  {subtitle}
-                </p>
-              )}
-            </div>
-          </div>
-
-          {/* 右侧：系统时钟、弹幕轻量指示、置顶与窗口控制（无边框无底盒） */}
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="flex items-center space-x-1.5 text-xs text-white/85 [text-shadow:0_1px_3px_rgba(0,0,0,0.85)] shrink-0"
-          >
-            {/* 系统时间 */}
-            <span className="hidden sm:inline font-mono tabular-nums text-white/85 px-1.5 font-medium">
-              {clockText}
-            </span>
-
-            {/* 弹幕载入轻量指示 */}
-            <button
-              onClick={onToggleDanmakuDrawer}
-              className="cursor-pointer px-2 py-1 rounded-lg hover:bg-white/15 transition flex items-center space-x-1.5"
-              title="点击打开弹幕控制中心"
-            >
-              {danmakuCount !== undefined && danmakuCount > 0 ? (
-                <>
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                  <span className="tabular-nums font-medium text-emerald-300">
-                    {danmakuCount.toLocaleString()} 弹幕
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="w-1.5 h-1.5 rounded-full bg-white/45 shrink-0" />
-                  <span className="text-white/75">{matchedTitle ? '已匹配' : '搜弹幕'}</span>
-                </>
-              )}
-            </button>
-
-            {/* 置顶 Pin */}
-            {isTauri && !overlayMode && onTogglePin && (
-              <button
-                onClick={onTogglePin}
-                className={`p-1.5 rounded-lg transition cursor-pointer ${
-                  isPinned
-                    ? 'bg-white/20 text-white'
-                    : 'text-white/80 hover:text-white hover:bg-white/15'
-                }`}
-                title={isPinned ? '取消窗口置顶 (T)' : '置顶播放窗口 (T)'}
-              >
-                <Pin className="w-4 h-4" />
-              </button>
-            )}
-
-            {/* Windows/Linux 窗口态下的最小化与关闭按钮 */}
-            {isTauri && !overlayMode && !IS_MACOS && onMinimizeWindow && onCloseWindow && (
-              <>
-                <button
-                  onClick={onMinimizeWindow}
-                  className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/15 transition cursor-pointer"
-                  title="最小化"
-                >
-                  <Minus className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={onCloseWindow}
-                  className="p-1.5 rounded-lg text-white/80 hover:bg-red-500/85 hover:text-white transition cursor-pointer"
-                  title="关闭窗口"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </>
+          <div className="truncate min-w-0 pl-0.5">
+            <h1 className="text-sm font-semibold text-white tracking-wide truncate">{title}</h1>
+            {subtitle && (
+              <p className="text-xs text-white/75 font-medium truncate tabular-nums">
+                {subtitle}
+              </p>
             )}
           </div>
         </div>
-      )}
+
+        {/* 右侧：系统时钟、弹幕轻量指示、置顶与窗口控制（无边框无底盒） */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="flex items-center space-x-1.5 text-xs text-white/85 [text-shadow:0_1px_3px_rgba(0,0,0,0.85)] shrink-0"
+        >
+          {/* 系统时间 */}
+          <span className="hidden sm:inline font-mono tabular-nums text-white/85 px-1.5 font-medium">
+            {clockText}
+          </span>
+
+          {/* 弹幕载入轻量指示 */}
+          <button
+            onClick={onToggleDanmakuDrawer}
+            className="cursor-pointer px-2 py-1 rounded-lg hover:bg-white/15 transition flex items-center space-x-1.5"
+            title="点击打开弹幕控制中心"
+          >
+            {danmakuCount !== undefined && danmakuCount > 0 ? (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <span className="tabular-nums font-medium text-emerald-300">
+                  {danmakuCount.toLocaleString()} 弹幕
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-white/45 shrink-0" />
+                <span className="text-white/75">{matchedTitle ? '已匹配' : '搜弹幕'}</span>
+              </>
+            )}
+          </button>
+
+          {/* 置顶 Pin */}
+          {isTauri && !isFullscreen && onTogglePin && (
+            <button
+              onClick={onTogglePin}
+              className={`p-1.5 rounded-lg transition cursor-pointer ${
+                isPinned
+                  ? 'bg-white/20 text-white'
+                  : 'text-white/80 hover:text-white hover:bg-white/15'
+              }`}
+              title={isPinned ? '取消窗口置顶 (T)' : '置顶播放窗口 (T)'}
+            >
+              <Pin className="w-4 h-4" />
+            </button>
+          )}
+
+          {/* Windows/Linux 窗口态下的最小化与关闭按钮 */}
+          {isTauri && !IS_MACOS && !isFullscreen && onMinimizeWindow && onCloseWindow && (
+            <>
+              <button
+                onClick={onMinimizeWindow}
+                className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/15 transition cursor-pointer"
+                title="最小化"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+              <button
+                onClick={onCloseWindow}
+                className="p-1.5 rounded-lg text-white/80 hover:bg-red-500/85 hover:text-white transition cursor-pointer"
+                title="关闭窗口"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
 
       {/* 画面中间透明交互区 */}
       <div
         className={`flex-1 w-full ${
-          disableCenterClick ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'
+          disableCenterClick
+            ? 'pointer-events-none'
+            : visible
+            ? 'pointer-events-auto cursor-pointer'
+            : 'pointer-events-auto cursor-none'
         }`}
         onClick={
           disableCenterClick

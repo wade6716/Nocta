@@ -273,6 +273,7 @@ test('suggestDanmakuOffsetAlignment surfaces v2.1 serverSuggestedOffset with hig
   });
   assert.ok(suggestion);
   assert.equal(suggestion.recommendedOffsetSec, 12.5);
+  assert.equal(suggestion.source, 'server_correlation');
   assert.equal(suggestion.confidence, 'high');
   assert.equal(suggestion.likelyTailOnly, false);
 });

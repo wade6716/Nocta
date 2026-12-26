@@ -62,12 +62,12 @@ export const InfoHint: React.FC<InfoHintProps> = ({
 
   const buttonSurfaceClass =
     surface === 'player'
-      ? 'text-white/55 hover:text-white hover:bg-white/10'
+      ? 'text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.06] dark:text-white/55 dark:hover:text-white dark:hover:bg-white/10'
       : 'text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/5 dark:text-white/50 dark:hover:text-white dark:hover:bg-white/10';
 
   const popoverSurfaceClass =
     surface === 'player'
-      ? 'bg-[#0B0E17]/95 text-white/90 border border-white/15 shadow-none'
+      ? 'bg-white/[0.97] text-[#1D1D1F] border border-black/[0.12] dark:bg-[#141416]/[0.96] dark:text-white/90 dark:border-white/15 shadow-none'
       : 'bg-white dark:bg-[#1C1C1E] text-[#3A3A3C] dark:text-white/85 border border-black/10 dark:border-white/15 shadow-lg';
 
   const alignClass =
@@ -107,13 +107,7 @@ export const InfoHint: React.FC<InfoHintProps> = ({
           className={`absolute z-[60] w-64 max-w-[280px] text-xs leading-relaxed p-3 rounded-xl text-left font-normal whitespace-normal ${popoverSurfaceClass} ${alignClass} ${placementClass}`}
         >
           {title && (
-            <div
-              className={`font-semibold mb-1 ${
-                surface === 'player'
-                  ? 'text-white'
-                  : 'text-[#1D1D1F] dark:text-white'
-              }`}
-            >
+            <div className="font-semibold mb-1 text-[#1D1D1F] dark:text-white">
               {title}
             </div>
           )}

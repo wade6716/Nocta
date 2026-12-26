@@ -25,12 +25,24 @@ export interface DanmakuPeakPhrase {
   isPeak: boolean;
 }
 
+export type DanmakuAlignmentSource =
+  | 'server_correlation'
+  | 'intro_anchor'
+  | 'duration_only';
+
 export interface DanmakuAlignmentSuggestion {
-  recommendedOffsetSec: number;
+  /**
+   * 有明确方向依据的推荐偏移秒数（0.5s 精度）：
+   * - `server_correlation` / `intro_anchor` 检测到有效偏移时为正负秒数；
+   * - `likelyTailOnly === true`（片头锚点证实已对齐）时为 `0`；
+   * - `duration_only`（仅有时长差、无可靠锚点）时为 `null`，不盲目猜测前后方向。
+   */
+  recommendedOffsetSec: number | null;
   diffSec: number;
   reason: string;
   confidence: 'high' | 'medium' | 'low';
   likelyTailOnly: boolean;
+  source: DanmakuAlignmentSource;
 }
 
 /**
@@ -432,12 +444,15 @@ export function computeDanmakuHeatmapAndPeaks(
   return { heatmap, peakPhrases };
 }
 
-const OP_KEYWORD_RE = /(?:跳过片头|片头|op来|op起|神op|空降|正片开始)/i;
+// 仅匹配明确出现在片头起始附近的 OP 关键词，避免把常出现在片头结尾（~90s 后）的「正片开始 / 空降」混入 introStartSec 锚点
+const OP_START_KEYWORD_RE = /(?:跳过片头|op来|op起|神op|片头来|片头起)/i;
 
 /**
- * 弹幕时长偏差一键智能对齐推荐：
- * 结合源站视频时长、当前影片时长、以及可选 Emby 片头起始点与弹幕 OP 关键词分布，
- * 判断是否属于片头贴片广告差异，给出推荐偏移秒数（0.5s 精度）。
+ * 弹幕时长偏差对齐评估：
+ * - 优先采信服务端 v2.1 波峰互相关偏移建议（具有真实波形方向依据）；
+ * - 其次结合 Emby 片头起始章节与紧密聚集的片头起始弹幕关键词判断对齐偏移或确认仅片尾差异；
+ * - 若仅存在总时长差异而无可靠内容锚点，绝不按 `sourceDuration - embyDuration` 盲猜前后偏移方向
+ *   （时长更短或更长均可能来自片尾彩蛋/鸣谢或中段剪辑），仅返回 `recommendedOffsetSec: null` 的提示。
  */
 export function suggestDanmakuOffsetAlignment(params: {
   rawComments: RawDanmuComment[];
@@ -448,7 +463,7 @@ export function suggestDanmakuOffsetAlignment(params: {
 }): DanmakuAlignmentSuggestion | null {
   const { rawComments, sourceDuration, embyDuration, introStartSec, serverSuggestedOffset } = params;
 
-  // 若服务端 v2.1 通过波峰互相关检测到显著偏移，直接提供高置信度对齐建议
+  // 1. 若服务端 v2.1 通过波峰互相关检测到显著偏移，直接提供高置信度对齐建议
   if (
     typeof serverSuggestedOffset === 'number' &&
     Number.isFinite(serverSuggestedOffset) &&
@@ -463,6 +478,7 @@ export function suggestDanmakuOffsetAlignment(params: {
       reason: `弹幕服务检测到波峰时间轴偏移建议 ${sign}${quantized}s`,
       confidence: 'high',
       likelyTailOnly: false,
+      source: 'server_correlation',
     };
   }
 
@@ -478,15 +494,11 @@ export function suggestDanmakuOffsetAlignment(params: {
   }
 
   // MpvDanmakuBridge 约定：bridge.currentTime = videoTime + offset
-  // 当源站比当前影片多 15s（常见前贴片广告）时，本地 t=0 对应源站 t=15，故 offset = +15s（弹幕提前出现）
   const rawDiff = sourceDuration - embyDuration;
   const absDiff = Math.abs(rawDiff);
   if (absDiff <= 15) return null;
 
-  // 量化至 0.5 秒步长
-  const durationOffset = Math.round(rawDiff * 2) / 2;
-
-  // 检测前 240 秒内弹幕中出现 OP / 片头关键词的中位时间，用来验证差异在片头还是片尾
+  // 2. 检测前 240 秒内弹幕中明确指向片头起点的 OP 关键词分布，需满足聚集度约束才作锚点
   const opTimes: number[] = [];
   for (let i = 0; i < rawComments.length; i++) {
     const item = rawComments[i];
@@ -494,54 +506,60 @@ export function suggestDanmakuOffsetAlignment(params: {
     const c1 = item.p.indexOf(',');
     const t = parseFloat(c1 < 0 ? item.p : item.p.slice(0, c1));
     if (!Number.isFinite(t) || t < 0 || t > 240) continue;
-    if (OP_KEYWORD_RE.test(item.m)) {
+    if (OP_START_KEYWORD_RE.test(item.m)) {
       opTimes.push(t);
     }
   }
 
   if (typeof introStartSec === 'number' && Number.isFinite(introStartSec) && opTimes.length >= 3) {
     opTimes.sort((a, b) => a - b);
-    const medianOp = opTimes[Math.floor(opTimes.length / 2)];
-    const opDelta = medianOp - introStartSec;
-    // 若弹幕 OP 出现时间与 Emby 片头标记基本一致（±6s 内），说明时长差大概率来自片尾花絮/鸣谢
-    if (Math.abs(opDelta) <= 6) {
-      return {
-        recommendedOffsetSec: 0,
-        diffSec: Math.round(rawDiff),
-        reason: `片头弹幕已基本对齐（时长差 ${Math.round(absDiff)}s 大概率位于片尾彩蛋/鸣谢）`,
-        confidence: 'high',
-        likelyTailOnly: true,
-      };
-    }
-    // 否则直接用真实片头锚点差值作为高精度对齐偏移
-    const anchorOffset = Math.round(opDelta * 2) / 2;
-    if (Math.abs(anchorOffset) >= 3 && Math.abs(anchorOffset) <= 180) {
-      const sign = anchorOffset > 0 ? '+' : '';
-      return {
-        recommendedOffsetSec: anchorOffset,
-        diffSec: Math.round(rawDiff),
-        reason: `结合片头章节与弹幕关键词，建议校准 ${sign}${anchorOffset}s`,
-        confidence: 'high',
-        likelyTailOnly: false,
-      };
+    const q1 = opTimes[Math.floor((opTimes.length - 1) * 0.25)];
+    const q3 = opTimes[Math.floor((opTimes.length - 1) * 0.75)];
+    const iqr = q3 - q1;
+
+    if (iqr <= 24) {
+      const medianOp = opTimes[Math.floor(opTimes.length / 2)];
+      const opDelta = medianOp - introStartSec;
+      // 若弹幕 OP 起点与 Emby 片头标记基本一致（±6s 内），说明时长差大概率来自片尾花絮/鸣谢
+      if (Math.abs(opDelta) <= 6) {
+        return {
+          recommendedOffsetSec: 0,
+          diffSec: Math.round(rawDiff),
+          reason: `片头弹幕已基本对齐（时长差 ${Math.round(absDiff)}s 大概率位于片尾彩蛋/鸣谢，通常无需偏移）`,
+          confidence: 'high',
+          likelyTailOnly: true,
+          source: 'intro_anchor',
+        };
+      }
+      // 否则用真实片头锚点差值作为高精度对齐偏移
+      const anchorOffset = Math.round(opDelta * 2) / 2;
+      if (Math.abs(anchorOffset) >= 3 && Math.abs(anchorOffset) <= 180) {
+        const sign = anchorOffset > 0 ? '+' : '';
+        return {
+          recommendedOffsetSec: anchorOffset,
+          diffSec: Math.round(rawDiff),
+          reason: `结合片头章节与弹幕关键词，建议校准 ${sign}${anchorOffset}s`,
+          confidence: 'high',
+          likelyTailOnly: false,
+          source: 'intro_anchor',
+        };
+      }
     }
   }
 
-  // 常规时长差兜底（常见前贴片广告 15s ~ 180s）
-  if (absDiff <= 180) {
-    const sign = durationOffset > 0 ? '+' : '';
-    const desc =
-      durationOffset > 0
-        ? `源站比当前影片多 ${Math.round(absDiff)}s（常见于片头贴片广告），建议对齐 +${durationOffset}s`
-        : `当前影片比源站多 ${Math.round(absDiff)}s，建议对齐 ${sign}${durationOffset}s`;
-    return {
-      recommendedOffsetSec: durationOffset,
-      diffSec: Math.round(rawDiff),
-      reason: desc,
-      confidence: absDiff <= 90 ? 'medium' : 'low',
-      likelyTailOnly: false,
-    };
-  }
-
-  return null;
+  // 3. 仅存在总时长差异（无波峰互相关与片头锚点佐证）：无法确定差异在片头、中段还是片尾，
+  // 更无法判断偏移方向或是否需要移动，严禁给出自动/一键平移秒数。
+  const roundedDiff = Math.round(absDiff);
+  const relation =
+    rawDiff > 0
+      ? `弹幕源比当前视频长 ${roundedDiff}s`
+      : `弹幕源比当前视频短 ${roundedDiff}s`;
+  return {
+    recommendedOffsetSec: null,
+    diffSec: Math.round(rawDiff),
+    reason: `${relation}，仅凭时长差无法确定是否需要偏移或前后方向（可能源于片尾/剪辑差异）；如不同步请按画面手动微调`,
+    confidence: 'low',
+    likelyTailOnly: false,
+    source: 'duration_only',
+  };
 }

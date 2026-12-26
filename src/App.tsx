@@ -784,8 +784,10 @@ export const App: React.FC = () => {
           </>
         )}
 
-        {/* 桌面端自动更新无打扰浮窗与详情弹窗 */}
-        <UpdateBannerModal />
+        {/* 桌面端自动更新无打扰浮窗与详情弹窗（稳定挂载位置，播放页下纳入 nocta-player-scope 确保亮色桥接一致） */}
+        <div className={isPlayerPage ? 'nocta-player-scope' : undefined}>
+          <UpdateBannerModal />
+        </div>
 
         {/* 全局非阻塞玻璃通知 */}
         {!isPlayerPage && <GlobalToastHost />}

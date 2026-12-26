@@ -173,7 +173,7 @@ test('computeDanmakuHeatmapAndPeaks computes normalized curve and peak phrases',
   assert.equal(bucket5.isPeak, true);
 });
 
-test('suggestDanmakuOffsetAlignment follows MpvDanmakuBridge sign convention and OP anchor checks', () => {
+test('suggestDanmakuOffsetAlignment avoids guessing direction from duration alone and honors verified anchors', () => {
   // 1. 差异 <= 15s 不打扰
   assert.equal(
     suggestDanmakuOffsetAlignment({
@@ -184,15 +184,28 @@ test('suggestDanmakuOffsetAlignment follows MpvDanmakuBridge sign convention and
     null
   );
 
-  // 2. 源站多 18s（前贴片广告）-> offset = +18s
-  const adSuggestion = suggestDanmakuOffsetAlignment({
+  // 2a. 仅有时长差（弹幕更长，无锚点）-> 不得猜测方向，recommendedOffsetSec 必须为 null
+  const longerOnly = suggestDanmakuOffsetAlignment({
     rawComments: [],
     sourceDuration: 2418,
     embyDuration: 2400,
   });
-  assert.ok(adSuggestion);
-  assert.equal(adSuggestion.recommendedOffsetSec, 18);
-  assert.equal(adSuggestion.likelyTailOnly, false);
+  assert.ok(longerOnly);
+  assert.equal(longerOnly.recommendedOffsetSec, null);
+  assert.equal(longerOnly.source, 'duration_only');
+  assert.equal(longerOnly.likelyTailOnly, false);
+
+  // 2b. 仅有时长差（弹幕更短，无锚点）-> 不得直接平移 -45s，recommendedOffsetSec 必须为 null
+  const shorterOnly = suggestDanmakuOffsetAlignment({
+    rawComments: [],
+    sourceDuration: 2355,
+    embyDuration: 2400,
+  });
+  assert.ok(shorterOnly);
+  assert.equal(shorterOnly.recommendedOffsetSec, null);
+  assert.equal(shorterOnly.source, 'duration_only');
+  assert.equal(shorterOnly.diffSec, -45);
+  assert.equal(shorterOnly.likelyTailOnly, false);
 
   // 3. OP 弹幕中位时间与 Emby introStartSec 相差 <= 6s -> 判定为仅片尾彩蛋差异
   const opAlignedComments = [
@@ -207,11 +220,12 @@ test('suggestDanmakuOffsetAlignment follows MpvDanmakuBridge sign convention and
     introStartSec: 90,
   });
   assert.ok(tailOnly);
+  assert.equal(tailOnly.source, 'intro_anchor');
   assert.equal(tailOnly.likelyTailOnly, true);
   assert.equal(tailOnly.recommendedOffsetSec, 0);
   assert.equal(tailOnly.confidence, 'high');
 
-  // 4. OP 弹幕在 105s 而 Emby 片头在 90s -> 高置信度建议校准 +15s
+  // 4. OP 弹幕紧密聚集在 105s 而 Emby 片头在 90s -> 高置信度建议校准 +15s
   const opShiftedComments = [
     { cid: 1, p: '104,1,25,16777215', m: '神OP来了' },
     { cid: 2, p: '105,1,25,16777215', m: '跳过片头' },
@@ -224,9 +238,41 @@ test('suggestDanmakuOffsetAlignment follows MpvDanmakuBridge sign convention and
     introStartSec: 90,
   });
   assert.ok(highConf);
+  assert.equal(highConf.source, 'intro_anchor');
   assert.equal(highConf.likelyTailOnly, false);
   assert.equal(highConf.recommendedOffsetSec, 15);
   assert.equal(highConf.confidence, 'high');
+
+  // 5. 片头结束词（正片开始/空降）或离散分布的关键词不得误判为片头起点锚点
+  const endOfIntroComments = [
+    { cid: 1, p: '178,1,25,16777215', m: '正片开始' },
+    { cid: 2, p: '180,1,25,16777215', m: '空降成功' },
+    { cid: 3, p: '182,1,25,16777215', m: '正片开始！' },
+  ];
+  const noFalseAnchor = suggestDanmakuOffsetAlignment({
+    rawComments: endOfIntroComments,
+    sourceDuration: 2350,
+    embyDuration: 2400,
+    introStartSec: 90,
+  });
+  assert.ok(noFalseAnchor);
+  assert.equal(noFalseAnchor.source, 'duration_only');
+  assert.equal(noFalseAnchor.recommendedOffsetSec, null);
+
+  const scatteredOpComments = [
+    { cid: 1, p: '20,1,25,16777215', m: '跳过片头' },
+    { cid: 2, p: '95,1,25,16777215', m: '神OP来了' },
+    { cid: 3, p: '190,1,25,16777215', m: 'op起！' },
+  ];
+  const scatteredFallback = suggestDanmakuOffsetAlignment({
+    rawComments: scatteredOpComments,
+    sourceDuration: 2350,
+    embyDuration: 2400,
+    introStartSec: 90,
+  });
+  assert.ok(scatteredFallback);
+  assert.equal(scatteredFallback.source, 'duration_only');
+  assert.equal(scatteredFallback.recommendedOffsetSec, null);
 });
 
 test('registerPageCacheClearHook runs on clearAllPageCaches and unregisters cleanly', () => {

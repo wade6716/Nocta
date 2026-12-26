@@ -107,7 +107,6 @@ test('all non-player bare dark hex backgrounds are mapped in src/index.css light
 
   const excludedFiles = new Set([
     path.join(ROOT, 'src', 'pages', 'PlayerPage.tsx'),
-    path.join(ROOT, 'src', 'pages', 'OsdOverlayPage.tsx'),
     path.join(ROOT, 'src', 'components', 'music', 'NowPlayingOverlay.tsx'),
     path.join(ROOT, 'src', 'components', 'media', 'HeroCarousel.tsx'),
   ]);
@@ -187,4 +186,48 @@ test('global range slider default accent uses zero-specificity @layer base :wher
     false,
     'Bare input[type="range"] selector has higher specificity (0,1,1) than Tailwind .accent-* utilities (0,1,0)'
   );
+});
+
+test('light-mode theme and player bridges map translucent white and pastel text tokens to high-contrast inks', () => {
+  const css = fs.readFileSync(INDEX_CSS_PATH, 'utf8');
+  const themeStart = css.indexOf('Light-Mode Glass Token Bridge');
+  const playerStart = css.indexOf('Player Floating Overlay Theme Bridge');
+  assert.ok(themeStart !== -1 && playerStart > themeStart);
+
+  const themeBridge = css.slice(themeStart, playerStart);
+  const playerBridge = css.slice(playerStart);
+
+  const requiredTokens = [
+    'text-white/95',
+    'text-white/90',
+    'text-white/85',
+    'text-white/80',
+    'text-white/75',
+    'text-white/60',
+    'text-white/55',
+    'text-sky-100',
+    'text-amber-100',
+    'text-amber-200',
+    'text-amber-300/80',
+    'text-emerald-100',
+    'text-emerald-200',
+    'text-emerald-400/90',
+    'text-red-100',
+    'text-red-200',
+    'text-red-300/80',
+    'text-rose-100',
+    'text-yellow-400',
+  ];
+
+  for (const token of requiredTokens) {
+    const escaped = escapeCssClassSelector(token);
+    assert.ok(
+      themeBridge.includes(escaped),
+      `Missing ${token} (${escaped}) in .nocta-theme-scope light-mode bridge`
+    );
+    assert.ok(
+      playerBridge.includes(escaped),
+      `Missing ${token} (${escaped}) in .nocta-player-scope light-mode bridge`
+    );
+  }
 });

@@ -8,6 +8,12 @@ import {
 import { create } from 'zustand';
 import { EmbyItem, EmbyMediaSource, MappedTrack } from '../api/embyClient';
 import { mergeMediaSources } from '../player/playbackSessionService';
+import {
+  getSkipStorageKey,
+  hasActiveSkipSegments,
+  mergeSkipSegmentEntries,
+  sanitizeSkipSegmentsRecord,
+} from '../player/skipSegmentsUtils';
 import { HwdecMode, ToneMappingMode, VideoAspectPreset } from '../player/types';
 import {
   clampSubtitleBackOpacity,
@@ -141,6 +147,14 @@ export interface SkipSegments {
   outroStart?: number;
   /** 距离片尾的秒数，用于跨集不同片长自适应片尾提示点 */
   outroOffsetFromEnd?: number;
+  /** 片头字段最后修改/清除时间戳（ms），用于多端字段级 LWW 合并防止丢字段 */
+  introUpdatedAt?: number;
+  /** 片尾字段最后修改/清除时间戳（ms），用于多端字段级 LWW 合并防止丢字段 */
+  outroUpdatedAt?: number;
+  /** 跨服务器 / 媒体库重建兜底规范匹配键 */
+  canonicalKey?: string;
+  /** 规范化剧集名（辅助跨服匹配） */
+  seriesName?: string;
   updatedAt: number;
 }
 
@@ -170,11 +184,7 @@ export const DEFAULT_SKIP_SETTINGS: SkipSettings = {
 };
 
 export function getSkipKey(item: { Id: string; SeriesId?: string | number; Type?: string }): string {
-  const sid = item.Type === 'Series' ? item.Id : item.SeriesId;
-  if (sid !== undefined && sid !== null && String(sid).trim() !== '') {
-    return `series_${String(sid).trim()}`;
-  }
-  return `item_${String(item.Id)}`;
+  return getSkipStorageKey(item);
 }
 
 /**
@@ -264,6 +274,7 @@ interface PlayerState {
   }) => void;
   updateTracks: (audioTracks: MappedTrack[], subtitleTracks: MappedTrack[]) => void;
   mergeAvailableMediaSources: (sources: EmbyMediaSource[]) => void;
+  enrichCurrentItem: (detail: EmbyItem) => void;
   updateTime: (currentTime: number, duration?: number) => void;
   setPaused: (paused: boolean) => void;
   setBuffering: (buffering: boolean) => void;
@@ -285,7 +296,7 @@ interface PlayerState {
   resetVideoEnhancements: () => void;
   setSkipSegment: (
     key: string,
-    patch: { itemId?: string; introEnd?: number; outroStart?: number; outroOffsetFromEnd?: number }
+    patch: Partial<Omit<SkipSegments, 'updatedAt'>>
   ) => void;
   clearSkipSegment: (key: string, field: 'introEnd' | 'outroStart') => void;
   updateSkipSettings: (settings: Partial<SkipSettings>) => void;
@@ -496,7 +507,7 @@ function loadVideoLayouts(): Record<string, VideoLayoutConfig> {
 function loadSkipSegments(): Record<string, SkipSegments> {
   try {
     const raw = readStorageRaw(SKIP_SEGMENTS_KEY);
-    return raw ? JSON.parse(raw) : {};
+    return raw ? sanitizeSkipSegmentsRecord<SkipSegments>(JSON.parse(raw)) : {};
   } catch {
     return {};
   }
@@ -775,6 +786,61 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     });
   },
 
+  enrichCurrentItem: (detail) => {
+    if (!detail?.Id) return;
+    set((state) => {
+      const cur = state.item;
+      if (!cur || cur.Id !== detail.Id) return state;
+
+      const nextSeriesId = cur.SeriesId || detail.SeriesId;
+      const nextSeriesName = cur.SeriesName || detail.SeriesName;
+      const nextSeasonId = cur.SeasonId || detail.SeasonId;
+      const nextParentIndex =
+        cur.ParentIndexNumber !== undefined ? cur.ParentIndexNumber : detail.ParentIndexNumber;
+      const nextIndex = cur.IndexNumber !== undefined ? cur.IndexNumber : detail.IndexNumber;
+      const nextProdYear = cur.ProductionYear ?? detail.ProductionYear;
+      const nextPremiere = cur.PremiereDate || detail.PremiereDate;
+      const nextRunTime = cur.RunTimeTicks || detail.RunTimeTicks;
+      const nextProviderIds =
+        cur.ProviderIds && Object.keys(cur.ProviderIds).length > 0
+          ? cur.ProviderIds
+          : detail.ProviderIds;
+      const nextChapters =
+        cur.Chapters && cur.Chapters.length > 0 ? cur.Chapters : detail.Chapters;
+
+      if (
+        nextSeriesId === cur.SeriesId &&
+        nextSeriesName === cur.SeriesName &&
+        nextSeasonId === cur.SeasonId &&
+        nextParentIndex === cur.ParentIndexNumber &&
+        nextIndex === cur.IndexNumber &&
+        nextProdYear === cur.ProductionYear &&
+        nextPremiere === cur.PremiereDate &&
+        nextRunTime === cur.RunTimeTicks &&
+        nextProviderIds === cur.ProviderIds &&
+        nextChapters === cur.Chapters
+      ) {
+        return state;
+      }
+
+      return {
+        item: {
+          ...cur,
+          SeriesId: nextSeriesId,
+          SeriesName: nextSeriesName,
+          SeasonId: nextSeasonId,
+          ParentIndexNumber: nextParentIndex,
+          IndexNumber: nextIndex,
+          ProductionYear: nextProdYear,
+          PremiereDate: nextPremiere,
+          RunTimeTicks: nextRunTime,
+          ProviderIds: nextProviderIds,
+          Chapters: nextChapters,
+        },
+      };
+    });
+  },
+
   updateTime: (currentTime, duration) => {
     usePlaybackTimeStore.getState().setPlaybackTime(currentTime, duration);
     if (duration !== undefined) {
@@ -970,10 +1036,36 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const tombstoneTs = getMapEntryTimestampsSnapshot().skipSegments?.[key] || 0;
     set((state) => {
       const prev = state.skipSegments[key];
+      const nextUpdatedAt = Math.max(
+        Date.now(),
+        (prev?.updatedAt || 0) + 1,
+        (prev?.introUpdatedAt || 0) + 1,
+        (prev?.outroUpdatedAt || 0) + 1,
+        tombstoneTs + 1
+      );
+      const touchesIntro = patch.introEnd !== undefined;
+      const touchesOutro = patch.outroStart !== undefined || patch.outroOffsetFromEnd !== undefined;
+      const resolvedIntroUpdatedAt = touchesIntro
+        ? patch.introUpdatedAt ?? nextUpdatedAt
+        : prev?.introUpdatedAt !== undefined
+        ? prev.introUpdatedAt
+        : prev?.introEnd !== undefined && prev.updatedAt > 0
+        ? prev.updatedAt
+        : undefined;
+      const resolvedOutroUpdatedAt = touchesOutro
+        ? patch.outroUpdatedAt ?? nextUpdatedAt
+        : prev?.outroUpdatedAt !== undefined
+        ? prev.outroUpdatedAt
+        : (prev?.outroStart !== undefined || prev?.outroOffsetFromEnd !== undefined) &&
+          prev.updatedAt > 0
+        ? prev.updatedAt
+        : undefined;
       const next: SkipSegments = {
         ...(prev || { itemId: patch.itemId || '', updatedAt: 0 }),
         ...patch,
-        updatedAt: Math.max(Date.now(), (prev?.updatedAt || 0) + 1, tombstoneTs + 1),
+        ...(resolvedIntroUpdatedAt !== undefined ? { introUpdatedAt: resolvedIntroUpdatedAt } : {}),
+        ...(resolvedOutroUpdatedAt !== undefined ? { outroUpdatedAt: resolvedOutroUpdatedAt } : {}),
+        updatedAt: nextUpdatedAt,
       };
       const updated = pruneRecordByTimestamp(
         { ...state.skipSegments, [key]: next },
@@ -994,11 +1086,30 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       const prev = state.skipSegments[key];
       if (!prev) return state;
 
-      prevUpdatedAt = prev.updatedAt || 0;
-      const next: SkipSegments = { ...prev, updatedAt: Math.max(Date.now(), prevUpdatedAt + 1) };
+      prevUpdatedAt = Math.max(
+        prev.updatedAt || 0,
+        prev.introUpdatedAt || 0,
+        prev.outroUpdatedAt || 0
+      );
+      const nextUpdatedAt = Math.max(Date.now(), prevUpdatedAt + 1);
+      const next: SkipSegments = { ...prev, updatedAt: nextUpdatedAt };
       delete next[field];
+      if (field === 'introEnd') {
+        next.introUpdatedAt = nextUpdatedAt;
+        if (
+          next.outroUpdatedAt === undefined &&
+          (next.outroStart !== undefined || next.outroOffsetFromEnd !== undefined) &&
+          prev.updatedAt > 0
+        ) {
+          next.outroUpdatedAt = prev.updatedAt;
+        }
+      }
       if (field === 'outroStart') {
         delete next.outroOffsetFromEnd;
+        next.outroUpdatedAt = nextUpdatedAt;
+        if (next.introUpdatedAt === undefined && next.introEnd !== undefined && prev.updatedAt > 0) {
+          next.introUpdatedAt = prev.updatedAt;
+        }
       }
 
       const updated = { ...state.skipSegments };
@@ -1030,7 +1141,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   updateSkipSettings: (settings) => {
     set((state) => {
       const updated = { ...state.skipSettings, ...settings };
-      saveStorageDebounced(SKIP_SETTINGS_KEY, updated);
+      saveStorageImmediate(SKIP_SETTINGS_KEY, updated);
       return { skipSettings: updated };
     });
     touchConfigSection('skipSettings');
@@ -1153,8 +1264,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           nextSkipSegments = { ...state.skipSegments };
           Object.entries(configs.skipSegments).forEach(([key, segments]) => {
             const existing = nextSkipSegments[key];
-            if (!existing || (segments.updatedAt || 0) >= (existing.updatedAt || 0)) {
-              nextSkipSegments[key] = segments;
+            const merged = existing ? mergeSkipSegmentEntries(existing, segments) : segments;
+            if (hasActiveSkipSegments(merged)) {
+              nextSkipSegments[key] = merged;
+            } else {
+              delete nextSkipSegments[key];
             }
           });
         }

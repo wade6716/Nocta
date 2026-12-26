@@ -5,10 +5,13 @@ import { MiniHudState } from '../../components/player/MiniActionHud';
 import { getSkipKey, usePlayerStore } from '../../stores/usePlayerStore';
 import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
 import {
+  buildSkipCanonicalKey,
   computeOutroSegmentPatch,
+  getNormalizedSkipSeriesName,
   OUTRO_AUTO_COUNTDOWN_MS,
   resolveEffectiveOutroStart,
   resolveOutroTriggerSpec,
+  resolveSkipSegmentsForItem,
 } from '../skipSegmentsUtils';
 import { IPlayerEngine } from '../types';
 
@@ -104,10 +107,11 @@ export function useSkipSegmentsController({
   chaptersRef.current = chapters;
 
   const skipKey = item ? getSkipKey(item) : '';
-  const rawSkipSegments = useMemo(() => {
-    if (!item || !skipKey) return undefined;
-    return skipSegments[skipKey] || skipSegments[`item_${item.Id}`];
-  }, [item?.Id, skipKey, skipSegments]);
+  const skipMatch = useMemo(
+    () => resolveSkipSegmentsForItem(skipSegments, item),
+    [item, skipSegments]
+  );
+  const rawSkipSegments = skipMatch?.segments;
 
   const isSeries = Boolean(item?.SeriesId || item?.Type === 'Series');
   const effectiveTotalDuration =
@@ -163,8 +167,7 @@ export function useSkipSegmentsController({
       return { seconds: rawTime, skipped: false };
     }
 
-    const segments =
-      state.skipSegments[getSkipKey(currentItem)] || state.skipSegments[`item_${currentItem.Id}`];
+    const segments = resolveSkipSegmentsForItem(state.skipSegments, currentItem)?.segments;
     const runtime = ticksToSeconds(currentItem.RunTimeTicks || 0);
     const manualIntroEnd = segments?.introEnd;
     const itemChapters =
@@ -238,7 +241,7 @@ export function useSkipSegmentsController({
     }
     const currentItem = state.item;
     const segments = currentItem
-      ? state.skipSegments[getSkipKey(currentItem)] || state.skipSegments[`item_${currentItem.Id}`]
+      ? resolveSkipSegmentsForItem(state.skipSegments, currentItem)?.segments
       : undefined;
     const total = dur || (currentItem ? ticksToSeconds(currentItem.RunTimeTicks || 0) : 0);
     const isCurrentSeries = Boolean(currentItem?.SeriesId || currentItem?.Type === 'Series');
@@ -309,14 +312,12 @@ export function useSkipSegmentsController({
       if (!item || !skipKey) return;
 
       const state = usePlayerStore.getState();
-      const seconds = Math.max(
-        0,
+      const liveTime =
         secondsOverride ??
-          lastValidTimeRef.current ??
-          engineRef.current?.currentTime ??
-          usePlaybackTimeStore.getState().currentTime ??
-          0
-      );
+        (lastValidTimeRef.current > 0
+          ? lastValidTimeRef.current
+          : engineRef.current?.currentTime || usePlaybackTimeStore.getState().currentTime || 0);
+      const seconds = Math.max(0, liveTime);
       const total = effectiveDurationRef.current || ticksToSeconds(item.RunTimeTicks || 0);
 
       if (seconds < 1) {
@@ -328,7 +329,8 @@ export function useSkipSegmentsController({
         return;
       }
 
-      const existingSegments = state.skipSegments[skipKey] || state.skipSegments[`item_${item.Id}`];
+      const existingMatch = resolveSkipSegmentsForItem(state.skipSegments, item);
+      const existingSegments = existingMatch?.segments;
       const existingOutro = resolveEffectiveOutroStart(
         existingSegments,
         total,
@@ -340,10 +342,37 @@ export function useSkipSegmentsController({
       }
 
       const rounded = Math.round(seconds);
-      setSkipSegment(skipKey, { itemId: item.Id, introEnd: rounded });
+      const canonicalKey = buildSkipCanonicalKey(item) || existingSegments?.canonicalKey;
+      const seriesName = getNormalizedSkipSeriesName(item) || existingSegments?.seriesName;
+      const directExisting = state.skipSegments[skipKey];
+      const migratedOutroTs =
+        existingSegments?.outroUpdatedAt ??
+        (existingSegments?.updatedAt && existingSegments.updatedAt > 0
+          ? existingSegments.updatedAt
+          : undefined);
+      setSkipSegment(skipKey, {
+        itemId: item.Id,
+        introEnd: rounded,
+        // 若此前片尾保存在单集键或跨服旧 SeriesId 键下，合并迁移到主存储键并保留原片尾时间戳防止虚高
+        ...(directExisting?.outroStart === undefined && existingSegments?.outroStart !== undefined
+          ? { outroStart: existingSegments.outroStart }
+          : {}),
+        ...(directExisting?.outroOffsetFromEnd === undefined &&
+        existingSegments?.outroOffsetFromEnd !== undefined
+          ? { outroOffsetFromEnd: existingSegments.outroOffsetFromEnd }
+          : {}),
+        ...(directExisting?.outroUpdatedAt === undefined &&
+        (existingSegments?.outroStart !== undefined ||
+          existingSegments?.outroOffsetFromEnd !== undefined) &&
+        migratedOutroTs !== undefined
+          ? { outroUpdatedAt: migratedOutroTs }
+          : {}),
+        ...(canonicalKey ? { canonicalKey } : {}),
+        ...(seriesName ? { seriesName } : {}),
+      });
       showSkipNotice(`片头结束已标记：${formatTime(rounded)}`);
     },
-    [item?.Id, item?.SeriesId, item?.Type, skipKey, setSkipSegment, showSkipNotice, lastValidTimeRef, engineRef]
+    [item, skipKey, setSkipSegment, showSkipNotice, lastValidTimeRef, engineRef]
   );
 
   const handleMarkOutroStart = useCallback(
@@ -351,14 +380,12 @@ export function useSkipSegmentsController({
       if (!item || !skipKey) return;
 
       const state = usePlayerStore.getState();
-      const seconds = Math.max(
-        0,
+      const liveTime =
         secondsOverride ??
-          lastValidTimeRef.current ??
-          engineRef.current?.currentTime ??
-          usePlaybackTimeStore.getState().currentTime ??
-          0
-      );
+        (lastValidTimeRef.current > 0
+          ? lastValidTimeRef.current
+          : engineRef.current?.currentTime || usePlaybackTimeStore.getState().currentTime || 0);
+      const seconds = Math.max(0, liveTime);
       const total = effectiveDurationRef.current || ticksToSeconds(item.RunTimeTicks || 0);
 
       if (seconds < 5) {
@@ -370,9 +397,9 @@ export function useSkipSegmentsController({
         return;
       }
 
-      const existingIntro = (
-        state.skipSegments[skipKey] || state.skipSegments[`item_${item.Id}`]
-      )?.introEnd;
+      const existingMatch = resolveSkipSegmentsForItem(state.skipSegments, item);
+      const existingSegments = existingMatch?.segments;
+      const existingIntro = existingSegments?.introEnd;
       if (existingIntro !== undefined && seconds <= existingIntro + 1) {
         showSkipNotice('片尾开始必须晚于已标记的片头结束');
         return;
@@ -380,7 +407,28 @@ export function useSkipSegmentsController({
 
       const isCurrentSeries = Boolean(item.SeriesId || item.Type === 'Series');
       const patch = computeOutroSegmentPatch(seconds, total, item.Id, isCurrentSeries);
-      setSkipSegment(skipKey, patch);
+      const canonicalKey = buildSkipCanonicalKey(item) || existingSegments?.canonicalKey;
+      const seriesName = getNormalizedSkipSeriesName(item) || existingSegments?.seriesName;
+      const directExisting = state.skipSegments[skipKey];
+      const migratedIntroTs =
+        existingSegments?.introUpdatedAt ??
+        (existingSegments?.updatedAt && existingSegments.updatedAt > 0
+          ? existingSegments.updatedAt
+          : undefined);
+      setSkipSegment(skipKey, {
+        ...patch,
+        // 若此前片头保存在单集键或跨服旧 SeriesId 键下，合并迁移到主存储键并保留原片头时间戳防止虚高
+        ...(directExisting?.introEnd === undefined && existingSegments?.introEnd !== undefined
+          ? { introEnd: existingSegments.introEnd }
+          : {}),
+        ...(directExisting?.introUpdatedAt === undefined &&
+        existingSegments?.introEnd !== undefined &&
+        migratedIntroTs !== undefined
+          ? { introUpdatedAt: migratedIntroTs }
+          : {}),
+        ...(canonicalKey ? { canonicalKey } : {}),
+        ...(seriesName ? { seriesName } : {}),
+      });
       outroToastShownRef.current = false;
       outroDismissedRef.current = false;
       showSkipNotice(
@@ -389,16 +437,24 @@ export function useSkipSegmentsController({
           : `片尾开始已标记：${formatTime(patch.outroStart)}`
       );
     },
-    [item?.Id, item?.SeriesId, item?.Type, skipKey, setSkipSegment, showSkipNotice, lastValidTimeRef, engineRef]
+    [item, skipKey, setSkipSegment, showSkipNotice, lastValidTimeRef, engineRef]
   );
 
   const handleClearSkipSegment = useCallback(
     (field: 'introEnd' | 'outroStart') => {
       if (!skipKey) return;
-      clearSkipSegment(skipKey, field);
-      if (item?.Id && skipKey !== `item_${item.Id}`) {
-        clearSkipSegment(`item_${item.Id}`, field);
+      const state = usePlayerStore.getState();
+      const matched = resolveSkipSegmentsForItem(state.skipSegments, item);
+      const keysToClear = new Set<string>([skipKey]);
+      if (item?.Id) {
+        keysToClear.add(`item_${item.Id}`);
       }
+      if (matched) {
+        for (const k of matched.allMatchedKeys) {
+          keysToClear.add(k);
+        }
+      }
+      keysToClear.forEach((k) => clearSkipSegment(k, field));
       if (field === 'outroStart') {
         outroToastShownRef.current = false;
         outroDismissedRef.current = false;
@@ -408,7 +464,7 @@ export function useSkipSegmentsController({
       }
       showSkipNotice(field === 'introEnd' ? '已清除片头标记' : '已清除片尾标记');
     },
-    [item?.Id, skipKey, clearSkipSegment, showSkipNotice]
+    [item, skipKey, clearSkipSegment, showSkipNotice]
   );
 
   const handleSkipOutro = useCallback(() => {

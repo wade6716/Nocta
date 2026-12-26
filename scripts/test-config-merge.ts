@@ -582,6 +582,125 @@ test('M3 回归：重置画面布局、解绑弹幕、清空片头片尾后双�
   assert.equal(report.merged.mapEntryUpdatedAt?.skipSegments?.['series-1'], 5000);
 });
 
+test('片头片尾字段级 LWW 合并：双端分别标记片头与片尾时互相保留且二次同步幂等', () => {
+  const deviceA = makeConfig({
+    skipSegments: {
+      series_42: {
+        itemId: 'ep1',
+        introEnd: 92,
+        introUpdatedAt: 3000,
+        canonicalKey: 'series:title:测试剧集',
+        seriesName: '测试剧集',
+        updatedAt: 3000,
+      },
+    },
+  });
+  const deviceB = makeConfig({
+    skipSegments: {
+      series_42: {
+        itemId: 'ep2',
+        outroStart: 1410,
+        outroOffsetFromEnd: 95,
+        outroUpdatedAt: 3500,
+        canonicalKey: 'series:title:测试剧集',
+        seriesName: '测试剧集',
+        updatedAt: 3500,
+      },
+    },
+  });
+
+  const first = mergeConfigDataWithReport(deviceA, deviceB, {
+    source: 'cloud_sync',
+    now: 4000,
+  });
+  assert.equal(first.merged.skipSegments.series_42.introEnd, 92);
+  assert.equal(first.merged.skipSegments.series_42.outroStart, 1410);
+  assert.equal(first.merged.skipSegments.series_42.outroOffsetFromEnd, 95);
+
+  const second = mergeConfigDataWithReport(first.merged, first.merged, {
+    source: 'cloud_sync',
+    now: 4500,
+  });
+  assert.equal(second.localChanged, false);
+  assert.equal(second.remoteChanged, false);
+});
+
+test('片头片尾并发全清自动转为删除墓碑（无空壳残留、不触发同步乒乓）', () => {
+  // 设备 A 清除了片头（仅剩片尾），设备 B 并发清除了片尾（仅剩片头）
+  const deviceA = makeConfig({
+    skipSegments: {
+      series_42: {
+        itemId: 'ep1',
+        outroStart: 1300,
+        introUpdatedAt: 2000,
+        outroUpdatedAt: 1000,
+        updatedAt: 2000,
+      },
+    },
+  });
+  const deviceB = makeConfig({
+    skipSegments: {
+      series_42: {
+        itemId: 'ep1',
+        introEnd: 90,
+        introUpdatedAt: 1000,
+        outroUpdatedAt: 2500,
+        updatedAt: 2500,
+      },
+    },
+  });
+
+  const first = mergeConfigDataWithReport(deviceA, deviceB, {
+    source: 'cloud_sync',
+    now: 3000,
+  });
+  assert.equal('series_42' in first.merged.skipSegments, false);
+  assert.equal(first.merged.mapEntryUpdatedAt?.skipSegments?.series_42, 2500);
+
+  // 二次同步保持完全幂等
+  const second = mergeConfigDataWithReport(first.merged, first.merged, {
+    source: 'cloud_sync',
+    now: 3500,
+  });
+  assert.equal(second.localChanged, false);
+  assert.equal(second.remoteChanged, false);
+});
+
+test('修改旧版片头片尾单字段时不虚高另一未修改字段的 LWW 时间戳', () => {
+  // 模拟设备 B 持有旧版记录（无字段时间戳，updatedAt=1000），仅改片头 -> setSkipSegment 回填 outroUpdatedAt=1000
+  const deviceA = makeConfig({
+    skipSegments: {
+      series_legacy: {
+        itemId: 'ep1',
+        introEnd: 90,
+        outroStart: 1350,
+        introUpdatedAt: 1000,
+        outroUpdatedAt: 1500,
+        updatedAt: 1500,
+      },
+    },
+  });
+  const deviceB = makeConfig({
+    skipSegments: {
+      series_legacy: {
+        itemId: 'ep1',
+        introEnd: 85,
+        outroStart: 1300,
+        introUpdatedAt: 2000,
+        outroUpdatedAt: 1000,
+        updatedAt: 2000,
+      },
+    },
+  });
+
+  const merged = mergeConfigDataWithReport(deviceA, deviceB, {
+    source: 'cloud_sync',
+    now: 3000,
+  }).merged;
+  assert.equal(merged.skipSegments.series_legacy.introEnd, 85);
+  assert.equal(merged.skipSegments.series_legacy.outroStart, 1350);
+});
+
 test('M4 回归：双端同服/同弹幕节点不同 ID 合并收敛到同一规范 ID，且二次同步幂等无乒乓上传', () => {
   const deviceA = makeConfig({
     servers: [makeServer({ id: 'uuid-a', credentialsUpdatedAt: 3000 })],

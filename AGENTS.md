@@ -32,7 +32,7 @@
   - **在远程环境开发时，每次任务验证完成后直接按对应级别 `git commit` 并 `git push`（含 PR 创建/合并），无需再次询问**。
 - **🟢 轻量改动（直推 `main`，免 PR / 免子代理）**：纯文档、文案/样式微调或约 ≤ 50 行低风险单点小修（不涉及核心状态/持久化/并发），完成对应验证并自检 `git diff` 后直接提交推送。
 - **🟡 常规改动（PR + 主代理自查，子代理按需）**：普通 UI 功能、单页交互优化、非核心 Bug 修复，切特性分支提 PR（`gh pr create`），构建与测试通过并自查 diff 后 Squash 合并删分支；用户要求或存在疑点时再启用子代理审查。
-- **🔴 核心/高危改动（PR + 独立子代理 Review）**：涉及配置同步合并、认证凭据、`libmpv` FFI/缓冲/预加载/MKV 切片、macOS OSD 浮层、Rust 代理/中转/测速、CI 发版流水线或跨模块大重构时，须通过特性分支提 PR 并启用只读 Code Reviewer 子代理**重点审查 `git diff` 与关键调用点**；检出 Blocker / Major 修复并针对性复核通过后 Squash 合并删分支。
+- **🔴 核心/高危改动（PR + 独立子代理 Review）**：涉及配置同步合并、认证凭据、`libmpv` FFI/缓冲/预加载/MKV 切片、macOS 原生窗口/全屏嵌入、Rust 代理/中转/测速、CI 发版流水线或跨模块大重构时，须通过特性分支提 PR 并启用只读 Code Reviewer 子代理**重点审查 `git diff` 与关键调用点**；检出 Blocker / Major 修复并针对性复核通过后 Squash 合并删分支。
 - **Code Review 务实原则**：审查与评估 Code Review 意见须结合项目实际情况与投入产出比，**禁止吹毛求疵、小题大做或机械照搬**；对脱离实际场景、过度设计或与现有权衡相悖的不合理修复建议，可直接说明理由予以否决。
 - **小版本发布**：按需集中发版，在 `main` 上同步更新 [`package.json`](package.json)、[`src-tauri/Cargo.toml`](src-tauri/Cargo.toml)、[`src-tauri/Cargo.lock`](src-tauri/Cargo.lock) 与 [`CHANGELOG.md`](CHANGELOG.md)，运行 `pnpm build` 零错误后提交 `release: v<version>` 并推送 `main` 触发自动发版流水线。
 
@@ -83,7 +83,7 @@
   - `diagnose_stream_url` 按 `SeekPosition` 校验 `Cues` 完整度与覆盖时长；无/残缺 `Cues` 且支持中段 Range 的 MKV 深度续播（`> 3min`）或播放中跳转走按需插值二分 Cluster 切片（`parse_mkv_slice_head` 必须中和旧 `SeekHead`/`Cues` 偏移），`< 30s` 退出切片重载；已开流寻址期禁止 8s 看门狗误掐断，中段不支持 Range（200）时引导从 `00:00` 播放并保留一键复制诊断日志。
 - **进度保护、跳过片头片尾与字幕避让 ([`skipSegmentsUtils.ts`](src/player/skipSegmentsUtils.ts) / [`subtitleStyleUtils.ts`](src/player/subtitleStyleUtils.ts))**：
   - 用 `hasInitialSeekedRef` 拦截首跳前 0 秒 `onTimeUpdate`；停播/切集读现场秒数或 `lastValidTimeRef.current` 并以 `reportedStoppedSessionRef` 防覆盖；距片尾 `< 15s` 或 `> 98%` 视作完播；自动跳过片尾提前 5 秒弹出倒计时（无下一集时 `seek(total - 1)`）；`loadEpoch` 与 `isSwitchingEpisodeRef` 隔离切集旧流。
-  - 字幕自定义样式与底栏动态避让通过 `subtitleStyleUtils` 统一钳制与计算，同步打通普通窗口与 macOS 全屏 OSD 浮层。
+  - 字幕自定义样式与底栏动态避让通过 `subtitleStyleUtils` 统一钳制与计算。
 - **动态时长缓冲、纯内存预加载与缓冲态解耦 ([`useNextEpisodePreloader.ts`](src/player/hooks/useNextEpisodePreloader.ts))**：
   - `setBufferConfig` 协同下发 `demuxer-readahead-secs` 与受 `cacheMemoryCapMB` 约束的 `demuxer-max-bytes` 防 OOM；起播未出首帧或缓冲 `> 2.5s` 时暂停/取消下一集预载让出带宽。
   - 预加载用 1 MiB 内存分块，**严禁持 `RwLock` 跨越 `.await`**；文件大小用 `GET Range: bytes=0-0` 探测；302 跨域剥离鉴权头；稳定起播后调 `release_active_preload_memory`；`-13` 调 `diagnose_stream_url` 必要时降级 `start_stream_relay`。
@@ -104,10 +104,11 @@
 - **macOS 原生交通灯、嵌入、圆角裁剪、Dock 图标与焦点恢复**：
   - 禁 CSS 模拟交通灯，由 [`tauri.macos.conf.json`](src-tauri/tauri.macos.conf.json) 配置 Overlay 交通灯；[`mpv_embed_macos.m`](src-tauri/src/mpv_embed_macos.m) 在主线程以 `addChildWindow` 嵌入 mpv 窗口（选项为 `input-cursor-passthrough`，AppKit 须经 `run_on_main_thread`）。
   - 嵌入的 `g_mpv_window` 必须保持 `opaque = NO` 与 `clearColor` 背景，并通过连续圆角 `CALayer`（`kCACornerCurveContinuous` + `masksToBounds`）同步主窗口圆角半径（全屏态置 `0`），**严禁设为实色不透明黑底**导致窗口四角露黑直角；[`build.rs`](src-tauri/build.rs) 须链接 `QuartzCore` 与 `CoreGraphics`。
-  - 启动时须经 `mpv_embed::protect_app_icon` 防止 `libmpv` 覆盖 macOS Dock 图标；无边框窗口退全屏后 `tao` 会重置 `firstResponder`，须经 `nocta_configure_main_window` 与 `nocta_focus_webview` 异步恢复 `WKWebView` 焦点，`KeyF` 防 `e.repeat` 连发。
-- **macOS 原生全屏 OSD 浮层 ([`osd_overlay.rs`](src-tauri/src/osd_overlay.rs) / [`OsdOverlayPage.tsx`](src/pages/OsdOverlayPage.tsx))**：
-  - **仅 `macOS + engineType === 'mpv' + 原生全屏` 启用** `osd-overlay`（遇 `label already exists` 视为成功）；原生侧须以 `addChildWindow:ordered:NSWindowAbove` 绑定全屏主窗口、显式启用 `FullScreenAuxiliary | IgnoresCycle | Managed`（压于 `g_mpv_window` 之上且低于 `NSMainMenuWindowLevel`），并监听 `NSWorkspaceActiveSpaceDidChangeNotification` 校验 `[main isOnActiveSpace]` 与全屏稳态，**严禁以独立窗口 + `NSStatusWindowLevel` + 无条件 `orderFrontRegardless` 展示**（防 `Ctrl+←` 切换桌面时浮层泄漏至普通桌面）。
-  - 主窗口与浮层经 [`osdOverlaySync.ts`](src/player/osdOverlaySync.ts) + Revision 防环锁同步；浮层仅 `applyRemoteStoreSnapshot(..., false)` 更新内存，**严禁直接写盘、写同步元数据、触发自动同步、调引擎或 Emby API**，所有操作经 `osd:command` 回传主窗口统一持久化并打标同步时间戳。
+  - 启动时须经 `mpv_embed::protect_app_icon` 防止 `libmpv` 覆盖 macOS Dock 图标；主窗口激活与退全屏后经 `nocta_configure_main_window` 自动恢复 `WKWebView` `firstResponder` 焦点，`KeyF` 防 `e.repeat` 连发。
+- **macOS 传统无边框全屏（Legacy Fullscreen，单 WebView 架构）([`mpv_embed_macos.m`](src-tauri/src/mpv_embed_macos.m) / [`mpv_embed.rs`](src-tauri/src/mpv_embed.rs) / [`lib.rs`](src-tauri/src/lib.rs))**：
+  - macOS 全屏统一采用**同桌面无边框全屏**（不调用系统原生 Space `toggleFullScreen:`，已彻底移除 `osd-overlay` 双窗口子系统），保持主 `WKWebView` 窗口始终压于 `g_mpv_window`（`vo=gpu-next`）之上，窗口态与全屏态共用单一 [`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 与弹幕 Canvas。
+  - 进入全屏时临时切换 `NSWindowStyleMaskBorderless` 消除系统圆角与交通灯、按运行时 `NSScreen.safeAreaInsets.top`（**严禁使用 `@available`** 防 `thin-LTO` 链接缺失符号）避让刘海屏安全区，并启用 `AutoHideMenuBar | AutoHideDock`；`NSApp` 失焦切应用时必须自动恢复 `NSApplicationPresentationDefault` 让出菜单栏/Dock，退全屏还原 `styleMask`、窗口几何与 `{ x: 16, y: 18 }` 交通灯偏移并恢复 `WKWebView` `firstResponder`。
+  - 主窗口必须拦截 `toggleFullScreen:` 将左上角原生绿色全屏按钮与 `Ctrl+Cmd+F` 统一路由至传统无边框全屏，并通过 `nocta://fullscreen-changed` 事件与 `windowCommands.setWindowFullscreen` / `isWindowFullscreen` 同步前端全屏状态。
 
 ---
 
@@ -123,7 +124,7 @@
 ---
 
 ### 5. 全栈网络代理、域名收集与配置同步
-- **HTTP 作用域与 TLS ([`main.json`](src-tauri/capabilities/main.json) / [`osd-overlay.json`](src-tauri/capabilities/osd-overlay.json) / [`http.ts`](src/api/http.ts))**：
+- **HTTP 作用域与 TLS ([`main.json`](src-tauri/capabilities/main.json) / [`http.ts`](src/api/http.ts))**：
   - `http:allow-fetch` 须包含显式端口通配（`http://*:*`、`http://*:*/*`、`http://*:*/**` 及对应 `https`），避开 WHATWG URLPattern 默认端口限制；`httpClient` 默认容忍自签证书并将 `socks5://` 升为 `socks5h://`。
 - **OS 跳过代理与分层路由**：
   - 前后端对齐 `shouldBypassProxy` / `should_bypass_proxy` 严格遵循系统跳过代理列表（含 CIDR/`<local>`/通配），**严禁硬编码旁路私网/局域网地址**。
@@ -170,7 +171,7 @@
 ### 9. 模块化架构、日志治理与状态/IPC/存储护栏
 - **Tauri IPC 统一出口**：全站 Rust `#[tauri::command]` 调用统一经 [`src/bridge/tauriCommands.ts`](src/bridge/tauriCommands.ts)（按领域分组并内置 `isTauriEnv()` 守卫），严禁业务文件散落裸 `invoke(...)`。
 - **统一同步存储与浮层零写盘**：全站 `src/stores/*.ts` 统一经 [`src/utils/storageAdapter.ts`](src/utils/storageAdapter.ts) 读写（在适配器层对 `?osd=1` 浮层硬拦截一切写入/删除），[`usePlayerStore.ts`](src/stores/usePlayerStore.ts) 字典通过 `pruneRecordByTimestamp` / `pruneRecordMaxEntries` 做无墓碑容量裁剪（严禁对容量淘汰项调用 `touchConfigMapEntry`）。
-- **高频时间与播放器状态机隔离**：250ms 播放进度隔离在 [`usePlaybackTimeStore.ts`](src/stores/usePlaybackTimeStore.ts)（[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 根组件禁订 `currentTime`）；播放生命周期经 [`playbackMachine.ts`](src/player/playbackMachine.ts) 及领域 Hooks（`useStreamDiagnosticsAndRelay`、`useEpisodeNavigation`、`usePlayerKeyboardAndGestures`、`useOsdCommandRouter`）与宿主组件（`PlayerLoadingOverlay`、`PlayerPanelsHost`）编排。
+- **高频时间与播放器状态机隔离**：250ms 播放进度隔离在 [`usePlaybackTimeStore.ts`](src/stores/usePlaybackTimeStore.ts)（[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 根组件禁订 `currentTime`）；播放生命周期经 [`playbackMachine.ts`](src/player/playbackMachine.ts) 及领域 Hooks（`useStreamDiagnosticsAndRelay`、`useEpisodeNavigation`、`usePlayerKeyboardAndGestures`）与宿主组件（`PlayerLoadingOverlay`、`PlayerPanelsHost`）编排。
 - **诊断日志架构与本地隔离 (`v0.3.33`) ([`logger.rs`](src-tauri/src/logger.rs) / [`loggerService.ts`](src/services/loggerService.ts) / [`loggerUtils.ts`](src/utils/loggerUtils.ts) / [`useLoggingStore.ts`](src/stores/useLoggingStore.ts))**：
   - 日志开关与级别为**纯本机排障配置**（默认关闭，关闭态热路径仅单布尔值判定、零序列化与零 IPC 开销），**严禁纳入跨端云同步或配置导出/合并**；`?osd=1` 浮层严禁调用 `installGlobalLogCapture()`。
   - 前后端日志管线必须执行统一隐私脱敏（URL 凭据/查询参数、`Authorization`/`X-Emby-Authorization`、`Cookie`、敏感 JSON 键值），落盘文件受按日轮转、单文件体积上限与 7 天/14 文件自动清理约束，日志上报异常必须静默以防递归风暴。

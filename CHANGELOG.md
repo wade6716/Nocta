@@ -2,6 +2,13 @@
 
 本文件记录 **Nocta · 诺塔** 各正式版本与里程碑的主要功能变更，并在发版时由 [generate-release-notes.mjs](scripts/generate-release-notes.mjs) 自动同步至 GitHub Release 说明与客户端内「检查更新」弹窗。
 
+## [v0.3.36] - 2026-12-27
+
+### 🐛 问题修复
+- **修复蓝牙耳机断开重连后播放无声**：为 `libmpv` 启用 `audio-device=auto` 与 `audio-fallback-to-null=yes` 保活音频管线并实时观测 `current-ao` 状态，在系统音频路由变更（蓝牙断连/重连、插拔耳机）时自动执行防抖 `ao-reload` 重建音频输出（暂停/加载中变更则延迟至恢复播放或首帧就绪时执行，并对蓝牙 HFP → A2DP 握手滞后提供有界重试）；同步补齐 macOS 无默认输出设备恢复/3.5mm 耳机重插及 Windows 同端点 `UNPLUGGED → ACTIVE` 重连事件监听，彻底解决蓝牙重连后视频静音的问题。
+
+---
+
 ## [v0.3.35] - 2026-12-26
 
 ### ✨ 架构升级与体验优化

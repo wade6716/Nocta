@@ -249,7 +249,9 @@ pub fn init_audio_output_monitor(app: &AppHandle) {
 
 #[cfg(target_os = "windows")]
 mod windows_audio {
-    use super::{should_pause_on_audio_route_change, AudioOutputChangedPayload, AUDIO_OUTPUT_CHANGED_EVENT};
+    use super::{
+        classify_windows_audio_transition, AudioOutputChangedPayload, AUDIO_OUTPUT_CHANGED_EVENT,
+    };
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::Duration;
     use tauri::{AppHandle, Emitter};
@@ -403,6 +405,12 @@ mod windows_audio {
                                     && *state != DEVICE_STATE_ACTIVE.0
                         );
                         let mut saw_default_change = matches!(first, RawAudioEvent::DefaultChanged);
+                        let mut reconnected_ids: Vec<String> = Vec::new();
+                        if let RawAudioEvent::StateChanged(id, state) = &first {
+                            if *state == DEVICE_STATE_ACTIVE.0 {
+                                reconnected_ids.push(id.clone());
+                            }
+                        }
 
                         loop {
                             match rx.recv_timeout(DEBOUNCE_WINDOW) {
@@ -414,6 +422,8 @@ mod windows_audio {
                                         && state != DEVICE_STATE_ACTIVE.0
                                     {
                                         disconnected_last = true;
+                                    } else if state == DEVICE_STATE_ACTIVE.0 {
+                                        reconnected_ids.push(id);
                                     }
                                 }
                                 Err(RecvTimeoutError::Timeout) => break,
@@ -421,18 +431,18 @@ mod windows_audio {
                             }
                         }
 
-                        if !saw_default_change && !disconnected_last {
+                        let (curr_id, curr_name) = query_default_render_device(&enumerator);
+                        let current_reconnected = curr_id
+                            .as_deref()
+                            .map(|cid| reconnected_ids.iter().any(|rid| rid == cid))
+                            .unwrap_or(false);
+
+                        if !saw_default_change && !disconnected_last && !current_reconnected {
                             continue;
                         }
 
-                        let (curr_id, curr_name) = query_default_render_device(&enumerator);
                         let prev_id = last_id.clone();
                         let prev_name = last_name.clone();
-
-                        // 同一设备未变更且未断连时忽略
-                        if curr_id == prev_id && !disconnected_last {
-                            continue;
-                        }
 
                         let prev_removed = disconnected_last
                             || prev_id
@@ -440,21 +450,21 @@ mod windows_audio {
                                 .map(|id| !is_device_still_active(&enumerator, id))
                                 .unwrap_or(false);
 
-                        let should_pause = should_pause_on_audio_route_change(
+                        let Some((reason, should_pause)) = classify_windows_audio_transition(
+                            prev_id.as_deref(),
+                            curr_id.as_deref(),
                             prev_removed,
-                            false,
+                            current_reconnected,
                             prev_name.as_deref(),
                             curr_name.as_deref(),
-                        );
+                        ) else {
+                            last_id = curr_id;
+                            last_name = curr_name;
+                            continue;
+                        };
 
                         last_id = curr_id;
                         last_name = curr_name.clone();
-
-                        let reason = if prev_removed {
-                            "device_disconnected"
-                        } else {
-                            "default_device_changed"
-                        };
 
                         let _ = app.emit(
                             AUDIO_OUTPUT_CHANGED_EVENT,
@@ -478,6 +488,37 @@ mod windows_audio {
                 CoUninitialize();
             });
     }
+}
+
+/// 对 Windows 音频输出端点状态转换进行归类：
+/// - 支持默认设备变更、原设备断开，以及同一默认蓝牙端点重新上线（`UNPLUGGED -> ACTIVE` 无 `DefaultChanged`）时触发音频重载通知；
+/// - 非默认无关设备的上下线抖动直接忽略（返回 `None`）。
+#[allow(dead_code)]
+fn classify_windows_audio_transition(
+    prev_id: Option<&str>,
+    curr_id: Option<&str>,
+    prev_removed: bool,
+    current_reconnected: bool,
+    prev_name: Option<&str>,
+    curr_name: Option<&str>,
+) -> Option<(&'static str, bool)> {
+    if curr_id == prev_id && !prev_removed && !current_reconnected {
+        return None;
+    }
+
+    if curr_id == prev_id && current_reconnected && !prev_removed {
+        return Some(("device_reconnected", false));
+    }
+
+    let should_pause = should_pause_on_audio_route_change(prev_removed, false, prev_name, curr_name);
+    let reason = if prev_removed {
+        "device_disconnected"
+    } else if current_reconnected {
+        "device_reconnected"
+    } else {
+        "default_device_changed"
+    };
+    Some((reason, should_pause))
 }
 
 #[derive(Debug, Clone)]
@@ -708,6 +749,48 @@ mod tests {
         assert_eq!(
             merged.current_device_name.as_deref(),
             Some("MacBook Pro Speakers")
+        );
+    }
+
+    #[test]
+    fn test_windows_audio_transition_emits_reconnect_without_pausing() {
+        // 同一蓝牙端点从断开恢复 ACTIVE（未伴随 DefaultChanged）：应发 device_reconnected 且不暂停，供 libmpv 触发 ao-reload
+        assert_eq!(
+            classify_windows_audio_transition(
+                Some("bt-1"),
+                Some("bt-1"),
+                false,
+                true,
+                Some("AirPods Pro"),
+                Some("AirPods Pro"),
+            ),
+            Some(("device_reconnected", false))
+        );
+
+        // 从无输出设备（None）重连回蓝牙耳机：应发 device_reconnected 且不暂停
+        assert_eq!(
+            classify_windows_audio_transition(
+                None,
+                Some("bt-1"),
+                false,
+                true,
+                None,
+                Some("AirPods Pro"),
+            ),
+            Some(("device_reconnected", false))
+        );
+
+        // 非当前默认设备的无关变更（curr_id == prev_id 且未断开未重连）：静默忽略
+        assert_eq!(
+            classify_windows_audio_transition(
+                Some("spk-1"),
+                Some("spk-1"),
+                false,
+                false,
+                Some("Speakers"),
+                Some("Speakers"),
+            ),
+            None
         );
     }
 }

@@ -1787,6 +1787,9 @@ export const PlayerPage: React.FC = () => {
     onTogglePlay: () => handleTogglePlay(true),
     onNextEpisode: nextEpisode ? () => switchToEpisode(nextEpisode) : undefined,
     onPrevEpisode: prevEpisode ? () => switchToEpisode(prevEpisode) : undefined,
+    onAudioOutputChanged: (payload) => {
+      void engineRef.current?.reloadAudioOutput?.(payload.reason);
+    },
     showMiniHud,
   });
 

@@ -32,6 +32,8 @@ export interface UseMediaSessionControllerOptions {
   onTogglePlay: () => void;
   onNextEpisode?: () => void;
   onPrevEpisode?: () => void;
+  /** 系统音频输出设备变更（蓝牙断连/重连、插拔耳机）回调，用于驱动底层播放器重载音频输出设备 */
+  onAudioOutputChanged?: (payload: AudioOutputChangedPayload) => void;
   showMiniHud: (hud: Omit<MiniHudState, 'id'>, durationMs?: number) => void;
 }
 
@@ -57,6 +59,7 @@ export function useMediaSessionController({
   onTogglePlay,
   onNextEpisode,
   onPrevEpisode,
+  onAudioOutputChanged,
   showMiniHud,
 }: UseMediaSessionControllerOptions) {
   const pausedRef = useRef(paused);
@@ -69,6 +72,7 @@ export function useMediaSessionController({
   const onToggleRef = useRef(onTogglePlay);
   const onNextRef = useRef(onNextEpisode);
   const onPrevRef = useRef(onPrevEpisode);
+  const onAudioOutputChangedRef = useRef(onAudioOutputChanged);
   const showMiniHudRef = useRef(showMiniHud);
 
   pausedRef.current = paused;
@@ -81,6 +85,7 @@ export function useMediaSessionController({
   onToggleRef.current = onTogglePlay;
   onNextRef.current = onNextEpisode;
   onPrevRef.current = onPrevEpisode;
+  onAudioOutputChangedRef.current = onAudioOutputChanged;
   showMiniHudRef.current = showMiniHud;
 
   // 1. 同步当前播放元数据到系统媒体中心与 navigator.mediaSession
@@ -219,14 +224,20 @@ export function useMediaSessionController({
       unlisteners.push(
         listen<AudioOutputChangedPayload>('media://audio-output-changed', (event) => {
           const payload = event.payload;
-          if (!payload?.shouldPause || !pauseOnDisconnectRef.current) return;
+          if (!payload) return;
 
-          const subLabel =
-            payload.previousDeviceName && payload.currentDeviceName
-              ? `${payload.previousDeviceName} → ${payload.currentDeviceName}`
-              : payload.previousDeviceName || '音频输出设备已断开或切换至外放';
+          if (payload.shouldPause && pauseOnDisconnectRef.current) {
+            const subLabel =
+              payload.previousDeviceName && payload.currentDeviceName
+                ? `${payload.previousDeviceName} → ${payload.currentDeviceName}`
+                : payload.previousDeviceName || '音频输出设备已断开或切换至外放';
 
-          handleAutoPause('检测到耳机断开，已自动暂停', subLabel);
+            handleAutoPause('检测到耳机断开，已自动暂停', subLabel);
+          }
+
+          // 无论是否自动暂停、无论断开还是重连，都通知播放器标记或执行音频输出重载，
+          // 彻底解决蓝牙断连后再重连时 libmpv 音频管线停留在旧句柄/null AO 导致无声的问题。
+          onAudioOutputChangedRef.current?.(payload);
         })
       );
     }

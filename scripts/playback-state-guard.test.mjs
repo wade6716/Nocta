@@ -6,6 +6,7 @@ import {
   computeStreamPosSpeed,
   createInitialDeltaSeekState,
   createSeekTimePosGuard,
+  decideAudioRouteReloadAction,
   decideMidSeekRecoveryAction,
   decideStallRecoveryAction,
   evaluateSeekTimePosGuard,
@@ -15,8 +16,107 @@ import {
   shouldDanmakuRun,
   shouldExitInitialLoading,
   shouldProactivelySliceOnSeek,
+  shouldReloadAudioOnResume,
   shouldUseKeyframeSeek,
 } from '../src/player/playbackStateGuard.ts';
+
+test('decideAudioRouteReloadAction defers reload while paused/loading and reloads immediately while playing', () => {
+  assert.equal(
+    decideAudioRouteReloadAction({
+      isInitialized: false,
+      isDestroyed: false,
+      paused: false,
+      isLoading: false,
+      awaitingFileLoaded: false,
+    }),
+    'ignore'
+  );
+  assert.equal(
+    decideAudioRouteReloadAction({
+      isInitialized: true,
+      isDestroyed: false,
+      paused: true,
+      isLoading: false,
+      awaitingFileLoaded: false,
+    }),
+    'defer_until_resume'
+  );
+  assert.equal(
+    decideAudioRouteReloadAction({
+      isInitialized: true,
+      isDestroyed: false,
+      paused: false,
+      isLoading: true,
+      awaitingFileLoaded: false,
+    }),
+    'defer_until_resume'
+  );
+  assert.equal(
+    decideAudioRouteReloadAction({
+      isInitialized: true,
+      isDestroyed: false,
+      paused: false,
+      isLoading: false,
+      awaitingFileLoaded: false,
+    }),
+    'reload_now'
+  );
+});
+
+test('shouldReloadAudioOnResume triggers ao-reload after paused route change or null AO fallback', () => {
+  // 暂停期间蓝牙断开再重连 -> 恢复播放必须触发 ao-reload
+  assert.equal(
+    shouldReloadAudioOnResume({
+      pendingAudioReload: true,
+      hasAudioTrack: true,
+      hasFirstFrame: true,
+      currentAo: 'coreaudio',
+    }),
+    true
+  );
+
+  // 未标记路由变更，但 current-ao 已跌落至 null/空 -> 恢复播放自动自愈
+  assert.equal(
+    shouldReloadAudioOnResume({
+      pendingAudioReload: false,
+      hasAudioTrack: true,
+      hasFirstFrame: true,
+      currentAo: 'null',
+    }),
+    true
+  );
+  assert.equal(
+    shouldReloadAudioOnResume({
+      pendingAudioReload: false,
+      hasAudioTrack: true,
+      hasFirstFrame: true,
+      currentAo: '',
+    }),
+    true
+  );
+
+  // 正常暂停/恢复且 AO 活跃 -> 不做多余重载
+  assert.equal(
+    shouldReloadAudioOnResume({
+      pendingAudioReload: false,
+      hasAudioTrack: true,
+      hasFirstFrame: true,
+      currentAo: 'coreaudio',
+    }),
+    false
+  );
+
+  // 无音轨或首帧未就绪时，不误判空 current-ao
+  assert.equal(
+    shouldReloadAudioOnResume({
+      pendingAudioReload: false,
+      hasAudioTrack: false,
+      hasFirstFrame: true,
+      currentAo: '',
+    }),
+    false
+  );
+});
 
 test('shouldDanmakuRun freezes danmaku during loading, buffering, unready first frame, pause, or error', () => {
   assert.equal(

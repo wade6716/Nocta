@@ -617,3 +617,49 @@ export function evaluateSeekTimePosGuard(
 
   return { accept: false, nextGuard: guard };
 }
+
+export type AudioRouteReloadAction = 'defer_until_resume' | 'reload_now' | 'ignore';
+
+/**
+ * 决策系统音频路由变化（蓝牙断开/重连、插拔耳机、HFP/A2DP 切换）后 `libmpv` 的 AO 重载策略：
+ * - 未初始化或已销毁时忽略；
+ * - 当前处于暂停态、加载中或等待 `file-loaded` 时延迟到恢复播放（`play()`）时再执行 `ao-reload`，
+ *   避免在蓝牙尚未完成 A2DP 握手或暂停挂起期重载后再次进入无声状态；
+ * - 当前正在播放时立即执行防抖后的 `ao-reload`，无缝切换到新默认输出设备。
+ */
+export function decideAudioRouteReloadAction(params: {
+  isInitialized: boolean;
+  isDestroyed: boolean;
+  paused: boolean;
+  isLoading: boolean;
+  awaitingFileLoaded: boolean;
+}): AudioRouteReloadAction {
+  if (!params.isInitialized || params.isDestroyed) {
+    return 'ignore';
+  }
+  if (params.paused || params.isLoading || params.awaitingFileLoaded) {
+    return 'defer_until_resume';
+  }
+  return 'reload_now';
+}
+
+/**
+ * 决策在 `play()` 恢复播放时是否需要执行 `ao-reload` 重建音频输出管线：
+ * - 暂停期间曾发生过音频路由切换（`pendingAudioReload`）→ 必须重载；
+ * - 或当前已有音轨且首帧已就绪，但 `current-ao` 掉回空/`null`（蓝牙断开期间跌落至 null AO）→ 必须重载。
+ */
+export function shouldReloadAudioOnResume(params: {
+  pendingAudioReload: boolean;
+  hasAudioTrack: boolean;
+  hasFirstFrame: boolean;
+  currentAo: string | null;
+}): boolean {
+  if (params.pendingAudioReload) {
+    return true;
+  }
+  if (!params.hasAudioTrack || !params.hasFirstFrame || params.currentAo === null) {
+    return false;
+  }
+  const normalized = params.currentAo.trim().toLowerCase();
+  return normalized === '' || normalized === 'null';
+}

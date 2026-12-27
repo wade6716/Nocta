@@ -196,4 +196,6 @@ export interface IPlayerEngine {
   frameStep?(direction: 'forward' | 'backward'): Promise<void>;
   setAbLoop?(point: 'a' | 'b' | 'clear', seconds?: number): Promise<void>;
   takeScreenshot?(directory: string, mode?: 'subtitles' | 'video'): Promise<void>;
+  /** 系统音频输出设备变更（蓝牙断连/重连、插拔耳机）后重载底层音频输出管线，防止恢复播放无声 */
+  reloadAudioOutput?(reason?: string): Promise<void>;
 }

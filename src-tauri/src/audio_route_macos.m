@@ -208,6 +208,14 @@ static void nocta_handle_device_output_property_change(AudioDeviceID deviceId) {
             [prevName UTF8String],
             [newName UTF8String]
         );
+    } else if (!prevWasHeadphone && g_last_was_headphone) {
+        // 3.5mm/USB 耳机重新插入（外放 → 耳机）：不触发暂停，仅通知播放器重新绑定音频输出设备
+        nocta_on_macos_audio_output_changed(
+            false,
+            false,
+            [prevName UTF8String],
+            [newName UTF8String]
+        );
     }
 }
 
@@ -312,7 +320,7 @@ static void nocta_handle_default_device_changed(void) {
     g_last_was_headphone = nocta_is_headphone_device(newId, newSource, newName);
     g_last_device_name = newName;
 
-    if (prevId != kAudioObjectUnknown) {
+    if (prevId != kAudioObjectUnknown || newId != kAudioObjectUnknown) {
         nocta_on_macos_audio_output_changed(
             prevRemoved,
             prevWasHeadphone,

@@ -1,31 +1,31 @@
 {
-  "version": "0.3.35",
-  "notes": "### ✨ 架构升级与体验优化\n- **macOS 传统无边框全屏（Legacy Borderless Fullscreen）**：全面切换为同桌面无边框全屏单 WebView 架构，在 **100% 保留 `libmpv` `vo=gpu-next`（`libplacebo` + `macvk` 杜比视界 / HDR 满血画质）** 的同时彻底移除独立的 `osd-overlay` 第三窗口与双端同步子系统；窗口态与全屏态共用同一套 `PlayerOsd`、抽屉面板与弹幕 Canvas，全屏进出零黑屏、零弹幕断流，并原生支持刘海屏安全区纯黑衬底、绿色交通灯与 `Ctrl+Cmd+F` 菜单拦截、`Cmd+Tab` 自动让出菜单栏/Dock、外接显示器热拔出窗口边界恢复以及顶栏一键退出全屏。\n- **全屏顶部控制栏恢复**：全屏模式下鼠标活动时恢复完整顶部栏（视频标题、返回与主页按钮、时钟、弹幕计数），静止 3.5 秒后随底部栏与鼠标指针一同自动隐藏。\n\n### 🐛 问题修复\n- **修复弹幕时间轴自动校准误判**：不再仅凭“弹幕源与视频总时长差”盲目生成单方向一键偏移（避免弹幕偏短或片尾/剪辑差异导致误平移）；仅在存在服务端 v2.1 波峰互相关或 Emby 片头章节 + 紧密聚集 OP 起始弹幕锚点时提供一键校准，并在弹幕「校准」面板新增 `-30s / -15s / +15s / +30s` 双向大步进微调。\n- **修复片头片尾标记再次播放或跨端同步后丢失**：为片头片尾标记补充规范媒体兜底键（跨 Emby 服务器、同服多库、`.strm` 重建库及首屏缺失 `SeriesId` 均可自动恢复），在播放页 `getItemDetail` 返回后自动回填条目元数据；将多端配置同步升级为片头/片尾**字段级 LWW 合并**（并发全清自动转删除墓碑防空壳乒乓，旧版单字段修改保留另一字段原时间戳）、同步即时落盘开关状态并纳入高优先级快速同步队列。\n- **修复亮色模式局部文字与背景对比度不足**：修复播放页弹幕提示横幅、续播/切线提示条、`(i)` 说明气泡及弹幕校准面板中白字贴白底或浅色文字难以辨认的问题，并在全局与播放页亮色 CSS 桥接中系统补齐半透明白字与状态色映射。\n- **修复 Windows 鼠标指针不自动隐藏与观看返回报错**：为播放页增加 `.nocta-cursor-hidden` 强制指针隐藏并过滤 WebView2 零位移合成 `mousemove` 事件；修复详情页 React Hooks 顺序错误导致的观影返回崩溃。",
-  "pub_date": "2026-12-27T03:16:04.048Z",
+  "version": "0.3.36",
+  "notes": "### 🐛 问题修复\n- **修复蓝牙耳机断开重连后播放无声**：为 `libmpv` 启用 `audio-device=auto` 与 `audio-fallback-to-null=yes` 保活音频管线并实时观测 `current-ao` 状态，在系统音频路由变更（蓝牙断连/重连、插拔耳机）时自动执行防抖 `ao-reload` 重建音频输出（暂停/加载中变更则延迟至恢复播放或首帧就绪时执行，并对蓝牙 HFP → A2DP 握手滞后提供有界重试）；同步补齐 macOS 无默认输出设备恢复/3.5mm 耳机重插及 Windows 同端点 `UNPLUGGED → ACTIVE` 重连事件监听，彻底解决蓝牙重连后视频静音的问题。",
+  "pub_date": "2026-12-27T03:24:02.062Z",
   "platforms": {
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVpXSXFwRlQ3azVPNWc0clJ6dmhaOTFRcG01WkJxUG9qL3lKTWdRS3YwUzFBVnJ5MkJOM3F3eUVidDlma3RkbzhuOXV4ZURrWTVTRlFoeXl0VVZpUUFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkzOTY3CWZpbGU6Tm9jdGFfMC4zLjM1X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMy4zNQovb3N5L3E1THBYaTVqYTlUbkcvVEVXajREWUhxN0RSa3YvQzhIaXU1ZFRDeHFWVVBvem1NNnArUVJYMXJOLzl3UXRSenl0dEJJUzNEd2hBc0RZWnRDUT09Cg==",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.35/Nocta_0.3.35_linux_amd64.deb"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVVYak5IY3E1cFV4dTQ5RUc5UHdjWjZ1R3ZzZks5VDB5RDFFb0xTNnUrYWZBM1FDVVhoTnNaRTZmZ05tZWRnZC9laE5mVmNhaUtsRlhzU2RxRkNML3djPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQxNzIzCWZpbGU6Tm9jdGFfMC4zLjM2X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMy4zNgpPaHF3SnpoVDVrc3E5Y3E4bW0ycC9CWndsSHM4MlVwY3R1RzBGVmw2bjBHbnBzNS9pWmRBWFJCb2duZ1JHdFNvRDJYSzRvYW1odlFKTVlnYkwzUCtEQT09Cg==",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.36/Nocta_0.3.36_linux_amd64.deb"
     },
     "linux-x86_64-deb": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVpXSXFwRlQ3azVPNWc0clJ6dmhaOTFRcG01WkJxUG9qL3lKTWdRS3YwUzFBVnJ5MkJOM3F3eUVidDlma3RkbzhuOXV4ZURrWTVTRlFoeXl0VVZpUUFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkzOTY3CWZpbGU6Tm9jdGFfMC4zLjM1X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMy4zNQovb3N5L3E1THBYaTVqYTlUbkcvVEVXajREWUhxN0RSa3YvQzhIaXU1ZFRDeHFWVVBvem1NNnArUVJYMXJOLzl3UXRSenl0dEJJUzNEd2hBc0RZWnRDUT09Cg==",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.35/Nocta_0.3.35_linux_amd64.deb"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVVYak5IY3E1cFV4dTQ5RUc5UHdjWjZ1R3ZzZks5VDB5RDFFb0xTNnUrYWZBM1FDVVhoTnNaRTZmZ05tZWRnZC9laE5mVmNhaUtsRlhzU2RxRkNML3djPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQxNzIzCWZpbGU6Tm9jdGFfMC4zLjM2X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMy4zNgpPaHF3SnpoVDVrc3E5Y3E4bW0ycC9CWndsSHM4MlVwY3R1RzBGVmw2bjBHbnBzNS9pWmRBWFJCb2duZ1JHdFNvRDJYSzRvYW1odlFKTVlnYkwzUCtEQT09Cg==",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.36/Nocta_0.3.36_linux_amd64.deb"
     },
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVWZVUmJlU09IeTc3WVArc0hoaTc4VjR6ZFc5QXJiTXJydE9VRGlwTVoxdDEwbEp3aC9tYUJvcFBnd1J0aVBuL2FRZitUVjVmdWlydnlPeGw4ajhRQ1E4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjk0MDYzCWZpbGU6Tm9jdGFfMC4zLjM1X21hY29zX2FhcmNoNjQuYXBwLnRhci5negl2ZXJzaW9uOjAuMy4zNQo2ZjV4QlQzOEhiTmM3UHVqc29mVkhBSHA3b1c4OVgyaFZUd0VyVE1aMzdnSDhtN2tuMWE4MFhselJuMnl5TTJsUU00NlBVQlJDRlluOTROM3JlMTdDUT09Cg==",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.35/Nocta_0.3.35_macos_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVWY0NGtBZWV6ZlhCa3lxQUpOa3Z4VFVOOGdBdDEwaGNjVTFFOUl4bDRQRjg0d3AwWktXelFIM05lSHJjQzlubTNlcmJYbERLdVFNcUVVVW1wSUZMM0EwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQxODIyCWZpbGU6Tm9jdGFfMC4zLjM2X21hY29zX2FhcmNoNjQuYXBwLnRhci5negl2ZXJzaW9uOjAuMy4zNgpOZk4xTTEyWXhlWXNBZjYrMDBCeHk0QzdmRC92RVlSdUxqQkFkRXYvSWZKYkxUL3gvRldIcmViV3BhNUJMYndUWHlKQ1ZMb2g0bkNaY01GbkVlL25DQT09Cg==",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.36/Nocta_0.3.36_macos_aarch64.app.tar.gz"
     },
     "darwin-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVWUra29ERCtLTW0rRlEvalZ3Uk9TZWZqNHpiN1grRy9KbkxhK3pBSjVrRGlhRHlEanpoNDJMUlUydHNwWWcwVHRZODVyckdkVkN3eEx5U3c1Y3pyc3cwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQxMzQ1CWZpbGU6Tm9jdGFfMC4zLjM1X21hY29zX3g2NC5hcHAudGFyLmd6CXZlcnNpb246MC4zLjM1CjdvYkdwVkF2WnFJbDM4dW5NcWtGYUNOWkZveXBpTGwwY1BTQ3Y3UC9FMmYzRmRBbC9YYjhKTkJkZHVLdVIxWE4rWlVqQlFsT1BxWmRYakRNQlRqYUNRPT0K",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.35/Nocta_0.3.35_macos_x64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVWN5Y3BOdDRtbTNUTzMyazRHdFZscmpTUkorM2lxeHBaSFNLOTkzQnFwQkc5eGhNOFVPT2ovcXF3dTlQME9wdkZXd1VpWFNDYnZLLzRMUlJxTFNqTndVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQxODAxCWZpbGU6Tm9jdGFfMC4zLjM2X21hY29zX3g2NC5hcHAudGFyLmd6CXZlcnNpb246MC4zLjM2Cm9ZQU1IbXJtd1dnNDFSd0FzNExHWGVQeUJ0VWN1SkRpZXZxVVNwQXI0MnJZbUNHVXR4WEFnbjk0MW1xcElXRm5TZGxaajJGU1NGYlRxcVhYbWllakJBPT0K",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.36/Nocta_0.3.36_macos_x64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVI1L2pZMVZhL3FFUlRQc1BDeEVydlVNeDZqM2lnYWQ3MnV4OWNVMm15V21la29OTlNlNW1tS3A2ZWp4Z3gxZlNJYzNLVW5TenRYcDNQUEhrV3VwV1FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkzOTYzCWZpbGU6Tm9jdGFfMC4zLjM1X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMzUKdDl2cnBCTTZQZWRNUUNqcmhZOVZ1Q05yMlVGQlZoZ3RYcm1TMnQ1YWJlb1ZEZGJ4dzE5Z3duTC9ESjF2L010Q3RjcWJKR1FiMVJXaldXRWFXNEM1Q3c9PQo=",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.35/Nocta_0.3.35_windows_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVNGc3RRLzFkMWxUdHFZdWZ1ckZxLzd6bFZLNEVscmRHYU1qMHJXZzE2L1BYZ2FGNkVuRWtNS2pEMEU5UkFEdXh1TFVicU5qZno1VS9idm1McjR5MFFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQxNjg0CWZpbGU6Tm9jdGFfMC4zLjM2X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMzYKWkx1cHpGRDB0N2dPNlNGdW1qU2Y5RFNhWGFVVDUzR1c5KzZZV1F1b1ZpRjAwRXNPMHRKVkp1OTVSUnNOSktxcjczUzdKQTQwZTlpWEhIY2ZqMDBGRHc9PQo=",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.36/Nocta_0.3.36_windows_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVI1L2pZMVZhL3FFUlRQc1BDeEVydlVNeDZqM2lnYWQ3MnV4OWNVMm15V21la29OTlNlNW1tS3A2ZWp4Z3gxZlNJYzNLVW5TenRYcDNQUEhrV3VwV1FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkzOTYzCWZpbGU6Tm9jdGFfMC4zLjM1X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMzUKdDl2cnBCTTZQZWRNUUNqcmhZOVZ1Q05yMlVGQlZoZ3RYcm1TMnQ1YWJlb1ZEZGJ4dzE5Z3duTC9ESjF2L010Q3RjcWJKR1FiMVJXaldXRWFXNEM1Q3c9PQo=",
-      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.35/Nocta_0.3.35_windows_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQVU1VFpoVS9CVVNGc3RRLzFkMWxUdHFZdWZ1ckZxLzd6bFZLNEVscmRHYU1qMHJXZzE2L1BYZ2FGNkVuRWtNS2pEMEU5UkFEdXh1TFVicU5qZno1VS9idm1McjR5MFFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQxNjg0CWZpbGU6Tm9jdGFfMC4zLjM2X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMzYKWkx1cHpGRDB0N2dPNlNGdW1qU2Y5RFNhWGFVVDUzR1c5KzZZV1F1b1ZpRjAwRXNPMHRKVkp1OTVSUnNOSktxcjczUzdKQTQwZTlpWEhIY2ZqMDBGRHc9PQo=",
+      "url": "https://github.com/wade6716/Nocta/releases/download/v0.3.36/Nocta_0.3.36_windows_x64-setup.exe"
     }
   }
 }

@@ -21,6 +21,12 @@ import {
   mergeMediaSources,
 } from '../playbackSessionService';
 import { shouldTriggerAutoNext } from '../skipSegmentsUtils';
+import {
+  findCurrentEpisodeIndex,
+  findNextSeason,
+  pickMatchingSeason,
+  resolveAdjacentEpisodes,
+} from '../episodeNavigationUtils';
 import type { IPlayerEngine } from '../types';
 import type { ConsumedPreloadResult } from './useNextEpisodePreloader';
 import type { MiniHudState } from '../../components/player/MiniActionHud';
@@ -156,43 +162,58 @@ export function useEpisodeNavigation(
 
   const [seasons, setSeasons] = useState<EmbyItem[]>([]);
   const [selectedSeasonId, setSelectedSeasonId] = useState<string | null>(null);
-  const [episodes, setEpisodes] = useState<EmbyItem[]>([]);
+  const [playbackSeasonId, setPlaybackSeasonId] = useState<string | null>(null);
+  const [playbackEpisodes, setPlaybackEpisodes] = useState<EmbyItem[]>([]);
+  const [drawerEpisodes, setDrawerEpisodes] = useState<EmbyItem[]>([]);
+  const [nextSeasonFirstEpisode, setNextSeasonFirstEpisode] = useState<EmbyItem | null>(null);
   const [episodesLoading, setEpisodesLoading] = useState(false);
   const [cancelAutoNext, setCancelAutoNext] = useState(false);
   cancelAutoNextRef.current = cancelAutoNext;
   const [autoNextCountdown, setAutoNextCountdown] = useState<number | null>(null);
 
-  // 拉取剧集季与分集列表
+  // 拉取剧集季与分集列表（支持无季目录剧集、缺失 SeasonId、跨季衔接与抽屉切季隔离）
+  const seasonReqIdRef = useRef(0);
   useEffect(() => {
+    seasonReqIdRef.current += 1;
+    setNextSeasonFirstEpisode(null);
     if (!item || !currentServer) {
       setSeasons([]);
-      setEpisodes([]);
+      setSelectedSeasonId(null);
+      setPlaybackSeasonId(null);
+      setPlaybackEpisodes([]);
+      setDrawerEpisodes([]);
       return;
     }
     const targetSeriesId = item.Type === 'Series' ? item.Id : item.SeriesId;
     if (!targetSeriesId) {
       setSeasons([]);
-      setEpisodes([]);
+      setSelectedSeasonId(null);
+      setPlaybackSeasonId(null);
+      setPlaybackEpisodes([]);
+      setDrawerEpisodes([]);
       return;
     }
 
     let cancelled = false;
     (async () => {
       try {
+        setEpisodesLoading(true);
         const seasonsRes = await getSeriesSeasons(
           currentServer.url,
           currentServer.userId,
           targetSeriesId,
           currentServer.accessToken
-        );
+        ).catch(() => ({ Items: [] as EmbyItem[] }));
         if (cancelled) return;
         const seasonList = seasonsRes.Items || [];
         setSeasons(seasonList);
 
-        const matchSeason = seasonList.find((s) => s.Id === item.SeasonId) || seasonList[0];
+        let matchSeason = pickMatchingSeason(seasonList, item);
+        let loadedEpisodes: EmbyItem[] = [];
+
         if (matchSeason) {
           setSelectedSeasonId(matchSeason.Id);
-          setEpisodesLoading(true);
+          setPlaybackSeasonId(matchSeason.Id);
           const epRes = await getSeriesEpisodes(
             currentServer.url,
             currentServer.userId,
@@ -200,9 +221,72 @@ export function useEpisodeNavigation(
             matchSeason.Id,
             currentServer.accessToken
           );
-          if (!cancelled) {
-            setEpisodes(epRes.Items || []);
-            setEpisodesLoading(false);
+          if (cancelled) return;
+          loadedEpisodes = epRes.Items || [];
+        }
+
+        // 若无季列表，或预选季未命中当前集（例如首屏缺 SeasonId/第 0 季在前），兜底拉取全剧分集定位
+        if (loadedEpisodes.length === 0 || findCurrentEpisodeIndex(loadedEpisodes, item) < 0) {
+          const allEpRes = await getSeriesEpisodes(
+            currentServer.url,
+            currentServer.userId,
+            targetSeriesId,
+            undefined,
+            currentServer.accessToken
+          ).catch(() => ({ Items: [] as EmbyItem[] }));
+          if (cancelled) return;
+          const allEpisodes = allEpRes.Items || [];
+          const matchedIdx = findCurrentEpisodeIndex(allEpisodes, item);
+          if (matchedIdx >= 0) {
+            const matchedEp = allEpisodes[matchedIdx];
+            const resolvedSeason =
+              (matchedEp.SeasonId && seasonList.find((s) => s.Id === matchedEp.SeasonId)) ||
+              (typeof matchedEp.ParentIndexNumber === 'number'
+                ? seasonList.find((s) => s.IndexNumber === matchedEp.ParentIndexNumber)
+                : null) ||
+              matchSeason;
+            matchSeason = resolvedSeason || null;
+            if (matchSeason) {
+              setSelectedSeasonId(matchSeason.Id);
+              setPlaybackSeasonId(matchSeason.Id);
+              const sameSeasonEps = allEpisodes.filter(
+                (ep) =>
+                  ep.SeasonId === matchSeason!.Id ||
+                  (typeof matchSeason!.IndexNumber === 'number' &&
+                    ep.ParentIndexNumber === matchSeason!.IndexNumber)
+              );
+              loadedEpisodes = sameSeasonEps.length > 0 ? sameSeasonEps : allEpisodes;
+            } else {
+              loadedEpisodes = allEpisodes;
+            }
+          } else if (loadedEpisodes.length === 0 && allEpisodes.length > 0) {
+            loadedEpisodes = allEpisodes;
+          }
+        }
+
+        if (cancelled) return;
+        setPlaybackEpisodes(loadedEpisodes);
+        setDrawerEpisodes(loadedEpisodes);
+        setEpisodesLoading(false);
+
+        // 若当前已是本季最后一集，预探测下一正片季第 1 集以支持跨季连播与下一集按钮
+        const { currentEpisodeIndex, nextEpisode: inSeasonNext } = resolveAdjacentEpisodes(
+          loadedEpisodes,
+          item
+        );
+        if (currentEpisodeIndex >= 0 && !inSeasonNext && seasonList.length > 1) {
+          const nextSeason = findNextSeason(seasonList, matchSeason, item);
+          if (nextSeason) {
+            const nextSeasonRes = await getSeriesEpisodes(
+              currentServer.url,
+              currentServer.userId,
+              targetSeriesId,
+              nextSeason.Id,
+              currentServer.accessToken
+            ).catch(() => ({ Items: [] as EmbyItem[] }));
+            if (!cancelled) {
+              setNextSeasonFirstEpisode(nextSeasonRes.Items?.[0] ?? null);
+            }
           }
         }
       } catch {
@@ -213,12 +297,22 @@ export function useEpisodeNavigation(
     return () => {
       cancelled = true;
     };
-  }, [item?.Id, item?.Type, item?.SeriesId, item?.SeasonId, currentServer?.id]);
+  }, [
+    item?.Id,
+    item?.Type,
+    item?.SeriesId,
+    item?.SeasonId,
+    item?.ParentIndexNumber,
+    currentServer?.id,
+  ]);
 
-  const seasonReqIdRef = useRef(0);
   const handleSelectSeasonInDrawer = useCallback(
     async (seasonId: string) => {
       setSelectedSeasonId(seasonId);
+      if (seasonId === playbackSeasonId && playbackEpisodes.length > 0) {
+        setDrawerEpisodes(playbackEpisodes);
+        return;
+      }
       const targetSeriesId = item?.Type === 'Series' ? item.Id : item?.SeriesId;
       if (!currentServer || !targetSeriesId) return;
       const reqId = ++seasonReqIdRef.current;
@@ -232,7 +326,7 @@ export function useEpisodeNavigation(
           currentServer.accessToken
         );
         if (!isMountedRef.current || reqId !== seasonReqIdRef.current) return;
-        setEpisodes(epRes.Items || []);
+        setDrawerEpisodes(epRes.Items || []);
       } catch (e) {
         if (!isMountedRef.current || reqId !== seasonReqIdRef.current) return;
         console.warn(e);
@@ -242,56 +336,28 @@ export function useEpisodeNavigation(
         }
       }
     },
-    [currentServer, item, isMountedRef]
+    [currentServer, item, isMountedRef, playbackSeasonId, playbackEpisodes]
   );
 
   // 当同季分集加载完毕后，同步合并当前集的多版本源（兼容 Emby 已合并 MediaSources 与未合并的同集多条目）
   useEffect(() => {
-    if (!item || episodes.length === 0) return;
-    const siblingSources = collectSiblingEpisodeMediaSources(item, episodes);
+    if (!item || playbackEpisodes.length === 0) return;
+    const siblingSources = collectSiblingEpisodeMediaSources(item, playbackEpisodes);
     if (siblingSources.length > 0) {
       mergeAvailableMediaSources(siblingSources);
     }
-  }, [item?.Id, item?.IndexNumber, item?.ParentIndexNumber, episodes, mergeAvailableMediaSources]);
+  }, [
+    item?.Id,
+    item?.IndexNumber,
+    item?.ParentIndexNumber,
+    playbackEpisodes,
+    mergeAvailableMediaSources,
+  ]);
 
-  const currentEpisodeIndex = useMemo(() => {
-    if (!item || episodes.length === 0) return -1;
-    return episodes.findIndex((e) => e.Id === item.Id);
-  }, [item?.Id, episodes]);
-
-  const isSameEpisodeNumber = useCallback(
-    (ep: EmbyItem | undefined | null) => {
-      if (!item || !ep) return false;
-      if (ep.Id === item.Id) return true;
-      if (
-        item.Type === 'Episode' &&
-        typeof item.IndexNumber === 'number' &&
-        item.IndexNumber > 0 &&
-        ep.IndexNumber === item.IndexNumber &&
-        (ep.ParentIndexNumber ?? null) === (item.ParentIndexNumber ?? null)
-      ) {
-        return true;
-      }
-      return false;
-    },
-    [item?.Id, item?.Type, item?.IndexNumber, item?.ParentIndexNumber]
+  const { prevEpisode, nextEpisode } = useMemo(
+    () => resolveAdjacentEpisodes(playbackEpisodes, item, nextSeasonFirstEpisode),
+    [playbackEpisodes, item, nextSeasonFirstEpisode]
   );
-
-  const prevEpisode = useMemo(() => {
-    if (currentEpisodeIndex <= 0) return null;
-    for (let i = currentEpisodeIndex - 1; i >= 0; i--) {
-      if (!isSameEpisodeNumber(episodes[i])) return episodes[i];
-    }
-    return null;
-  }, [currentEpisodeIndex, episodes, isSameEpisodeNumber]);
-
-  const nextEpisode = useMemo(() => {
-    if (currentEpisodeIndex < 0) return null;
-    for (let i = currentEpisodeIndex + 1; i < episodes.length; i++) {
-      if (!isSameEpisodeNumber(episodes[i])) return episodes[i];
-    }
-    return null;
-  }, [currentEpisodeIndex, episodes, isSameEpisodeNumber]);
   nextEpisodeRef.current = nextEpisode;
 
   // 原地无缝切换到其它分集（带 ReqId 竞态防护、防并发双击切集锁，不销毁底层 mpv 实例）
@@ -508,7 +574,7 @@ export function useEpisodeNavigation(
 
       const targetItem =
         targetItemId !== item.Id
-          ? episodes.find((ep) => ep.Id === targetItemId) || { ...item, Id: targetItemId }
+          ? playbackEpisodes.find((ep) => ep.Id === targetItemId) || { ...item, Id: targetItemId }
           : item;
 
       const sUrl = buildStreamUrlForEngine(
@@ -553,7 +619,7 @@ export function useEpisodeNavigation(
       mediaSource?.Id,
       playSessionId,
       availableMediaSources,
-      episodes,
+      playbackEpisodes,
       engineType,
       navigate,
       preserveInitialTimeOnceRef,
@@ -634,7 +700,7 @@ export function useEpisodeNavigation(
   return {
     seasons,
     selectedSeasonId,
-    episodes,
+    episodes: drawerEpisodes,
     episodesLoading,
     prevEpisode,
     nextEpisode,

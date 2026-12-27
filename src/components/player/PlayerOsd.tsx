@@ -78,6 +78,7 @@ interface PlayerOsdProps {
   onToggleRemainingTime?: () => void;
 
   hasNextEpisode?: boolean;
+  nextEpisodeLabel?: string;
   onNextEpisode?: () => void;
 
   availableMediaSources?: EmbyMediaSource[];
@@ -284,6 +285,7 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
   showRemainingTime = false,
   onToggleRemainingTime,
   hasNextEpisode = false,
+  nextEpisodeLabel,
   onNextEpisode,
   availableMediaSources = [],
   activeMediaSourceId,
@@ -922,7 +924,7 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
 
           {/* Action Controls Row (YouTube/Bilibili 无边框图标风格) */}
           <div className="flex items-center justify-between text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.8)] select-none gap-2">
-            {/* Left Zone: Play/Pause, Seek Back/Step/Forward, Next, Volume, Time, Net/Proxy */}
+            {/* Left Zone: Play/Pause, Next, Seek Back/Step/Forward, Volume, Time, Net/Proxy */}
             <div className="flex items-center space-x-1.5 min-w-0">
               <button
                 onClick={(e) => {
@@ -938,6 +940,24 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                   <Pause className="w-5 h-5 fill-current" />
                 )}
               </button>
+
+              {hasNextEpisode && onNextEpisode && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onNextEpisode();
+                  }}
+                  className="px-2 py-1.5 rounded-lg text-xs font-medium text-white/95 hover:text-white hover:bg-white/15 transition flex items-center space-x-1 cursor-pointer shrink-0"
+                  title={
+                    nextEpisodeLabel
+                      ? `下一集：${nextEpisodeLabel} (快捷键 N)`
+                      : '播放下一集 (快捷键 N)'
+                  }
+                >
+                  <SkipForward className="w-4 h-4 shrink-0" />
+                  <span className="hidden md:inline">下一集</span>
+                </button>
+              )}
 
               {/* 快退 / 步长调节 / 快进 组合控件 */}
               {onSeekDelta && (
@@ -1048,19 +1068,6 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                 </div>
               )}
 
-              {hasNextEpisode && onNextEpisode && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onNextEpisode();
-                  }}
-                  className="p-1.5 rounded-lg text-white/90 hover:text-white hover:bg-white/15 transition cursor-pointer shrink-0"
-                  title="播放下一集 (N)"
-                >
-                  <SkipForward className="w-4 h-4" />
-                </button>
-              )}
-
               {/* Volume slider (支持最高 200% 软件增益) */}
               <div className="flex items-center space-x-1 group/vol shrink-0">
                 <button
@@ -1150,7 +1157,7 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                   closeAllDropdowns();
                   onToggleNetworkPopover?.();
                 }}
-                className={`hidden sm:flex items-center space-x-1.5 px-2 py-1 rounded-lg text-xs font-mono font-medium select-none transition cursor-pointer shrink-0 ${
+                className={`hidden lg:flex items-center space-x-1.5 px-2 py-1 rounded-lg text-xs font-mono font-medium select-none transition cursor-pointer shrink-0 ${
                   isNetworkPopoverOpen
                     ? 'bg-white/20 text-white'
                     : 'text-white/75 hover:text-white hover:bg-white/10'

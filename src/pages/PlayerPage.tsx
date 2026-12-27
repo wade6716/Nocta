@@ -83,6 +83,7 @@ import { useSkipSegmentsController } from '../player/hooks/useSkipSegmentsContro
 import { useDanmakuSession } from '../player/hooks/useDanmakuSession';
 import { useNextEpisodePreloader, type ConsumedPreloadResult } from '../player/hooks/useNextEpisodePreloader';
 import { useEpisodeNavigation } from '../player/hooks/useEpisodeNavigation';
+import { formatEpisodeShortLabel } from '../player/episodeNavigationUtils';
 import { useMediaSessionController } from '../player/hooks/useMediaSessionController';
 import { usePlayerKeyboardAndGestures } from '../player/hooks/usePlayerKeyboardAndGestures';
 import {
@@ -1544,7 +1545,7 @@ export const PlayerPage: React.FC = () => {
     }
     const currentSourcesCount = usePlayerStore.getState().availableMediaSources.length;
     const missingSeriesIdentity =
-      item.Type === 'Episode' && (!item.SeriesId || !item.SeriesName);
+      item.Type === 'Episode' && (!item.SeriesId || !item.SeriesName || !item.SeasonId);
     if (item.Chapters && currentSourcesCount > 1 && !missingSeriesIdentity) {
       return;
     }
@@ -3175,6 +3176,7 @@ export const PlayerPage: React.FC = () => {
         showRemainingTime={playerPreferences.showRemainingTime}
         onToggleRemainingTime={stableOsdCallbacks.onToggleRemainingTime}
         hasNextEpisode={!!nextEpisode}
+        nextEpisodeLabel={formatEpisodeShortLabel(nextEpisode, item)}
         onNextEpisode={stableOsdCallbacks.onNextEpisode}
         availableMediaSources={availableMediaSources}
         activeMediaSourceId={mediaSource?.Id}

@@ -22,6 +22,7 @@ import {
 } from '../playbackSessionService';
 import { shouldTriggerAutoNext } from '../skipSegmentsUtils';
 import {
+  filterEpisodesForPlaybackSeason,
   findCurrentEpisodeIndex,
   findNextSeason,
   pickMatchingSeason,
@@ -92,6 +93,7 @@ export interface UseEpisodeNavigationReturn {
   selectedSeasonId: string | null;
   episodes: EmbyItem[];
   episodesLoading: boolean;
+  isSwitchingEpisode: boolean;
   prevEpisode: EmbyItem | null;
   nextEpisode: EmbyItem | null;
   cancelAutoNext: boolean;
@@ -167,31 +169,50 @@ export function useEpisodeNavigation(
   const [drawerEpisodes, setDrawerEpisodes] = useState<EmbyItem[]>([]);
   const [nextSeasonFirstEpisode, setNextSeasonFirstEpisode] = useState<EmbyItem | null>(null);
   const [episodesLoading, setEpisodesLoading] = useState(false);
+  const [isSwitchingEpisode, setIsSwitchingEpisode] = useState(false);
   const [cancelAutoNext, setCancelAutoNext] = useState(false);
   cancelAutoNextRef.current = cancelAutoNext;
   const [autoNextCountdown, setAutoNextCountdown] = useState<number | null>(null);
 
   // 拉取剧集季与分集列表（支持无季目录剧集、缺失 SeasonId、跨季衔接与抽屉切季隔离）
   const seasonReqIdRef = useRef(0);
+  const prevSeriesIdRef = useRef<string | null>(null);
   useEffect(() => {
     seasonReqIdRef.current += 1;
     setNextSeasonFirstEpisode(null);
     if (!item || !currentServer) {
+      prevSeriesIdRef.current = null;
       setSeasons([]);
       setSelectedSeasonId(null);
       setPlaybackSeasonId(null);
       setPlaybackEpisodes([]);
       setDrawerEpisodes([]);
+      setEpisodesLoading(false);
+      setIsSwitchingEpisode(false);
       return;
     }
     const targetSeriesId = item.Type === 'Series' ? item.Id : item.SeriesId;
     if (!targetSeriesId) {
+      prevSeriesIdRef.current = null;
       setSeasons([]);
       setSelectedSeasonId(null);
       setPlaybackSeasonId(null);
       setPlaybackEpisodes([]);
       setDrawerEpisodes([]);
+      setEpisodesLoading(false);
+      setIsSwitchingEpisode(false);
       return;
+    }
+
+    const seriesScopeKey = `${currentServer.id}::${targetSeriesId}`;
+    if (prevSeriesIdRef.current !== seriesScopeKey) {
+      prevSeriesIdRef.current = seriesScopeKey;
+      setSeasons([]);
+      setSelectedSeasonId(null);
+      setPlaybackSeasonId(null);
+      setPlaybackEpisodes([]);
+      setDrawerEpisodes([]);
+      setIsSwitchingEpisode(false);
     }
 
     let cancelled = false;
@@ -220,7 +241,7 @@ export function useEpisodeNavigation(
             targetSeriesId,
             matchSeason.Id,
             currentServer.accessToken
-          );
+          ).catch(() => ({ Items: [] as EmbyItem[] }));
           if (cancelled) return;
           loadedEpisodes = epRes.Items || [];
         }
@@ -249,16 +270,8 @@ export function useEpisodeNavigation(
             if (matchSeason) {
               setSelectedSeasonId(matchSeason.Id);
               setPlaybackSeasonId(matchSeason.Id);
-              const sameSeasonEps = allEpisodes.filter(
-                (ep) =>
-                  ep.SeasonId === matchSeason!.Id ||
-                  (typeof matchSeason!.IndexNumber === 'number' &&
-                    ep.ParentIndexNumber === matchSeason!.IndexNumber)
-              );
-              loadedEpisodes = sameSeasonEps.length > 0 ? sameSeasonEps : allEpisodes;
-            } else {
-              loadedEpisodes = allEpisodes;
             }
+            loadedEpisodes = filterEpisodesForPlaybackSeason(allEpisodes, matchedEp, matchSeason);
           } else if (loadedEpisodes.length === 0 && allEpisodes.length > 0) {
             loadedEpisodes = allEpisodes;
           }
@@ -310,6 +323,8 @@ export function useEpisodeNavigation(
     async (seasonId: string) => {
       setSelectedSeasonId(seasonId);
       if (seasonId === playbackSeasonId && playbackEpisodes.length > 0) {
+        seasonReqIdRef.current += 1;
+        setEpisodesLoading(false);
         setDrawerEpisodes(playbackEpisodes);
         return;
       }
@@ -373,6 +388,7 @@ export function useEpisodeNavigation(
       isSwitchingEpisodeRef.current = true;
       switchingTargetIdRef.current = targetEp.Id;
       autoSwitchedItemIdRef.current = targetEp.Id;
+      setIsSwitchingEpisode(true);
 
       const reqId = ++episodeSwitchReqIdRef.current;
       mediaSourceSwitchReqIdRef.current += 1;
@@ -445,6 +461,10 @@ export function useEpisodeNavigation(
         switchingTargetIdRef.current = null;
         setVideoErrorState(err?.message || '切换剧集失败');
         syncBridgePlaybackState();
+      } finally {
+        if (isMountedRef.current && reqId === episodeSwitchReqIdRef.current) {
+          setIsSwitchingEpisode(false);
+        }
       }
     },
     [
@@ -472,6 +492,7 @@ export function useEpisodeNavigation(
       episodeSwitchReqIdRef,
       hasInitialSeekedRef,
       initialTimeRef,
+      isMountedRef,
       isSwitchingEpisodeRef,
       lastStoreTimeUpdateRef,
       lastValidTimeRef,
@@ -702,6 +723,7 @@ export function useEpisodeNavigation(
     selectedSeasonId,
     episodes: drawerEpisodes,
     episodesLoading,
+    isSwitchingEpisode,
     prevEpisode,
     nextEpisode,
     cancelAutoNext,

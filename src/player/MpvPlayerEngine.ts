@@ -44,14 +44,13 @@ import {
 import {
   computeStreamPosSpeed,
   createSeekTimePosGuard,
-  decideAudioRouteReloadAction,
   evaluateSeekTimePosGuard,
   isLikelyPostSeekPosition,
   resolveMpvSeekMode,
   SeekTimePosGuardState,
   shouldExitInitialLoading,
-  shouldReloadAudioOnResume,
 } from './playbackStateGuard';
+import { AudioRouteReloadController } from './audioRouteReloadController';
 import {
   formatMpvTrackIdPropertyValue,
   isExternalSubtitleSource,
@@ -90,9 +89,6 @@ const OBSERVED_PROPERTIES = [
   ['demuxer-via-network', 'flag', 'none'],
   ['current-ao', 'string', 'none'],
 ] as const satisfies readonly MpvObservableProperty[];
-
-const AUDIO_RELOAD_DEBOUNCE_MS = 250;
-const AUDIO_RELOAD_RETRY_DELAYS_MS = [700, 1500] as const;
 
 export interface ResolveMpvProxyOptions {
   directPlayback?: boolean;
@@ -254,14 +250,34 @@ export class MpvPlayerEngine implements IPlayerEngine {
   private _timeAdvanced = false;
   private _lastStreamPosSample: { pos: number; at: number } | null = null;
   private _lastCacheSpeedAt = 0;
-  private _currentAo: string | null = null;
   private _hasAudioTrack = false;
-  private pendingAudioReload = false;
-  private pauseIntentPending = false;
-  private audioReloadInFlight = false;
-  private audioReloadDebounceTimer: number | null = null;
-  private audioReloadRetryTimer: number | null = null;
-  private audioReloadSeq = 0;
+  private readonly audioReloadController = new AudioRouteReloadController({
+    getState: () => ({
+      isInitialized: this.isInitialized,
+      isDestroyed: this.isDestroyed,
+      paused: this._paused,
+      isLoading: this._state === 'loading',
+      awaitingFileLoaded: this.awaitingFileLoaded,
+      hasAudioTrack: this._hasAudioTrack,
+      hasFirstFrame: this._firstFrameReady,
+    }),
+    setAudioDeviceAuto: async () => {
+      await setProperty('audio-device', 'auto').catch(() => {});
+    },
+    reloadAudioOutputCommand: async () => {
+      await command('ao-reload');
+    },
+    restoreVolume: async () => {
+      await setProperty('volume', this._volume).catch(() => {});
+    },
+    queryCurrentAo: async () => {
+      const raw = await getProperty('current-ao', 'string').catch(() => null);
+      return typeof raw === 'string' ? raw.trim() : null;
+    },
+    onError: (reason, err) => {
+      console.warn('[MpvEngine AO Reload Error]', reason, err);
+    },
+  });
 
   private _state: PlayerState = 'idle';
   private _currentTime = 0;
@@ -828,12 +844,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
             break;
           }
           case 'current-ao': {
-            const ao = typeof data === 'string' ? data.trim() : '';
-            this._currentAo = ao;
-            if (ao && ao.toLowerCase() !== 'null' && this.audioReloadRetryTimer !== null) {
-              window.clearTimeout(this.audioReloadRetryTimer);
-              this.audioReloadRetryTimer = null;
-            }
+            this.audioReloadController.onCurrentAoObserved(data);
             break;
           }
         }
@@ -911,7 +922,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
           this._telemetry.pausedForCache = false;
           this.emitTelemetryImmediate();
           this.updateCurrentState();
-          this.flushPendingAudioReloadIfReady('deferred-after-restart');
+          this.audioReloadController.flushPendingIfReady('deferred-after-restart');
           if (shouldEmitRestartTime) {
             this.timeUpdateListeners.forEach((cb) => cb(this._currentTime, this._duration));
           }
@@ -1071,122 +1082,6 @@ export class MpvPlayerEngine implements IPlayerEngine {
     }
   }
 
-  private clearAudioReloadTimers(): boolean {
-    let hadPendingTimer = false;
-    if (this.audioReloadDebounceTimer !== null) {
-      window.clearTimeout(this.audioReloadDebounceTimer);
-      this.audioReloadDebounceTimer = null;
-      hadPendingTimer = true;
-    }
-    if (this.audioReloadRetryTimer !== null) {
-      window.clearTimeout(this.audioReloadRetryTimer);
-      this.audioReloadRetryTimer = null;
-      hadPendingTimer = true;
-    }
-    return hadPendingTimer;
-  }
-
-  private flushPendingAudioReloadIfReady(reason: string) {
-    if (
-      this.pendingAudioReload &&
-      !this.isDestroyed &&
-      this.isInitialized &&
-      !this._paused &&
-      !this.pauseIntentPending
-    ) {
-      this.pendingAudioReload = false;
-      this.scheduleAudioOutputReload(reason);
-    }
-  }
-
-  private scheduleAudioOutputReload(reason: string, delayMs = AUDIO_RELOAD_DEBOUNCE_MS) {
-    this.clearAudioReloadTimers();
-    this.audioReloadSeq += 1;
-    const seq = this.audioReloadSeq;
-    this.audioReloadDebounceTimer = window.setTimeout(() => {
-      this.audioReloadDebounceTimer = null;
-      if (this.isDestroyed || !this.isInitialized || seq !== this.audioReloadSeq) {
-        return;
-      }
-      if (this._paused || this.pauseIntentPending) {
-        this.pendingAudioReload = true;
-        return;
-      }
-      void this.performAudioOutputReload(0, reason, seq);
-    }, delayMs);
-  }
-
-  private async performAudioOutputReload(
-    retryAttempt: number,
-    reason: string,
-    expectedSeq?: number
-  ): Promise<void> {
-    if (this.isDestroyed || !this.isInitialized) return;
-    if (this._paused || this.pauseIntentPending) {
-      this.pendingAudioReload = true;
-      return;
-    }
-    const seq = expectedSeq ?? ++this.audioReloadSeq;
-    if (seq !== this.audioReloadSeq) return;
-
-    this.audioReloadInFlight = true;
-    try {
-      await setProperty('audio-device', 'auto').catch(() => {});
-      if (this.isDestroyed || !this.isInitialized || seq !== this.audioReloadSeq) {
-        if (!this.isDestroyed && (this._paused || this.pauseIntentPending)) {
-          this.pendingAudioReload = true;
-        }
-        return;
-      }
-      if (this._paused || this.pauseIntentPending) {
-        this.pendingAudioReload = true;
-        return;
-      }
-      this.pendingAudioReload = false;
-      await command('ao-reload');
-      if (this.isDestroyed || !this.isInitialized || seq !== this.audioReloadSeq) return;
-      await setProperty('volume', this._volume).catch(() => {});
-    } catch (err) {
-      console.warn('[MpvEngine AO Reload Error]', reason, err);
-    } finally {
-      this.audioReloadInFlight = false;
-    }
-
-    if (
-      this.isDestroyed ||
-      !this.isInitialized ||
-      this._paused ||
-      this.pauseIntentPending ||
-      seq !== this.audioReloadSeq ||
-      retryAttempt >= AUDIO_RELOAD_RETRY_DELAYS_MS.length
-    ) {
-      return;
-    }
-
-    // 蓝牙重连后 HFP -> A2DP 协商可能滞后 0.5~1.5s，若重试窗口内仍跌落至 null/空 AO 则补一次 ao-reload
-    const retryDelay = AUDIO_RELOAD_RETRY_DELAYS_MS[retryAttempt];
-    if (this.audioReloadRetryTimer !== null) {
-      window.clearTimeout(this.audioReloadRetryTimer);
-    }
-    this.audioReloadRetryTimer = window.setTimeout(() => {
-      this.audioReloadRetryTimer = null;
-      if (
-        this.isDestroyed ||
-        !this.isInitialized ||
-        this._paused ||
-        this.pauseIntentPending ||
-        seq !== this.audioReloadSeq
-      ) {
-        return;
-      }
-      if (this._currentAo === null) return;
-      const ao = this._currentAo.trim().toLowerCase();
-      if (this._hasAudioTrack && (ao === '' || ao === 'null')) {
-        void this.performAudioOutputReload(retryAttempt + 1, `${reason}:retry-${retryAttempt + 1}`, seq);
-      }
-    }, retryDelay);
-  }
-
   private handleTrackList(tracks: any[]) {
     const audio: MappedTrack[] = [];
     const subtitles: MappedTrack[] = [];
@@ -1252,7 +1147,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
       this._telemetry.firstFrameReady = true;
       this.emitTelemetryImmediate();
       this.updateCurrentState();
-      this.flushPendingAudioReloadIfReady('deferred-after-load');
+      this.audioReloadController.flushPendingIfReady('deferred-after-load');
     }
   }
 
@@ -1287,13 +1182,8 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this._timeAdvanced = false;
     this._lastStreamPosSample = null;
     this._lastCacheSpeedAt = 0;
-    this.clearAudioReloadTimers();
-    this.audioReloadSeq += 1;
-    this.pendingAudioReload = false;
-    this.pauseIntentPending = false;
-    this.audioReloadInFlight = false;
+    this.audioReloadController.reset();
     this._hasAudioTrack = false;
-    this._currentAo = null;
     this.externalSubSidMap.clear();
     this.setState('loading');
 
@@ -1496,73 +1386,40 @@ export class MpvPlayerEngine implements IPlayerEngine {
 
   async play(): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
-    this.pauseIntentPending = false;
-    const needsAudioReloadBeforePlay = shouldReloadAudioOnResume({
-      pendingAudioReload: this.pendingAudioReload,
-      hasAudioTrack: this._hasAudioTrack,
-      hasFirstFrame: this._firstFrameReady,
-      currentAo: this._currentAo,
-    });
     try {
+      const { triggered } = await this.audioReloadController.prepareResumeBeforeUnpause();
+      if (this.isDestroyed || this.audioReloadController.isPauseIntentPending()) return;
       await setProperty('pause', false);
-      if (this.isDestroyed) return;
+      if (this.isDestroyed || this.audioReloadController.isPauseIntentPending()) return;
       this._paused = false;
       this.updateCurrentState();
-      const needsAudioReload =
-        needsAudioReloadBeforePlay ||
-        shouldReloadAudioOnResume({
-          pendingAudioReload: this.pendingAudioReload,
-          hasAudioTrack: this._hasAudioTrack,
-          hasFirstFrame: this._firstFrameReady,
-          currentAo: this._currentAo,
-        });
-      if (needsAudioReload && !this._paused && !this.pauseIntentPending) {
-        this.clearAudioReloadTimers();
-        await this.performAudioOutputReload(0, 'resume');
-      }
+      await this.audioReloadController.onResumeUnpaused(triggered);
     } catch (err) {
       console.warn('[MpvEngine Play Error]', err);
+    } finally {
+      this.audioReloadController.onResumeSettled();
     }
   }
 
   async pause(): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
-    this.pauseIntentPending = true;
-    const hadPendingReload = this.clearAudioReloadTimers();
-    if (hadPendingReload || this.audioReloadInFlight) {
-      this.pendingAudioReload = true;
-    }
-    this.audioReloadSeq += 1;
+    this.audioReloadController.onPauseRequested();
     try {
       await setProperty('pause', true);
       if (this.isDestroyed) return;
-      if (this.pauseIntentPending) {
+      if (this.audioReloadController.isPauseIntentPending()) {
         this._paused = true;
         this.updateCurrentState();
       }
     } catch (err) {
       console.warn('[MpvEngine Pause Error]', err);
     } finally {
-      this.pauseIntentPending = false;
+      this.audioReloadController.onPauseSettled();
     }
   }
 
   async reloadAudioOutput(reason = 'audio_route_changed'): Promise<void> {
-    const action = decideAudioRouteReloadAction({
-      isInitialized: this.isInitialized,
-      isDestroyed: this.isDestroyed,
-      paused: this._paused || this.pauseIntentPending,
-      isLoading: this._state === 'loading',
-      awaitingFileLoaded: this.awaitingFileLoaded,
-    });
-    if (action === 'ignore') return;
-    if (action === 'defer_until_resume') {
-      this.pendingAudioReload = true;
-      this.clearAudioReloadTimers();
-      this.audioReloadSeq += 1;
-      return;
-    }
-    this.scheduleAudioOutputReload(reason);
+    this.audioReloadController.handleAudioRouteChanged(reason);
   }
 
   async togglePlay(): Promise<void> {
@@ -1973,13 +1830,8 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this.stopSpeedPolling();
     this.pollingStreamPos = false;
     this.clearSeekBufferTimer();
-    this.clearAudioReloadTimers();
-    this.audioReloadSeq += 1;
-    this.pendingAudioReload = false;
-    this.pauseIntentPending = false;
-    this.audioReloadInFlight = false;
+    this.audioReloadController.reset();
     this._hasAudioTrack = false;
-    this._currentAo = null;
     this.seekSeq += 1;
     this.seekCommandDispatched = true;
     this.seekGuard = null;

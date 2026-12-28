@@ -8,6 +8,7 @@ import {
   buildSkipCanonicalKey,
   computeOutroSegmentPatch,
   getNormalizedSkipSeriesName,
+  getSkipSeriesYear,
   OUTRO_AUTO_COUNTDOWN_MS,
   resolveEffectiveOutroStart,
   resolveOutroTriggerSpec,
@@ -345,6 +346,7 @@ export function useSkipSegmentsController({
       const canonicalKey = buildSkipCanonicalKey(item) || existingSegments?.canonicalKey;
       const seriesName = getNormalizedSkipSeriesName(item) || existingSegments?.seriesName;
       const directExisting = state.skipSegments[skipKey];
+      const seriesYear = getSkipSeriesYear(item) ?? directExisting?.seriesYear;
       const migratedOutroTs =
         existingSegments?.outroUpdatedAt ??
         (existingSegments?.updatedAt && existingSegments.updatedAt > 0
@@ -369,6 +371,7 @@ export function useSkipSegmentsController({
           : {}),
         ...(canonicalKey ? { canonicalKey } : {}),
         ...(seriesName ? { seriesName } : {}),
+        ...(seriesYear !== undefined ? { seriesYear } : {}),
       });
       showSkipNotice(`片头结束已标记：${formatTime(rounded)}`);
     },
@@ -410,6 +413,7 @@ export function useSkipSegmentsController({
       const canonicalKey = buildSkipCanonicalKey(item) || existingSegments?.canonicalKey;
       const seriesName = getNormalizedSkipSeriesName(item) || existingSegments?.seriesName;
       const directExisting = state.skipSegments[skipKey];
+      const seriesYear = getSkipSeriesYear(item) ?? directExisting?.seriesYear;
       const migratedIntroTs =
         existingSegments?.introUpdatedAt ??
         (existingSegments?.updatedAt && existingSegments.updatedAt > 0
@@ -428,6 +432,7 @@ export function useSkipSegmentsController({
           : {}),
         ...(canonicalKey ? { canonicalKey } : {}),
         ...(seriesName ? { seriesName } : {}),
+        ...(seriesYear !== undefined ? { seriesYear } : {}),
       });
       outroToastShownRef.current = false;
       outroDismissedRef.current = false;

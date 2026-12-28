@@ -108,6 +108,19 @@ import { getOrFetchSeriesDetailForLedger } from '../services/watchHistoryRecorde
 
 const RATE_STEPS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
 
+function formatPlayerSubtitle(item: EmbyItem): string | undefined {
+  if (!item.SeriesName) return undefined;
+  if (typeof item.IndexNumber === 'number' && item.IndexNumber > 0) {
+    return item.ParentIndexNumber === 0
+      ? `${item.SeriesName} · 特别篇 ${item.IndexNumber}`
+      : `${item.SeriesName} · 第 ${item.IndexNumber} 集`;
+  }
+  if (item.IndexNumber === 0 || item.ParentIndexNumber === 0) {
+    return `${item.SeriesName} · 特别篇`;
+  }
+  return item.SeriesName;
+}
+
 type PlayerOsdLiveProps = Omit<React.ComponentProps<typeof PlayerOsd>, 'currentTime'>;
 
 function areHiddenOsdPropsEqual(prev: PlayerOsdLiveProps, next: PlayerOsdLiveProps): boolean {
@@ -299,6 +312,10 @@ export const PlayerPage: React.FC = () => {
   const switchToEpisodeRef = useRef<(targetEp: EmbyItem) => Promise<void>>(async () => {});
   const consumePreloadedSessionRef = useRef<(targetEpId: string) => Promise<ConsumedPreloadResult | null>>(async () => null);
   const releaseActivePreloadRef = useRef<() => void>(() => {});
+  const setOsdHoveredRef = useRef<(hovered: boolean) => void>(() => {});
+  // 追踪当前全屏会话是否是在 PlayerPage 内主动进入的（保留进入播放页前已有的全屏，且避免 StrictMode 合成卸载误退全屏）
+  const enteredFullscreenInPlayerRef = useRef(false);
+  const lastKnownFullscreenRef = useRef<boolean | null>(null);
 
   pausedRef.current = paused;
   videoErrorRef.current = videoError;
@@ -1575,6 +1592,7 @@ export const PlayerPage: React.FC = () => {
     selectedSeasonId,
     episodes,
     episodesLoading,
+    isSwitchingEpisode,
     prevEpisode,
     nextEpisode,
     cancelAutoNext,
@@ -1670,7 +1688,10 @@ export const PlayerPage: React.FC = () => {
       windowCommands
         .isWindowFullscreen()
         .then((fs) => {
-          if (!disposed) setIsFullscreen(fs);
+          if (!disposed && lastKnownFullscreenRef.current === null) {
+            lastKnownFullscreenRef.current = fs;
+            setIsFullscreen(fs);
+          }
         })
         .catch(() => {});
       win
@@ -1692,6 +1713,12 @@ export const PlayerPage: React.FC = () => {
             win.isMaximized(),
           ]);
           if (disposed) return;
+          if (fs && lastKnownFullscreenRef.current === false) {
+            enteredFullscreenInPlayerRef.current = true;
+          } else if (!fs) {
+            enteredFullscreenInPlayerRef.current = false;
+          }
+          lastKnownFullscreenRef.current = fs;
           setIsFullscreen(fs);
           setIsMaximized(max);
           if (fs) setIsOsdVisible(true);
@@ -1702,6 +1729,14 @@ export const PlayerPage: React.FC = () => {
 
       const unlistenFsEventPromise = listen<boolean>('nocta://fullscreen-changed', (ev) => {
         if (disposed || typeof ev.payload !== 'boolean') return;
+        if (ev.payload) {
+          if (lastKnownFullscreenRef.current !== true) {
+            enteredFullscreenInPlayerRef.current = true;
+          }
+        } else {
+          enteredFullscreenInPlayerRef.current = false;
+        }
+        lastKnownFullscreenRef.current = ev.payload;
         setIsFullscreen(ev.payload);
         if (ev.payload) {
           setIsOsdVisible(true);
@@ -1719,7 +1754,11 @@ export const PlayerPage: React.FC = () => {
         disposed = true;
         unlistenResizePromise.then((unlisten) => unlisten()).catch(() => {});
         unlistenFsEventPromise.then((unlisten) => unlisten()).catch(() => {});
-        windowCommands.setWindowFullscreen(false).catch(() => {});
+        if (enteredFullscreenInPlayerRef.current) {
+          enteredFullscreenInPlayerRef.current = false;
+          lastKnownFullscreenRef.current = false;
+          windowCommands.setWindowFullscreen(false).catch(() => {});
+        }
       };
     } catch (e) {
       console.warn(e);
@@ -2719,6 +2758,12 @@ export const PlayerPage: React.FC = () => {
         const win = getCurrentWindow();
         const cur = await windowCommands.isWindowFullscreen();
         const next = await windowCommands.setWindowFullscreen(!cur);
+        if (next && !cur) {
+          enteredFullscreenInPlayerRef.current = true;
+        } else if (!next) {
+          enteredFullscreenInPlayerRef.current = false;
+        }
+        lastKnownFullscreenRef.current = next;
         setIsFullscreen(next);
         if (!next) {
           const max = await win.isMaximized();
@@ -2746,6 +2791,8 @@ export const PlayerPage: React.FC = () => {
         const full = await windowCommands.isWindowFullscreen();
         if (full) {
           await windowCommands.setWindowFullscreen(false);
+          enteredFullscreenInPlayerRef.current = false;
+          lastKnownFullscreenRef.current = false;
           setIsFullscreen(false);
           const max = await win.isMaximized();
           setIsMaximized(max);
@@ -2791,6 +2838,7 @@ export const PlayerPage: React.FC = () => {
 
   const {
     resetHideTimer,
+    setOsdHovered,
     handleVideoClick,
     handleVideoDoubleClick,
     handleVideoWheel,
@@ -2841,6 +2889,7 @@ export const PlayerPage: React.FC = () => {
     switchToEpisode,
   });
   resetHideTimerRef.current = resetHideTimer;
+  setOsdHoveredRef.current = setOsdHovered;
 
   // 顶部标题旁画质微标（如 4K · HDR）
   const vStream = mediaSource?.MediaStreams?.find((s) => s.Type === 'Video');
@@ -3013,6 +3062,7 @@ export const PlayerPage: React.FC = () => {
       onMarkOutroStart: () => osdActionBridgeRef.current.handleMarkOutroStart(),
       onClearSkipSegment: (field: 'introEnd' | 'outroStart') =>
         osdActionBridgeRef.current.handleClearSkipSegment(field),
+      onOsdHoverChange: (hovered: boolean) => setOsdHoveredRef.current(hovered),
     }),
     []
   );
@@ -3153,7 +3203,7 @@ export const PlayerPage: React.FC = () => {
       {/* 顶层：播放器 OSD 控制栏 */}
       <PlayerOsdWithLiveTime
         title={item.Name}
-        subtitle={item.SeriesName ? `${item.SeriesName} · 第 ${item.IndexNumber || 1} 集` : undefined}
+        subtitle={formatPlayerSubtitle(item)}
         visible={isOsdVisible || isLoadingVideo || !!videoError}
         disableCenterClick={isLoadingVideo || !!videoError}
         dimBottomBar={isSubPosPreviewing}
@@ -3177,6 +3227,9 @@ export const PlayerPage: React.FC = () => {
         onToggleRemainingTime={stableOsdCallbacks.onToggleRemainingTime}
         hasNextEpisode={!!nextEpisode}
         nextEpisodeLabel={formatEpisodeShortLabel(nextEpisode, item)}
+        episodesLoading={episodesLoading}
+        isSwitchingEpisode={isSwitchingEpisode}
+        isEpisodeItem={item.Type === 'Episode'}
         onNextEpisode={stableOsdCallbacks.onNextEpisode}
         availableMediaSources={availableMediaSources}
         activeMediaSourceId={mediaSource?.Id}
@@ -3233,6 +3286,7 @@ export const PlayerPage: React.FC = () => {
         onUpdateSkipSettings={updateSkipSettings}
         onVideoClick={handleVideoClick}
         onVideoDoubleClick={handleVideoDoubleClick}
+        onOsdHoverChange={stableOsdCallbacks.onOsdHoverChange}
       />
 
       <PlayerPanelsHost

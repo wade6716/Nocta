@@ -4,7 +4,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CURRENT_CONFIG_SCHEMA_VERSION,
   mergeConfigDataWithReport,
+  normalizeIncomingConfigSchema,
+  resolveConfigSchemaVersion,
   getEmbyServerSemanticKey,
   getDanmuServerSemanticKey,
   type NoctaConfigData,
@@ -1582,4 +1585,147 @@ test('删除服务器后合并应裁剪 embyCollectedHosts 孤儿键，避免残
   });
   assert.equal(converged.localChanged, false);
   assert.equal(converged.remoteChanged, false);
+});
+
+test('3 端片头片尾遗留字段合并与中间时刻清除不复活（含 seriesYear 保留）', () => {
+  // 设备 A：遗留 v1 记录，仅有片尾与条目级 updatedAt=1000（无 outroUpdatedAt）
+  const deviceA = makeConfig({
+    skipSegments: {
+      series_remake: {
+        itemId: 'ep1',
+        outroStart: 1320,
+        outroOffsetFromEnd: 90,
+        canonicalKey: 'series:title:测试剧集',
+        seriesName: '测试剧集',
+        seriesYear: 2020,
+        updatedAt: 1000,
+      },
+    },
+  });
+
+  // 设备 B：v2 记录，在 T=1500 标记了片头
+  const deviceB = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {
+      series_remake: {
+        itemId: 'ep2',
+        introEnd: 90,
+        introUpdatedAt: 1500,
+        canonicalKey: 'series:title:测试剧集',
+        seriesName: '测试剧集',
+        updatedAt: 1500,
+      },
+    },
+  });
+
+  const mergedAB = mergeConfigDataWithReport(deviceA, deviceB, {
+    source: 'cloud_sync',
+    now: 2000,
+  });
+  const segAB = mergedAB.merged.skipSegments.series_remake;
+  assert.equal(mergedAB.merged.schemaVersion, CURRENT_CONFIG_SCHEMA_VERSION);
+  assert.equal(segAB.introEnd, 90);
+  assert.equal(segAB.outroStart, 1320);
+  assert.equal(segAB.outroUpdatedAt, 1000);
+  assert.equal(segAB.seriesYear, 2020);
+
+  // 设备 C：在 T=1200 显式清除了片尾（无片头数据），与 A+B 合并后片尾必须保持清除而不被 T=1500 复活
+  const deviceC = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {
+      series_remake: {
+        itemId: 'ep3',
+        outroUpdatedAt: 1200,
+        canonicalKey: 'series:title:测试剧集',
+        seriesName: '测试剧集',
+        updatedAt: 1200,
+      },
+    },
+  });
+
+  const mergedABC = mergeConfigDataWithReport(mergedAB.merged, deviceC, {
+    source: 'cloud_sync',
+    now: 2500,
+  });
+  const segABC = mergedABC.merged.skipSegments.series_remake;
+  assert.equal(segABC.introEnd, 90);
+  assert.equal(segABC.outroStart, undefined);
+  assert.equal(segABC.outroOffsetFromEnd, undefined);
+  assert.equal(segABC.outroUpdatedAt, 1200);
+  assert.equal(segABC.seriesYear, 2020);
+
+  // 二次同步完全幂等
+  const idempotent = mergeConfigDataWithReport(mergedABC.merged, mergedABC.merged, {
+    source: 'cloud_sync',
+    now: 3000,
+  });
+  assert.equal(idempotent.localChanged, false);
+  assert.equal(idempotent.remoteChanged, false);
+});
+
+test('配置 Schema 版本演进：v1(无 schemaVersion) 与 v2 无缝兼容、规范化入站且零乒乓上传', () => {
+  // 1. resolveConfigSchemaVersion & normalizeIncomingConfigSchema
+  const legacyV1 = makeConfig({
+    skipSegments: {
+      series_legacy: {
+        itemId: 'ep1',
+        introEnd: 85,
+        updatedAt: 0,
+      },
+      broken_empty: {
+        itemId: 'ep2',
+        updatedAt: 0,
+      },
+    },
+  });
+  assert.equal(resolveConfigSchemaVersion(legacyV1), 1);
+
+  const normalized = normalizeIncomingConfigSchema(legacyV1);
+  assert.equal(normalized.schemaVersion, CURRENT_CONFIG_SCHEMA_VERSION);
+  assert.equal(normalized.skipSegments.series_legacy.updatedAt, 1);
+  assert.equal('broken_empty' in normalized.skipSegments, false);
+  // 不修改原对象
+  assert.equal(legacyV1.schemaVersion, undefined);
+  assert.equal(legacyV1.skipSegments.series_legacy.updatedAt, 0);
+
+  // 2. 相同业务内容的 v2 本地与 v1 远端合并：输出标注 v2，但绝不因纯版本号差异触发乒乓上传
+  const identicalV2Local = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+  });
+  const identicalV1Remote = makeConfig();
+  const sameDataReport = mergeConfigDataWithReport(identicalV2Local, identicalV1Remote, {
+    source: 'cloud_sync',
+    now: 10_000,
+  });
+  assert.equal(sameDataReport.merged.schemaVersion, CURRENT_CONFIG_SCHEMA_VERSION);
+  assert.equal(sameDataReport.localChanged, false);
+  assert.equal(sameDataReport.remoteChanged, false);
+
+  // 3. v1 远端携带更新内容合并至 v2 本地：正常拉取并输出 v2，且二次同步幂等
+  const v1RemoteWithNewSkip = makeConfig({
+    skipSegments: {
+      series_99: {
+        itemId: 'ep-99',
+        introEnd: 75,
+        updatedAt: 5000,
+      },
+    },
+  });
+  const pullReport = mergeConfigDataWithReport(identicalV2Local, v1RemoteWithNewSkip, {
+    source: 'cloud_sync',
+    now: 10_000,
+  });
+  assert.equal(pullReport.merged.schemaVersion, CURRENT_CONFIG_SCHEMA_VERSION);
+  assert.equal(pullReport.merged.skipSegments.series_99.introEnd, 75);
+  assert.equal(pullReport.localChanged, true);
+  assert.equal(pullReport.remoteChanged, false);
+
+  // 4. 未来更高版本号（如 v3）在规范化与合并中保持向上兼容不降级
+  const futureV3 = makeConfig({ schemaVersion: 3 });
+  assert.equal(normalizeIncomingConfigSchema(futureV3).schemaVersion, 3);
+  const futureReport = mergeConfigDataWithReport(identicalV2Local, futureV3, {
+    source: 'cloud_sync',
+    now: 11_000,
+  });
+  assert.equal(futureReport.merged.schemaVersion, 3);
 });

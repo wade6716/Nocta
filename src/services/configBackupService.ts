@@ -19,8 +19,10 @@ import {
   runWithSyncApplySuppression,
 } from './configSyncMeta';
 import {
+  CURRENT_CONFIG_SCHEMA_VERSION,
   mergeConfigData,
   mergeConfigDataWithReport,
+  normalizeIncomingConfigSchema,
   scrubDanmuBaseUrlToken,
   scrubProxyServerUrlCredentials,
   type MergeConfigContext,
@@ -29,7 +31,12 @@ import {
   type NoctaConfigData,
 } from './configMerge';
 
-export { mergeConfigData, mergeConfigDataWithReport };
+export {
+  CURRENT_CONFIG_SCHEMA_VERSION,
+  mergeConfigData,
+  mergeConfigDataWithReport,
+  normalizeIncomingConfigSchema,
+};
 export type { NoctaConfigData, MergeConfigContext, MergeConfigReport, MergeDiffSummary };
 
 export interface NoctaBackupPayload {
@@ -163,6 +170,7 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
   const tombstones = getTombstonesSnapshot();
 
   return {
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
     servers,
     currentServerId: authState.currentServerId,
     danmuServers,
@@ -198,9 +206,13 @@ export async function exportLocalConfig(options?: {
   passphrase?: string;
   snapshotOverride?: NoctaConfigData;
 }): Promise<NoctaBackupPayload> {
-  const snapshot =
+  const rawSnapshot =
     options?.snapshotOverride ??
     getLocalConfigSnapshot({ includeSecrets: options?.includeSecrets ?? true });
+  const snapshot: NoctaConfigData =
+    rawSnapshot.schemaVersion !== undefined
+      ? rawSnapshot
+      : { schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION, ...rawSnapshot };
   const deviceId = getOrCreateDeviceId();
   const exportedAt = Date.now();
 
@@ -267,7 +279,7 @@ export async function parseBackupPayload(
       passphrase.trim()
     );
 
-    const decryptedData: NoctaConfigData = JSON.parse(decryptedJson);
+    const decryptedData: NoctaConfigData = normalizeIncomingConfigSchema(JSON.parse(decryptedJson));
     return { payload: parsed, data: decryptedData };
   }
 
@@ -275,7 +287,7 @@ export async function parseBackupPayload(
     throw new Error('配置文件中缺少有效配置数据项');
   }
 
-  return { payload: parsed, data: parsed.data };
+  return { payload: parsed, data: normalizeIncomingConfigSchema(parsed.data) };
 }
 
 function applyResolvedSnapshotToStores(
@@ -416,7 +428,7 @@ export function applyConfigToStores(
   }
 
   const shouldClearCache = options?.skipMediaCacheClear !== true;
-  return applyResolvedSnapshotToStores(data, shouldClearCache);
+  return applyResolvedSnapshotToStores(normalizeIncomingConfigSchema(data), shouldClearCache);
 }
 
 export interface BackupFileDownloadResult {

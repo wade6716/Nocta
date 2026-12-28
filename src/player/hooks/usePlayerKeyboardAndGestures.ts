@@ -148,27 +148,48 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
 
   const clickTimerRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const isOsdHoveredRef = useRef(false);
   const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressActiveRef = useRef(false);
   const preLongPressRateRef = useRef(1.0);
 
-  // Mouse inactivity auto-hide OSD
+  // Mouse inactivity auto-hide OSD (defer while pointer hovers interactive top/bottom OSD bars)
   const resetHideTimer = useCallback(() => {
     setIsOsdVisible(true);
     document.body.style.cursor = 'default';
 
     if (hideTimerRef.current) {
       window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
     }
 
-    if (!isAnyPanelOpen && !paused && !isLoadingVideo && !videoError) {
+    if (!isAnyPanelOpen && !paused && !isLoadingVideo && !videoError && !isOsdHoveredRef.current) {
       hideTimerRef.current = window.setTimeout(() => {
+        hideTimerRef.current = null;
         setIsOsdVisible(false);
         document.body.style.cursor = 'none';
       }, 3500);
     }
   }, [isAnyPanelOpen, paused, isLoadingVideo, videoError, setIsOsdVisible]);
+
+  const setOsdHovered = useCallback(
+    (hovered: boolean) => {
+      if (isOsdHoveredRef.current === hovered) return;
+      isOsdHoveredRef.current = hovered;
+      if (hovered) {
+        if (hideTimerRef.current) {
+          window.clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = null;
+        }
+        setIsOsdVisible(true);
+        document.body.style.cursor = 'default';
+      } else {
+        resetHideTimer();
+      }
+    },
+    [resetHideTimer, setIsOsdVisible]
+  );
 
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
@@ -179,12 +200,23 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
       lastMousePosRef.current = { x: e.clientX, y: e.clientY };
       resetHideTimer();
     };
+    const handleDocumentMouseLeave = () => {
+      if (isOsdHoveredRef.current) {
+        isOsdHoveredRef.current = false;
+        resetHideTimer();
+      }
+    };
     window.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseleave', handleDocumentMouseLeave);
     resetHideTimer();
 
     return () => {
       window.removeEventListener('mousemove', handleMouseMove);
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      document.removeEventListener('mouseleave', handleDocumentMouseLeave);
+      if (hideTimerRef.current) {
+        clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
       document.body.style.cursor = 'default';
     };
   }, [resetHideTimer]);
@@ -510,6 +542,7 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
 
   return {
     resetHideTimer,
+    setOsdHovered,
     handleVideoClick,
     handleVideoDoubleClick,
     handleVideoWheel,

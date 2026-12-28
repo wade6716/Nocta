@@ -241,14 +241,54 @@ static NSRect target_legacy_fullscreen_frame(NSWindow *window) {
     return frame;
 }
 
-// 校验退出全屏时保存的窗口坐标是否仍在当前已连接显示器可见区域内（防全屏期间拔掉外接显示器导致窗口恢复到屏幕外）
+// 校验退出全屏时保存的窗口坐标是否仍在当前已连接显示器可见区域内（防全屏期间拔掉大屏/外接显示器导致窗口或顶栏交通灯被裁切到屏幕外）
 static NSRect sanitize_restored_window_frame(NSRect savedFrame, NSWindow *window) {
     NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSScreen *bestScreen = nil;
+    CGFloat bestArea = 0.0;
+
     for (NSScreen *scr in screens) {
-        NSRect inter = NSIntersectionRect(savedFrame, [scr visibleFrame]);
+        NSRect vis = [scr visibleFrame];
+        NSRect inter = NSIntersectionRect(savedFrame, vis);
         if (!NSIsEmptyRect(inter) && inter.size.width >= 80.0 && inter.size.height >= 80.0) {
-            return savedFrame;
+            CGFloat area = inter.size.width * inter.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                bestScreen = scr;
+            }
         }
+    }
+
+    if (bestScreen) {
+        NSRect vis = [bestScreen visibleFrame];
+        const CGFloat minTitleBarVisibleH = 36.0;
+        const CGFloat minTitleBarVisibleW = 120.0;
+        NSRect clamped = savedFrame;
+
+        if (clamped.size.width > vis.size.width) {
+            clamped.size.width = vis.size.width;
+        }
+        if (clamped.size.height > vis.size.height) {
+            clamped.size.height = vis.size.height;
+        }
+
+        // 确保窗口顶部（NSMaxY）处于可见工作区内，防止标题栏与交通灯被裁切到菜单栏/刘海上方或屏底之下
+        if (NSMaxY(clamped) > NSMaxY(vis)) {
+            clamped.origin.y = NSMaxY(vis) - clamped.size.height;
+        }
+        if (NSMaxY(clamped) < NSMinY(vis) + minTitleBarVisibleH) {
+            clamped.origin.y = NSMinY(vis) + minTitleBarVisibleH - clamped.size.height;
+        }
+
+        // 确保左上角交通灯与足够的顶栏拖拽区域位于可见工作区内
+        if (NSMinX(clamped) < NSMinX(vis)) {
+            clamped.origin.x = NSMinX(vis);
+        }
+        if (NSMinX(clamped) + minTitleBarVisibleW > NSMaxX(vis)) {
+            clamped.origin.x = fmax(NSMinX(vis), NSMaxX(vis) - clamped.size.width);
+        }
+
+        return clamped;
     }
 
     NSScreen *fallback = resolve_target_screen(window);
@@ -730,7 +770,9 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
 
     reorder_mpv_window_below();
     sync_notch_backdrop_window(parent);
-    [parent makeKeyAndOrderFront:nil];
+    if ([NSApp isActive]) {
+        [parent makeKeyAndOrderFront:nil];
+    }
     ensure_webview_first_responder(parent);
 
     if (!g_sync_timer) {

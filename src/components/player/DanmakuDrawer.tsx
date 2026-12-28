@@ -1664,7 +1664,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
                 );
               })()}
 
-              {durationDiff && durationDiff > 10 && alignmentSuggestion?.likelyTailOnly && (
+              {durationDiff && durationDiff > 15 && alignmentSuggestion?.likelyTailOnly && (
                 <div className="p-3.5 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-300/70 dark:border-emerald-400/30 rounded-xl text-emerald-950 dark:text-emerald-200 text-xs">
                   <div className="flex items-start space-x-2">
                     <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-emerald-600 dark:text-emerald-400 mt-0.5" />
@@ -1676,7 +1676,7 @@ export const DanmakuDrawer = React.memo<DanmakuDrawerProps>(({
               )}
 
               {durationDiff &&
-                durationDiff > 10 &&
+                durationDiff > 15 &&
                 !alignmentSuggestion?.likelyTailOnly &&
                 reliableRecommendedOffset === null && (
                   <div className="p-3.5 bg-amber-50 dark:bg-amber-500/15 border border-amber-300/70 dark:border-amber-500/30 rounded-xl text-amber-950 dark:text-amber-200 text-xs">

@@ -26,6 +26,7 @@ import {
   X,
   Layers,
   Crosshair,
+  Loader2,
 } from 'lucide-react';
 import {
   EmbyChapter,
@@ -79,6 +80,9 @@ interface PlayerOsdProps {
 
   hasNextEpisode?: boolean;
   nextEpisodeLabel?: string;
+  episodesLoading?: boolean;
+  isSwitchingEpisode?: boolean;
+  isEpisodeItem?: boolean;
   onNextEpisode?: () => void;
 
   availableMediaSources?: EmbyMediaSource[];
@@ -128,6 +132,7 @@ interface PlayerOsdProps {
   onUpdateSkipSettings?: (patch: Partial<SkipSettings>) => void;
   onVideoClick?: () => void;
   onVideoDoubleClick?: (e?: React.MouseEvent) => void;
+  onOsdHoverChange?: (hovered: boolean) => void;
 }
 
 export function formatTime(seconds: number): string {
@@ -286,6 +291,9 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
   onToggleRemainingTime,
   hasNextEpisode = false,
   nextEpisodeLabel,
+  episodesLoading = false,
+  isSwitchingEpisode = false,
+  isEpisodeItem = false,
   onNextEpisode,
   availableMediaSources = [],
   activeMediaSourceId,
@@ -331,6 +339,7 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
   onUpdateSkipSettings,
   onVideoClick,
   onVideoDoubleClick,
+  onOsdHoverChange,
 }) => {
   const [showAudioMenu, setShowAudioMenu] = useState(false);
   const [showSubtitleMenu, setShowSubtitleMenu] = useState(false);
@@ -344,6 +353,33 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
   const lastSafeSubPosRef = useRef<number | null>(null);
   const onBottomBarMetricsChangeRef = useRef(onBottomBarMetricsChange);
   onBottomBarMetricsChangeRef.current = onBottomBarMetricsChange;
+  const topBarHoveredRef = useRef(false);
+  const bottomBarHoveredRef = useRef(false);
+  const onOsdHoverChangeRef = useRef(onOsdHoverChange);
+  onOsdHoverChangeRef.current = onOsdHoverChange;
+  const isAnyDropdownOpen =
+    showAudioMenu ||
+    showSubtitleMenu ||
+    showRateMenu ||
+    showSourceMenu ||
+    showSkipMenu ||
+    showSeekStepMenu;
+
+  useEffect(() => {
+    if (!visible) {
+      topBarHoveredRef.current = false;
+      bottomBarHoveredRef.current = false;
+    }
+    onOsdHoverChangeRef.current?.(
+      visible && (topBarHoveredRef.current || bottomBarHoveredRef.current || isAnyDropdownOpen)
+    );
+  }, [visible, isAnyDropdownOpen]);
+
+  useEffect(() => {
+    return () => {
+      onOsdHoverChangeRef.current?.(false);
+    };
+  }, []);
 
   useEffect(() => {
     const el = bottomContentRef.current;
@@ -641,6 +677,14 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
       {/* 顶部沉浸无框栏（对齐 YouTube/Bilibili：轻渐变护底 + 纯图标文字 + 保留顶部拖拽区） */}
       <div
         data-tauri-drag-region={isFullscreen ? undefined : ''}
+        onMouseEnter={() => {
+          topBarHoveredRef.current = true;
+          onOsdHoverChangeRef.current?.(true);
+        }}
+        onMouseLeave={() => {
+          topBarHoveredRef.current = false;
+          onOsdHoverChangeRef.current?.(bottomBarHoveredRef.current || isAnyDropdownOpen);
+        }}
         onDoubleClick={(e) => {
           if (!isFullscreen && e.target === e.currentTarget) {
             onToggleWindowMode();
@@ -662,7 +706,7 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
           <button
             onClick={onBack}
             className="p-1.5 rounded-lg text-white/90 hover:text-white hover:bg-white/15 transition cursor-pointer shrink-0"
-            title="返回详情页 (Esc)"
+            title={isFullscreen ? '返回详情页' : '返回详情页 (Esc)'}
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
@@ -764,6 +808,13 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
             ? 'pointer-events-auto cursor-pointer'
             : 'pointer-events-auto cursor-none'
         }`}
+        onMouseEnter={() => {
+          if (topBarHoveredRef.current || bottomBarHoveredRef.current) {
+            topBarHoveredRef.current = false;
+            bottomBarHoveredRef.current = false;
+            onOsdHoverChangeRef.current?.(isAnyDropdownOpen);
+          }
+        }}
         onClick={
           disableCenterClick
             ? undefined
@@ -777,6 +828,14 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
 
       {/* 底部沉浸无框控制栏（对齐 YouTube/Bilibili：轻渐变护底 + 贴底进度条 + 纯图标控制） */}
       <div
+        onMouseEnter={() => {
+          bottomBarHoveredRef.current = true;
+          onOsdHoverChangeRef.current?.(true);
+        }}
+        onMouseLeave={() => {
+          bottomBarHoveredRef.current = false;
+          onOsdHoverChangeRef.current?.(topBarHoveredRef.current || isAnyDropdownOpen);
+        }}
         className={`preserve-dark fixed bottom-0 left-0 right-0 pt-11 pb-2.5 px-5 player-osd-bottom-scrim z-20 transition-[opacity,transform] duration-300 ${
           !visible
             ? 'opacity-0 translate-y-2 pointer-events-none'
@@ -941,23 +1000,48 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                 )}
               </button>
 
-              {hasNextEpisode && onNextEpisode && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onNextEpisode();
-                  }}
-                  className="px-2 py-1.5 rounded-lg text-xs font-medium text-white/95 hover:text-white hover:bg-white/15 transition flex items-center space-x-1 cursor-pointer shrink-0"
-                  title={
-                    nextEpisodeLabel
-                      ? `下一集：${nextEpisodeLabel} (快捷键 N)`
-                      : '播放下一集 (快捷键 N)'
-                  }
-                >
-                  <SkipForward className="w-4 h-4 shrink-0" />
-                  <span className="hidden md:inline">下一集</span>
-                </button>
-              )}
+              {(() => {
+                const isNextEpisodeBusy = Boolean(
+                  isSwitchingEpisode || (episodesLoading && isEpisodeItem && !hasNextEpisode)
+                );
+                const showNextEpisodeSlot = Boolean(
+                  (hasNextEpisode && onNextEpisode) || isNextEpisodeBusy
+                );
+                if (!showNextEpisodeSlot) return null;
+                return (
+                  <button
+                    type="button"
+                    disabled={isNextEpisodeBusy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!isNextEpisodeBusy) {
+                        onNextEpisode?.();
+                      }
+                    }}
+                    className={`px-2 py-1.5 rounded-lg text-xs font-medium transition flex items-center space-x-1 shrink-0 ${
+                      isNextEpisodeBusy
+                        ? 'text-white/75 opacity-50 cursor-wait'
+                        : 'text-white/95 hover:text-white hover:bg-white/15 cursor-pointer'
+                    }`}
+                    title={
+                      isSwitchingEpisode
+                        ? '正在切换下一集...'
+                        : isNextEpisodeBusy
+                        ? '正在加载分集信息...'
+                        : nextEpisodeLabel
+                        ? `下一集：${nextEpisodeLabel} (快捷键 N)`
+                        : '播放下一集 (快捷键 N)'
+                    }
+                  >
+                    {isNextEpisodeBusy ? (
+                      <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                    ) : (
+                      <SkipForward className="w-4 h-4 shrink-0" />
+                    )}
+                    <span className="hidden lg:inline">下一集</span>
+                  </button>
+                );
+              })()}
 
               {/* 快退 / 步长调节 / 快进 组合控件 */}
               {onSeekDelta && (
@@ -1157,7 +1241,7 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                   closeAllDropdowns();
                   onToggleNetworkPopover?.();
                 }}
-                className={`hidden lg:flex items-center space-x-1.5 px-2 py-1 rounded-lg text-xs font-mono font-medium select-none transition cursor-pointer shrink-0 ${
+                className={`hidden sm:flex items-center space-x-1.5 px-2 py-1 rounded-lg text-xs font-mono font-medium select-none transition cursor-pointer shrink-0 ${
                   isNetworkPopoverOpen
                     ? 'bg-white/20 text-white'
                     : 'text-white/75 hover:text-white hover:bg-white/10'
@@ -1170,8 +1254,8 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                     ? '定位中'
                     : formatNetworkSpeed(networkSpeed)}
                 </span>
-                <span className="text-white/35">·</span>
-                <span className={`font-sans text-[11px] font-semibold ${proxyBadge.cls}`}>
+                <span className="hidden lg:inline text-white/35">·</span>
+                <span className={`hidden lg:inline font-sans text-[11px] font-semibold ${proxyBadge.cls}`}>
                   {proxyBadge.text}
                 </span>
               </button>

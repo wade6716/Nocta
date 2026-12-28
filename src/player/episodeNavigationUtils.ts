@@ -45,7 +45,7 @@ export function findNextSeason(
       .filter((s) => typeof s.IndexNumber === 'number' && s.IndexNumber > 0)
       .sort((a, b) => (a.IndexNumber ?? 0) - (b.IndexNumber ?? 0));
     const nextByNum = regularSeasons.find((s) => (s.IndexNumber ?? 0) > currentSeasonNumber);
-    if (nextByNum) return nextByNum;
+    return nextByNum ?? null;
   }
 
   if (currentSeason) {
@@ -62,6 +62,47 @@ export function findNextSeason(
   return null;
 }
 
+/**
+ * 在全剧分集回退路径中按当前季收敛分集列表，防止第 0 季特别篇或跨季分集混入同一播放队列。
+ */
+export function filterEpisodesForPlaybackSeason(
+  allEpisodes: EmbyItem[],
+  matchedEp: EmbyItem,
+  matchSeason: EmbyItem | null
+): EmbyItem[] {
+  if (!allEpisodes || allEpisodes.length === 0) return [];
+
+  if (matchSeason) {
+    const sameSeasonEps = allEpisodes.filter(
+      (ep) =>
+        ep.SeasonId === matchSeason.Id ||
+        (typeof matchSeason.IndexNumber === 'number' &&
+          ep.ParentIndexNumber === matchSeason.IndexNumber)
+    );
+    return sameSeasonEps.length > 0 ? sameSeasonEps : allEpisodes;
+  }
+
+  if (matchedEp.SeasonId) {
+    const sameSeasonIdEps = allEpisodes.filter(
+      (ep) =>
+        ep.SeasonId === matchedEp.SeasonId ||
+        (!ep.SeasonId &&
+          typeof matchedEp.ParentIndexNumber === 'number' &&
+          ep.ParentIndexNumber === matchedEp.ParentIndexNumber)
+    );
+    if (sameSeasonIdEps.length > 0) return sameSeasonIdEps;
+  }
+
+  if (typeof matchedEp.ParentIndexNumber === 'number') {
+    const sameSeasonNumEps = allEpisodes.filter(
+      (ep) => ep.ParentIndexNumber === matchedEp.ParentIndexNumber
+    );
+    if (sameSeasonNumEps.length > 0) return sameSeasonNumEps;
+  }
+
+  return allEpisodes;
+}
+
 export function isSameEpisodeSlot(
   currentItem: EmbyItem | null | undefined,
   candidate: EmbyItem | null | undefined
@@ -70,6 +111,13 @@ export function isSameEpisodeSlot(
   if (candidate.Id === currentItem.Id) return true;
   if (candidate.MediaSources?.some((ms) => ms.Id === currentItem.Id)) {
     return true;
+  }
+  if (
+    currentItem.SeasonId &&
+    candidate.SeasonId &&
+    currentItem.SeasonId !== candidate.SeasonId
+  ) {
+    return false;
   }
   if (
     currentItem.Type === 'Episode' &&
@@ -107,6 +155,7 @@ export function findCurrentEpisodeIndex(episodes: EmbyItem[], item: EmbyItem | n
   ) {
     const bySlot = episodes.findIndex(
       (e) =>
+        !(item.SeasonId && e.SeasonId && e.SeasonId !== item.SeasonId) &&
         e.IndexNumber === item.IndexNumber &&
         (e.ParentIndexNumber ?? null) === (item.ParentIndexNumber ?? null)
     );

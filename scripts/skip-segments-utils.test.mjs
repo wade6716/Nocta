@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildSkipCanonicalKey,
   computeOutroSegmentPatch,
+  getSkipSeriesYear,
   mergeSkipSegmentEntries,
   OUTRO_ASK_TOAST_MS,
   OUTRO_AUTO_COUNTDOWN_MS,
@@ -173,10 +174,186 @@ test('mergeSkipSegmentEntries merges intro and outro independently by field LWW 
 
   // 清洗历史无 updatedAt 的条目，避免被当作 0 时间戳丢弃
   const sanitized = sanitizeSkipSegmentsRecord({
-    series_legacy: { itemId: 'ep1', introEnd: 80 },
+    series_legacy: { itemId: 'ep1', introEnd: 80, seriesYear: 2020 },
+    series_bad_year: { itemId: 'ep3', introEnd: 85, seriesYear: 99999 },
+    clear_only: { itemId: 'ep4', introUpdatedAt: 2000, updatedAt: 2000 },
     broken_empty: { itemId: 'ep2' },
   });
   assert.equal(sanitized.series_legacy.introEnd, 80);
   assert.equal(sanitized.series_legacy.updatedAt, 1);
+  assert.equal(sanitized.series_legacy.seriesYear, 2020);
+  assert.equal(sanitized.series_bad_year.seriesYear, undefined);
+  assert.equal('clear_only' in sanitized, false);
   assert.equal('broken_empty' in sanitized, false);
+
+  // preserveClearOnlyEntries=true 保留带字段清除时间戳的 v2 记录供同步合并转墓碑，同时仍丢弃无时间戳空壳
+  const sanitizedForSync = sanitizeSkipSegmentsRecord(
+    {
+      clear_only: { itemId: 'ep4', introUpdatedAt: 2000, updatedAt: 2000 },
+      broken_empty: { itemId: 'ep2' },
+    },
+    { preserveClearOnlyEntries: true }
+  );
+  assert.equal(sanitizedForSync.clear_only?.introUpdatedAt, 2000);
+  assert.equal('broken_empty' in sanitizedForSync, false);
+});
+
+test('mergeSkipSegmentEntries preserves legacy field timestamp below mergedUpdatedAt so later clears never resurrect', () => {
+  // 3 端场景 A：设备 1 遗留记录仅含 outroStart(updatedAt=1000, 无 outroUpdatedAt)，设备 2 在 T=1500 新增片头
+  const mergedAB = mergeSkipSegmentEntries(
+    { itemId: 'ep1', outroStart: 1320, outroOffsetFromEnd: 90, updatedAt: 1000 },
+    { itemId: 'ep2', introEnd: 90, introUpdatedAt: 1500, updatedAt: 1500 }
+  );
+  assert.equal(mergedAB.introEnd, 90);
+  assert.equal(mergedAB.outroStart, 1320);
+  assert.equal(mergedAB.updatedAt, 1500);
+  // 关键：未修改的遗留片尾必须显式落盘 outroUpdatedAt=1000，绝不能回退继承 updatedAt=1500
+  assert.equal(mergedAB.outroUpdatedAt, 1000);
+
+  // 设备 3 在 T=1200 清除了片尾（介于 1000 与 1500 之间）-> 合并后片尾必须保持清除，不复活
+  const afterClearC = mergeSkipSegmentEntries(mergedAB, {
+    itemId: 'ep3',
+    outroUpdatedAt: 1200,
+    updatedAt: 1200,
+  });
+  assert.equal(afterClearC.introEnd, 90);
+  assert.equal(afterClearC.outroStart, undefined);
+  assert.equal(afterClearC.outroOffsetFromEnd, undefined);
+  assert.equal(afterClearC.outroUpdatedAt, 1200);
+
+  // 对称场景 B：设备 1 遗留记录仅含 introEnd(updatedAt=1000)，设备 2 在 T=1500 新增片尾，设备 3 在 T=1200 清除片头
+  const mergedIntroLegacy = mergeSkipSegmentEntries(
+    { itemId: 'ep1', introEnd: 88, updatedAt: 1000 },
+    { itemId: 'ep2', outroStart: 1400, outroUpdatedAt: 1500, updatedAt: 1500 }
+  );
+  assert.equal(mergedIntroLegacy.introUpdatedAt, 1000);
+  const afterIntroClear = mergeSkipSegmentEntries(mergedIntroLegacy, {
+    itemId: 'ep3',
+    introUpdatedAt: 1200,
+    updatedAt: 1200,
+  });
+  assert.equal(afterIntroClear.introEnd, undefined);
+  assert.equal(afterIntroClear.outroStart, 1400);
+
+  // 单设备多键归并场景：item_ 遗留片尾(1000) + series_ 片头(1500) + 跨服旧键在 T=1200 清除片尾（且 updatedAt=1600）
+  const singleDeviceResolved = resolveSkipSegmentsForItem(
+    {
+      item_ep1: {
+        itemId: 'ep1',
+        outroStart: 1320,
+        outroOffsetFromEnd: 90,
+        updatedAt: 1000,
+      },
+      series_s1: {
+        itemId: 'ep1',
+        introEnd: 90,
+        introUpdatedAt: 1500,
+        canonicalKey: 'series:title:测试番剧',
+        seriesName: '测试番剧',
+        updatedAt: 1500,
+      },
+      series_old: {
+        itemId: 'ep1',
+        introEnd: 90,
+        introUpdatedAt: 1500,
+        outroUpdatedAt: 1200,
+        canonicalKey: 'series:title:测试番剧',
+        seriesName: '测试番剧',
+        updatedAt: 1600,
+      },
+    },
+    {
+      Id: 'ep1',
+      Type: 'Episode',
+      SeriesId: 's1',
+      SeriesName: '测试番剧',
+    }
+  );
+  assert.ok(singleDeviceResolved);
+  assert.equal(singleDeviceResolved.segments.introEnd, 90);
+  assert.equal(singleDeviceResolved.segments.outroStart, undefined);
+  assert.equal(singleDeviceResolved.segments.outroOffsetFromEnd, undefined);
+});
+
+test('seriesYear guard prevents same-title remake collisions while ignoring Episode air years and preserving backward compatibility', () => {
+  // CRITICAL：仅 Series 提取 seriesYear，Episode 即使带 ProductionYear/PremiereDate 也严禁提取
+  assert.equal(
+    getSkipSeriesYear({
+      Id: 'ser-2024',
+      Type: 'Series',
+      Name: '狼与香辛料',
+      ProductionYear: 2024,
+    }),
+    2024
+  );
+  assert.equal(
+    getSkipSeriesYear({
+      Id: 'ep-s2',
+      Type: 'Episode',
+      SeriesId: 'ser-2008',
+      SeriesName: '狼与香辛料',
+      ProductionYear: 2009,
+      PremiereDate: '2009-07-09T00:00:00Z',
+    }),
+    undefined
+  );
+
+  const skipSegments = {
+    series_old_1999: {
+      itemId: 'ser-1999',
+      introEnd: 85,
+      canonicalKey: 'series:title:全职猎人',
+      seriesName: '全职猎人',
+      seriesYear: 1999,
+      introUpdatedAt: 3000,
+      updatedAt: 3000,
+    },
+    series_legacy_no_year: {
+      itemId: 'ser-legacy',
+      introEnd: 92,
+      canonicalKey: 'series:title:钢之炼金术师',
+      seriesName: '钢之炼金术师',
+      introUpdatedAt: 3000,
+      updatedAt: 3000,
+    },
+  };
+
+  // 1. 同名翻拍剧集（双方均有 seriesYear 且不同：1999 vs 2011）-> 跳过裸剧名兜底，不误匹配
+  const remakeSeries = resolveSkipSegmentsForItem(skipSegments, {
+    Id: 'ser-2011',
+    Type: 'Series',
+    Name: '全职猎人',
+    ProductionYear: 2011,
+  });
+  assert.equal(remakeSeries, undefined);
+
+  // 2. 同名且同年份（1999 vs 1999）-> 跨服兜底正常命中
+  const sameYearSeries = resolveSkipSegmentsForItem(skipSegments, {
+    Id: 'ser-1999-other-server',
+    Type: 'Series',
+    Name: '全职猎人',
+    ProductionYear: 1999,
+  });
+  assert.ok(sameYearSeries);
+  assert.equal(sameYearSeries.segments.introEnd, 85);
+
+  // 3. 任一侧无 seriesYear（旧版未记录年份的条目 或 仅持 Episode 元数据）-> 保持向后兼容匹配
+  const targetWithYearLegacyEntry = resolveSkipSegmentsForItem(skipSegments, {
+    Id: 'ser-2009',
+    Type: 'Series',
+    Name: '钢之炼金术师',
+    ProductionYear: 2009,
+  });
+  assert.ok(targetWithYearLegacyEntry);
+  assert.equal(targetWithYearLegacyEntry.segments.introEnd, 92);
+
+  const episodeWithoutSeriesYear = resolveSkipSegmentsForItem(skipSegments, {
+    Id: 'ep-1',
+    Type: 'Episode',
+    SeriesId: 'ser-other',
+    SeriesName: '全职猎人',
+    ProductionYear: 2012, // 分集年份必须被忽略
+  });
+  assert.ok(episodeWithoutSeriesYear);
+  assert.equal(episodeWithoutSeriesYear.segments.introEnd, 85);
 });

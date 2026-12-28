@@ -16,7 +16,11 @@ import {
   type SkipSettings,
   type VideoLayoutConfig,
 } from '../stores/usePlayerStore';
-import { hasActiveSkipSegments, mergeSkipSegmentEntries } from '../player/skipSegmentsUtils';
+import {
+  hasActiveSkipSegments,
+  mergeSkipSegmentEntries,
+  sanitizeSkipSegmentsRecord,
+} from '../player/skipSegmentsUtils';
 import {
   DEFAULT_STREAM_SPEED_TEST_CONFIG,
   getActiveServerLine,
@@ -55,7 +59,12 @@ import {
   type DeletedItemTombstone,
 } from './configSyncMeta';
 
+/** 当前配置数据结构版本号：未标注视为遗留 v1；v2 引入片头/片尾字段级 LWW 与统一入站规范化入口 */
+export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
+
 export interface NoctaConfigData {
+  /** 配置数据结构版本（缺省视为 v1，导出与合并输出默认标注为 CURRENT_CONFIG_SCHEMA_VERSION） */
+  schemaVersion?: number;
   servers: SavedServer[];
   currentServerId: string | null;
   danmuServers: DanmuServerEntry[];
@@ -1082,6 +1091,40 @@ function pickServerConnectionFingerprint(servers: SavedServer[]) {
     }));
 }
 
+export function resolveConfigSchemaVersion(
+  data?: Pick<NoctaConfigData, 'schemaVersion'> | null
+): number {
+  const raw = data?.schemaVersion;
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : 1;
+}
+
+/**
+ * 统一入站配置 Schema 规范化入口（向后兼容未标注版本的 v1 与 v2+ 配置）：
+ * - 不修改入参对象，也不注入原对象不存在的可选键；
+ * - 清洗损坏或缺失基线时间戳的 skipSegments（同时保留 v2 字段清除记录供合并转墓碑）；
+ * - 将有效版本号收敛至至少 CURRENT_CONFIG_SCHEMA_VERSION（保留更高的未来版本号）。
+ */
+export function normalizeIncomingConfigSchema(data: NoctaConfigData): NoctaConfigData {
+  const version = resolveConfigSchemaVersion(data);
+  const nextSchemaVersion = Math.max(version, CURRENT_CONFIG_SCHEMA_VERSION);
+  const servers = Array.isArray(data.servers) ? data.servers : [];
+  const danmuServers = Array.isArray(data.danmuServers) ? data.danmuServers : [];
+  const skipSegments =
+    data.skipSegments && typeof data.skipSegments === 'object' && !Array.isArray(data.skipSegments)
+      ? sanitizeSkipSegmentsRecord<SkipSegments>(data.skipSegments, {
+          preserveClearOnlyEntries: true,
+        })
+      : {};
+
+  return {
+    ...data,
+    schemaVersion: nextSchemaVersion,
+    servers,
+    danmuServers,
+    skipSegments,
+  };
+}
+
 /**
  * 剥离本机运行态/私有选择字段后再比对远端差异，避免不同设备停留在不同服务器或弹幕延迟不同导致无限乒乓上传
  */
@@ -1090,7 +1133,13 @@ function normalizeForRemoteDiff(
   validServerIds: Set<string>,
   validDanmuIds: Set<string>
 ): Record<string, unknown> {
-  const { currentServerId, activeDanmuServerId, danmuServers, ...rest } = data;
+  const {
+    schemaVersion: _schemaVersion,
+    currentServerId,
+    activeDanmuServerId,
+    danmuServers,
+    ...rest
+  } = data;
   const cleanDanmu = (danmuServers || []).map((entry) => {
     const { status: _s, latency: _l, errorMessage: _e, ...persistent } = entry;
     return persistent;
@@ -1113,12 +1162,19 @@ function normalizeForRemoteDiff(
  * 智能双向合并两套配置数据（返回合并后的完整配置与差异报告）
  */
 export function mergeConfigDataWithReport(
-  local: NoctaConfigData,
-  remote: NoctaConfigData,
+  rawLocal: NoctaConfigData,
+  rawRemote: NoctaConfigData,
   context?: MergeConfigContext
 ): MergeConfigReport {
   const now = context?.now ?? Date.now();
   const legacyPreferRemote = resolveLegacyPreferRemote(context);
+  const local = normalizeIncomingConfigSchema(rawLocal);
+  const remote = normalizeIncomingConfigSchema(rawRemote);
+  const mergedSchemaVersion = Math.max(
+    resolveConfigSchemaVersion(rawLocal),
+    resolveConfigSchemaVersion(rawRemote),
+    CURRENT_CONFIG_SCHEMA_VERSION
+  );
 
   const localSecTs = sanitizeSectionTimestamps(local.sectionUpdatedAt);
   const remoteSecTs = sanitizeSectionTimestamps(remote.sectionUpdatedAt);
@@ -1533,6 +1589,7 @@ export function mergeConfigDataWithReport(
   }
 
   const merged: NoctaConfigData = {
+    schemaVersion: mergedSchemaVersion,
     servers: mergedServers,
     currentServerId: nextCurrentServerId,
     danmuServers: mergedDanmuServers,
@@ -1561,26 +1618,33 @@ export function mergeConfigDataWithReport(
   const validServerIds = new Set(mergedServers.map((s) => s.id));
   const validDanmuIds = new Set(mergedDanmuServers.map((s) => s.id));
 
-  const stripWatchHistoryForLocalDiff = (cfg: NoctaConfigData): NoctaConfigData => {
+  const stripLocalDiffMeta = (
+    cfg: NoctaConfigData,
+    stripWatchHistory: boolean
+  ): NoctaConfigData => {
     const clone: NoctaConfigData = { ...cfg };
-    delete clone.watchHistoryLedger;
-    if (clone.mapEntryUpdatedAt?.watchHistory) {
-      const nextMapTs = { ...clone.mapEntryUpdatedAt };
-      delete nextMapTs.watchHistory;
-      if (Object.keys(nextMapTs).length > 0) {
-        clone.mapEntryUpdatedAt = nextMapTs;
-      } else {
-        delete clone.mapEntryUpdatedAt;
+    delete clone.schemaVersion;
+    if (stripWatchHistory) {
+      delete clone.watchHistoryLedger;
+      if (clone.mapEntryUpdatedAt?.watchHistory) {
+        const nextMapTs = { ...clone.mapEntryUpdatedAt };
+        delete nextMapTs.watchHistory;
+        if (Object.keys(nextMapTs).length > 0) {
+          clone.mapEntryUpdatedAt = nextMapTs;
+        } else {
+          delete clone.mapEntryUpdatedAt;
+        }
       }
     }
     return clone;
   };
 
-  const localChanged = mergedWantsCloudLedger
-    ? !deepEqual(local, merged)
-    : !deepEqual(stripWatchHistoryForLocalDiff(local), stripWatchHistoryForLocalDiff(merged));
+  const localChanged = !deepEqual(
+    stripLocalDiffMeta(rawLocal, !mergedWantsCloudLedger),
+    stripLocalDiffMeta(merged, !mergedWantsCloudLedger)
+  );
   const remoteChanged = !deepEqual(
-    normalizeForRemoteDiff(remote, validServerIds, validDanmuIds),
+    normalizeForRemoteDiff(rawRemote, validServerIds, validDanmuIds),
     normalizeForRemoteDiff(merged, validServerIds, validDanmuIds)
   );
   const serversOrProxyChanged =
@@ -1708,8 +1772,8 @@ export function mergeConfigDataWithReport(
     return parts.join(' / ');
   };
 
-  const localDiff = countConfigDiff(local, merged, mergedWantsCloudLedger);
-  const remoteDiff = countConfigDiff(remote, merged, mergedWantsCloudLedger);
+  const localDiff = countConfigDiff(rawLocal, merged, mergedWantsCloudLedger);
+  const remoteDiff = countConfigDiff(rawRemote, merged, mergedWantsCloudLedger);
   const localText = formatDiffCounts(localDiff);
   const remoteText = formatDiffCounts(remoteDiff);
   let summaryText = '无变更';

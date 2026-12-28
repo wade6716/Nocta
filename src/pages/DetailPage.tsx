@@ -15,7 +15,7 @@ import {
 import { useAuthStore } from '../stores/useAuthStore';
 import { findCachedItemById, useMediaStore } from '../stores/useMediaStore';
 import { usePlaybackSyncStore } from '../stores/usePlaybackSyncStore';
-import { usePlayerStore } from '../stores/usePlayerStore';
+import { resolveSeriesDanmakuBinding, usePlayerStore } from '../stores/usePlayerStore';
 import {
   DetailPageSkeleton,
   EpisodeGridSkeleton,
@@ -1063,8 +1063,13 @@ export const DetailPage: React.FC = () => {
     if (!item) return null;
     const activeId = activePlayableItem?.Id || item.Id;
     const parentSeriesId = item.Type === 'Series' ? item.Id : item.SeriesId;
+    const seasonNumber =
+      activePlayableItem?.ParentIndexNumber ??
+      (item.Type === 'Episode' ? item.ParentIndexNumber : undefined);
     const itemBinding = activeId ? danmakuBindings[activeId] : undefined;
-    const seriesBinding = parentSeriesId ? seriesDanmakuBindings[parentSeriesId] : undefined;
+    const seriesBinding = parentSeriesId
+      ? resolveSeriesDanmakuBinding(seriesDanmakuBindings, parentSeriesId, seasonNumber)?.binding
+      : undefined;
     const boundTitle = itemBinding?.animeTitle || seriesBinding?.animeTitle || null;
 
     const itemOffset = activeId !== undefined ? itemOffsets[activeId] : undefined;
@@ -1080,6 +1085,7 @@ export const DetailPage: React.FC = () => {
     return { boundTitle, offset: effectiveOffset };
   }, [
     activePlayableItem?.Id,
+    activePlayableItem?.ParentIndexNumber,
     item,
     danmakuBindings,
     seriesDanmakuBindings,

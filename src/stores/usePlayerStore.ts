@@ -155,6 +155,8 @@ export interface SkipSegments {
   canonicalKey?: string;
   /** 规范化剧集名（辅助跨服匹配） */
   seriesName?: string;
+  /** 剧集首播/制作年份（仅来自 item.Type === 'Series'，严禁取分集年份；防止同名翻拍剧集误匹配） */
+  seriesYear?: number;
   updatedAt: number;
 }
 
@@ -1202,7 +1204,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           nextSeriesBindings = configs.seriesDanmakuBindings;
         }
         nextLayouts = configs.videoLayouts ?? {};
-        nextSkipSegments = configs.skipSegments ?? {};
+        nextSkipSegments = configs.skipSegments
+          ? sanitizeSkipSegmentsRecord<SkipSegments>(configs.skipSegments)
+          : {};
         nextSkipSettings = configs.skipSettings
           ? { ...DEFAULT_SKIP_SETTINGS, ...configs.skipSettings }
           : { ...DEFAULT_SKIP_SETTINGS };

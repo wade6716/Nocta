@@ -175,6 +175,7 @@ export function useMediaSessionController({
 
   // 3. 监听系统媒体键 / 蓝牙 AVRCP 入耳检测事件 & 原生音频设备断连事件
   useEffect(() => {
+    const listenerMountedAt = Date.now();
     const handleAutoPause = (label: string, subLabel?: string) => {
       if (loadingRef.current || errorRef.current || pausedRef.current) return;
       onPauseRef.current();
@@ -226,13 +227,43 @@ export function useMediaSessionController({
           const payload = event.payload;
           if (!payload) return;
 
+          const prevName = payload.previousDeviceName?.trim() || '';
+          const currName = payload.currentDeviceName?.trim() || '';
+
           if (payload.shouldPause && pauseOnDisconnectRef.current) {
             const subLabel =
-              payload.previousDeviceName && payload.currentDeviceName
-                ? `${payload.previousDeviceName} → ${payload.currentDeviceName}`
-                : payload.previousDeviceName || '音频输出设备已断开或切换至外放';
+              prevName && currName && prevName !== currName
+                ? `${prevName} → ${currName}`
+                : prevName || currName || '音频输出设备已断开或切换至外放';
 
             handleAutoPause('检测到耳机断开，已自动暂停', subLabel);
+          } else if (
+            !payload.shouldPause &&
+            !errorRef.current &&
+            Date.now() - listenerMountedAt >= 800 &&
+            (Boolean(currName) || payload.reason === 'device_reconnected')
+          ) {
+            const isReconnect = payload.reason === 'device_reconnected';
+            const label = isReconnect
+              ? currName
+                ? `已重连音频输出 · ${currName}`
+                : '音频输出已重新连接'
+              : currName
+              ? `已切换音频输出 · ${currName}`
+              : '音频输出设备已切换';
+            const subLabel = pausedRef.current
+              ? '恢复播放时将自动应用新设备'
+              : isReconnect
+              ? '正在同步音频输出设备'
+              : undefined;
+            showMiniHudRef.current(
+              {
+                icon: 'headphones',
+                label,
+                subLabel,
+              },
+              2200
+            );
           }
 
           // 无论是否自动暂停、无论断开还是重连，都通知播放器标记或执行音频输出重载，

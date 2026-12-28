@@ -1158,7 +1158,7 @@ html.light .nocta-player-scope :where(
   color: #1D1D1F;
 }
 
-html.light .nocta-player-scope .group:not(.hover\:bg-\[\#1D1D1F\]):not(.hover\:bg-black):not(.hover\:bg-primary):not(.bg-\[\#1D1D1F\]):hover :where(.group-hover\:text-white):where(:not(.preserve-dark, .preserve-dark *, .group-hover\:bg-primary)) {
+html.light .nocta-player-scope .group:not(.hover\:bg-\[\#1D1D1F\]):not(.hover\:bg-black):not(.hover\:bg-primary):not(.hover\:bg-primary\/80):not(.bg-\[\#1D1D1F\]):hover :where(.group-hover\:text-white):where(:not(.preserve-dark, .preserve-dark *, .group-hover\:bg-primary)) {
   color: #1D1D1F;
 }
 

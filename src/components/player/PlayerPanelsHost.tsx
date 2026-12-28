@@ -349,18 +349,6 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
         onCancel={onCancelOutro}
       />
 
-      {/* 弹幕加载或绑定提示 Toast */}
-      {danmuToast && (
-        <div
-          className={`fixed ${
-            stallSwitchHint?.visible ? 'top-36' : 'top-20'
-          } right-6 z-40 max-w-md bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-black/[0.12] dark:border-white/[0.14] text-[#1D1D1F] dark:text-white text-xs px-4 py-2.5 rounded-xl flex items-center space-x-2.5 animate-in fade-in slide-in-from-top-2`}
-        >
-          <span className="w-2 h-2 rounded-full bg-[#1D1D1F] dark:bg-white animate-ping flex-shrink-0" />
-          <span className="font-medium truncate">{danmuToast}</span>
-        </div>
-      )}
-
       <SkipNoticeToast message={skipNotice} />
 
       {/* 本地观影账本续播轻量提示条（遵循 Windows 透明 WebView2 高不透明底无大阴影规范） */}
@@ -404,81 +392,94 @@ export const PlayerPanelsHost: React.FC<PlayerPanelsHostProps> = ({
         </div>
       )}
 
-      {/* 播放缓冲拥堵：备用线路无感测速择优热切胶囊（高不透明底 + 细描边，兼容 Windows 透明 WebView2） */}
-      {stallSwitchHint?.visible && onSwitchBestBackupLine && (
-        <div className="fixed top-20 right-6 z-40 max-w-sm bg-white/[0.97] dark:bg-[#141416]/[0.95] border border-black/[0.14] dark:border-sky-400/35 text-[#1D1D1F] dark:text-white text-xs p-3 rounded-xl flex items-start space-x-2.5 animate-in fade-in slide-in-from-top-2">
-          <div className="flex-1 space-y-2">
-            <div className="leading-relaxed text-[#1D1D1F] dark:text-white/90">
-              {stallSwitchHint.reason}
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={stallSwitchHint.switching}
-                onClick={onSwitchBestBackupLine}
-                className="px-2.5 py-1 rounded-lg bg-[#1D1D1F] hover:bg-black text-white dark:bg-[#38BDF8] dark:hover:bg-[#0EA5E9] dark:text-slate-950 font-semibold transition cursor-pointer disabled:opacity-60"
-              >
-                {stallSwitchHint.switching ? '测速切线中...' : '测速择优切线'}
-              </button>
-              <button
-                type="button"
-                onClick={() => onDismissStallHint?.()}
-                className="px-2 py-1 rounded-lg bg-black/[0.06] hover:bg-black/[0.12] text-[#3A3A3C] hover:text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/15 dark:text-white/75 dark:hover:text-white transition cursor-pointer"
-              >
-                暂不切换
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 时长偏差提示 Banner（支持智能一键校准） */}
-      {durationAlert && (
-        <div className="fixed top-32 right-6 z-40 max-w-sm bg-white/[0.97] dark:bg-[#141416]/[0.95] border border-amber-500/40 dark:border-amber-400/35 text-amber-950 dark:text-amber-200 text-xs p-3 rounded-xl flex items-start space-x-2 animate-in fade-in slide-in-from-top-2">
-          <AlertCircle className="w-4 h-4 flex-shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
-          <div className="flex-1 space-y-2">
-            <div className="leading-relaxed">{alignmentSuggestion?.reason || durationAlert}</div>
-            {alignmentSuggestion &&
-              !alignmentSuggestion.likelyTailOnly &&
-              typeof alignmentSuggestion.recommendedOffsetSec === 'number' &&
-              alignmentSuggestion.recommendedOffsetSec !== 0 &&
-              onApplyRecommendedDanmakuOffset && (() => {
-                const offsetSec = alignmentSuggestion.recommendedOffsetSec;
-                return (
-                <div className="flex items-center gap-1.5">
+      {/* 右上角轻量通知堆栈（切线建议 / 弹幕提示 / 时长偏差统一流式排布，杜绝重叠遮挡，高不透明底无外阴影） */}
+      {((stallSwitchHint?.visible && onSwitchBestBackupLine) || danmuToast || durationAlert) && (
+        <div className="fixed top-20 right-6 z-40 flex flex-col items-end gap-2.5 pointer-events-none">
+          {/* 播放缓冲拥堵：备用线路无感测速择优热切胶囊 */}
+          {stallSwitchHint?.visible && onSwitchBestBackupLine && (
+            <div className="pointer-events-auto max-w-sm bg-white/[0.97] dark:bg-[#141416]/[0.95] border border-black/[0.14] dark:border-sky-400/35 text-[#1D1D1F] dark:text-white text-xs p-3 rounded-xl flex items-start space-x-2.5 animate-in fade-in slide-in-from-top-2">
+              <div className="flex-1 space-y-2">
+                <div className="leading-relaxed text-[#1D1D1F] dark:text-white/90">
+                  {stallSwitchHint.reason}
+                </div>
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() =>
-                      onApplyRecommendedDanmakuOffset(offsetSec, false)
-                    }
-                    className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 border border-amber-700/20 text-white dark:bg-amber-500/25 dark:hover:bg-amber-500/40 dark:border-amber-400/40 dark:text-amber-100 font-semibold transition cursor-pointer"
+                    disabled={stallSwitchHint.switching}
+                    onClick={onSwitchBestBackupLine}
+                    className="px-2.5 py-1 rounded-lg bg-[#1D1D1F] hover:bg-black text-white dark:bg-[#38BDF8] dark:hover:bg-[#0EA5E9] dark:text-slate-950 font-semibold transition cursor-pointer disabled:opacity-60"
                   >
-                    一键对齐{' '}
-                    {offsetSec > 0
-                      ? `+${offsetSec}s`
-                      : `${offsetSec}s`}
+                    {stallSwitchHint.switching ? '测速切线中...' : '测速择优切线'}
                   </button>
-                  {item.SeriesId && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onApplyRecommendedDanmakuOffset(offsetSec, true)
-                      }
-                      className="px-2 py-1 rounded-lg bg-black/[0.06] hover:bg-black/[0.12] text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/15 dark:text-white/85 transition cursor-pointer"
-                    >
-                      应用整剧
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => onDismissStallHint?.()}
+                    className="px-2 py-1 rounded-lg bg-black/[0.06] hover:bg-black/[0.12] text-[#3A3A3C] hover:text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/15 dark:text-white/75 dark:hover:text-white transition cursor-pointer"
+                  >
+                    暂不切换
+                  </button>
                 </div>
-                );
-              })()}
-          </div>
-          <button
-            onClick={() => setDurationAlert(null)}
-            className="text-[#6E6E73] hover:text-[#1D1D1F] dark:text-white/55 dark:hover:text-white ml-1 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+              </div>
+            </div>
+          )}
+
+          {/* 弹幕加载或绑定提示 Toast */}
+          {danmuToast && (
+            <div className="pointer-events-auto max-w-md bg-white/[0.95] dark:bg-[#141416]/[0.94] border border-black/[0.12] dark:border-white/[0.14] text-[#1D1D1F] dark:text-white text-xs px-4 py-2.5 rounded-xl flex items-center space-x-2.5 animate-in fade-in slide-in-from-top-2">
+              <span className="w-2 h-2 rounded-full bg-[#1D1D1F] dark:bg-white animate-ping flex-shrink-0" />
+              <span className="font-medium truncate">{danmuToast}</span>
+            </div>
+          )}
+
+          {/* 时长偏差提示 Banner（支持智能一键校准） */}
+          {durationAlert && (
+            <div className="pointer-events-auto max-w-sm bg-white/[0.97] dark:bg-[#141416]/[0.95] border border-amber-500/40 dark:border-amber-400/35 text-amber-950 dark:text-amber-200 text-xs p-3 rounded-xl flex items-start space-x-2 animate-in fade-in slide-in-from-top-2">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+              <div className="flex-1 space-y-2">
+                <div className="leading-relaxed">{alignmentSuggestion?.reason || durationAlert}</div>
+                {alignmentSuggestion &&
+                  !alignmentSuggestion.likelyTailOnly &&
+                  typeof alignmentSuggestion.recommendedOffsetSec === 'number' &&
+                  alignmentSuggestion.recommendedOffsetSec !== 0 &&
+                  onApplyRecommendedDanmakuOffset && (() => {
+                    const offsetSec = alignmentSuggestion.recommendedOffsetSec;
+                    return (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onApplyRecommendedDanmakuOffset(offsetSec, false)
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 border border-amber-700/20 text-white dark:bg-amber-500/25 dark:hover:bg-amber-500/40 dark:border-amber-400/40 dark:text-amber-100 font-semibold transition cursor-pointer"
+                      >
+                        一键对齐{' '}
+                        {offsetSec > 0
+                          ? `+${offsetSec}s`
+                          : `${offsetSec}s`}
+                      </button>
+                      {item.SeriesId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onApplyRecommendedDanmakuOffset(offsetSec, true)
+                          }
+                          className="px-2 py-1 rounded-lg bg-black/[0.06] hover:bg-black/[0.12] text-[#1D1D1F] dark:bg-white/10 dark:hover:bg-white/15 dark:text-white/85 transition cursor-pointer"
+                        >
+                          应用整剧
+                        </button>
+                      )}
+                    </div>
+                    );
+                  })()}
+              </div>
+              <button
+                onClick={() => setDurationAlert(null)}
+                className="text-[#6E6E73] hover:text-[#1D1D1F] dark:text-white/55 dark:hover:text-white ml-1 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 

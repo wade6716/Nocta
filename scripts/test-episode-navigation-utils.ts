@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { EmbyItem } from '../src/api/embyClient';
 import {
+  filterEpisodesForPlaybackSeason,
   findCurrentEpisodeIndex,
   findNextSeason,
   formatEpisodeShortLabel,
+  isSameEpisodeSlot,
   pickMatchingSeason,
   resolveAdjacentEpisodes,
 } from '../src/player/episodeNavigationUtils';
@@ -97,4 +99,87 @@ test('findCurrentEpisodeIndex and resolveAdjacentEpisodes handle multi-version I
   assert.equal(adj3.nextEpisode?.Id, 's2-ep-1');
   assert.equal(formatEpisodeShortLabel(s2e1, ep3), '第 2 季 第 1 集 · 新篇章');
   assert.equal(formatEpisodeShortLabel(ep2a, ep1), '第 2 集 · 第 2 集标题');
+});
+
+test('findNextSeason never jumps backwards on unsorted seasons or into unnumbered extras', () => {
+  const s1 = makeSeason('s1', 1);
+  const s2 = makeSeason('s2', 2);
+  const s3 = makeSeason('s3', 3);
+  const unnumberedExtras = makeSeason('extras', undefined, '花絮');
+
+  // 1. 乱序季列表 [s1, s3, s2] 下，第 3 季大结局后严禁倒跳回第 2 季
+  assert.equal(findNextSeason([s1, s3, s2], s3, makeEpisode('e12', 12, 3)), null);
+  assert.equal(findNextSeason([s1, s3, s2], s1, makeEpisode('e12', 12, 1))?.Id, 's2');
+
+  // 2. 末季后存在无编号虚拟季（IndexNumber: undefined）时严禁误跳入
+  assert.equal(
+    findNextSeason([s1, s2, unnumberedExtras], s2, makeEpisode('e12', 12, 2)),
+    null
+  );
+
+  // 3. 仅当当前季本身无编号（currentSeasonNumber === null）时才使用数组顺序兜底，且仍跳过第 0 季特别篇
+  const unnumberedA = makeSeason('part-a', undefined, '上篇');
+  const unnumberedB = makeSeason('part-b', undefined, '下篇');
+  const s0 = makeSeason('s0', 0, '特别篇');
+  assert.equal(
+    findNextSeason(
+      [unnumberedA, s0, unnumberedB],
+      unnumberedA,
+      { Id: 'ep-a', Name: 'A', Type: 'Episode', SeasonId: 'part-a' }
+    )?.Id,
+    'part-b'
+  );
+});
+
+test('isSameEpisodeSlot and findCurrentEpisodeIndex distinguish episodes across differing SeasonIds when ParentIndexNumber is missing', () => {
+  const s1e1 = makeEpisode('s1-e1', 1, 1, {
+    SeasonId: 'season-1',
+    ParentIndexNumber: undefined,
+  });
+  const s2e1 = makeEpisode('s2-e1', 1, 2, {
+    SeasonId: 'season-2',
+    ParentIndexNumber: undefined,
+  });
+  const s1e1Dup = makeEpisode('s1-e1-4k', 1, 1, {
+    SeasonId: 'season-1',
+    ParentIndexNumber: undefined,
+  });
+
+  assert.equal(isSameEpisodeSlot(s1e1, s2e1), false);
+  assert.equal(isSameEpisodeSlot(s1e1, s1e1Dup), true);
+  assert.equal(findCurrentEpisodeIndex([s1e1, s2e1], s2e1), 1);
+
+  const adj = resolveAdjacentEpisodes([s1e1, s2e1], s1e1);
+  assert.equal(adj.nextEpisode?.Id, 's2-e1');
+});
+
+test('filterEpisodesForPlaybackSeason isolates Specials and multi-season episodes when matchSeason is null', () => {
+  const sp1 = makeEpisode('sp-1', 1, 0, { SeasonId: 'season-0' });
+  const sp2 = makeEpisode('sp-2', 2, 0, { SeasonId: 'season-0' });
+  const s1e1 = makeEpisode('s1-1', 1, 1, { SeasonId: 'season-1' });
+  const s1e2 = makeEpisode('s1-2', 2, 1, { SeasonId: 'season-1' });
+  const s2e1 = makeEpisode('s2-1', 1, 2, { SeasonId: 'season-2' });
+  const all = [sp1, sp2, s1e1, s1e2, s2e1];
+
+  // 1. matchSeason 为 null 且当前播放第 0 季特别篇 -> 仅保留第 0 季，绝不续播跳入第 1 季正片
+  const spFiltered = filterEpisodesForPlaybackSeason(all, sp2, null);
+  assert.deepEqual(
+    spFiltered.map((e) => e.Id),
+    ['sp-1', 'sp-2']
+  );
+  assert.equal(resolveAdjacentEpisodes(spFiltered, sp2).nextEpisode, null);
+
+  // 2. matchSeason 为 null 且仅有 ParentIndexNumber（缺 SeasonId）-> 仍按季号隔离
+  const noSeasonIdS1E1 = makeEpisode('s1-a', 1, 1, { SeasonId: undefined });
+  const noSeasonIdS1E2 = makeEpisode('s1-b', 2, 1, { SeasonId: undefined });
+  const noSeasonIdSp1 = makeEpisode('sp-a', 1, 0, { SeasonId: undefined });
+  const filteredByNum = filterEpisodesForPlaybackSeason(
+    [noSeasonIdSp1, noSeasonIdS1E1, noSeasonIdS1E2],
+    noSeasonIdS1E1,
+    null
+  );
+  assert.deepEqual(
+    filteredByNum.map((e) => e.Id),
+    ['s1-a', 's1-b']
+  );
 });

@@ -1,6 +1,6 @@
 {
   "name": "nocta",
-  "version": "0.3.36",
+  "version": "0.3.37",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.34.5",

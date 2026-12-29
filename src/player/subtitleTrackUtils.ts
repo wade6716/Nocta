@@ -93,6 +93,60 @@ export function isImageSubtitleCodec(codec?: string): boolean {
   return raw ? IMAGE_SUBTITLE_CODECS.has(raw) : false;
 }
 
+/**
+ * 将字幕编码名格式化为紧凑可读徽标（如 subrip -> SRT、pgssub -> PGS、ass -> ASS）。
+ */
+export function formatSubtitleCodecLabel(codec?: string): string {
+  const raw = (codec || '').trim().toLowerCase();
+  if (!raw) return '';
+  switch (raw) {
+    case 'subrip':
+    case 'srt':
+    case 'mov_text':
+    case 'tx3g':
+      return 'SRT';
+    case 'webvtt':
+    case 'vtt':
+      return 'VTT';
+    case 'pgssub':
+    case 'hdmv_pgs_subtitle':
+    case 'pgs':
+    case 'sup':
+      return 'PGS';
+    case 'dvdsub':
+    case 'dvd_subtitle':
+    case 'vobsub':
+      return 'DVD';
+    case 'dvbsub':
+    case 'dvb_subtitle':
+      return 'DVB';
+    default:
+      return raw.toUpperCase();
+  }
+}
+
+/**
+ * 仅从 URL 的 pathname 段提取字幕扩展名，避免查询参数中的点号（如 `?MediaSourceId=abc.123`）
+ * 污染临时字幕文件后缀。
+ */
+export function extractSubtitleExtFromUrl(url: string, fallbackExt: string): string {
+  const safeFallback = normalizeSubtitleFormatExtension(fallbackExt);
+  const trimmed = (url || '').trim();
+  if (!trimmed) return safeFallback;
+
+  let pathname = '';
+  try {
+    pathname = new URL(trimmed).pathname;
+  } catch {
+    pathname = trimmed.split(/[?#]/)[0];
+  }
+
+  const lastSegment = pathname.split('/').pop() || '';
+  const match = lastSegment.match(/\.([a-z0-9]{2,6})$/i);
+  if (!match) return safeFallback;
+  return normalizeSubtitleFormatExtension(match[1]);
+}
+
 function normalizeBaseUrl(serverUrl: string): string {
   const trimmed = (serverUrl || '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
@@ -418,16 +472,23 @@ function isGenericMpvTrackTitle(title: string, fallbackPrefix: string): boolean 
   return /^[a-z]{2,3}$/i.test(trimmed);
 }
 
+export interface ReconcileSubtitleTracksOptions {
+  pendingManualSelectId?: string | null;
+  hasPendingManualSelect?: boolean;
+}
+
 /**
  * 合并 Emby 初始字幕元数据与 mpv 实时上报的 track-list：
  * - 保留 Emby 的可读轨道标题与外挂字幕 URL 列表；
+ * - 确保 Emby 外挂字幕 ID 不与 mpv 内封轨道 `sub-1`/`sub-2` 冲突（必要时自动消歧为 `ext-sub-${originalIndex}`）；
  * - 过滤掉 mpv 回显的 Nocta 托管临时字幕，避免 UI 出现重复乱码项；
- * - 精准对齐 selectedSubtitleId，修复 Emby 全局 Index 与 mpv 1-based sid 错位及无效悬空 ID。
+ * - 精准对齐 selectedSubtitleId，并在用户手动切换/关闭字幕的防抖窗口内防止过期 track-list 回弹。
  */
 export function reconcileSubtitleTracks<T extends SubtitleTrackLike>(
   prevTracks: T[],
   prevSelectedId: string | null,
-  incomingTracks: T[]
+  incomingTracks: T[],
+  options?: ReconcileSubtitleTracksOptions
 ): { subtitleTracks: T[]; selectedSubtitleId: string | null } {
   const prevEmbyExternal = prevTracks.filter(
     (t) => t.isExternal && !isManagedTempSubtitlePath(t.externalFilename)
@@ -476,6 +537,9 @@ export function reconcileSubtitleTracks<T extends SubtitleTrackLike>(
   });
 
   const mergedSubs: T[] = [...enrichedIncoming];
+  const usedIds = new Set<string>(mergedSubs.map((s) => s.id));
+  const remappedExternalIds = new Map<string, string>();
+
   for (const ext of prevEmbyExternal) {
     const duplicate = mergedSubs.some(
       (s) =>
@@ -484,12 +548,40 @@ export function reconcileSubtitleTracks<T extends SubtitleTrackLike>(
           (ext.mpvId !== undefined && ext.mpvId !== '' && s.mpvId === ext.mpvId) ||
           (ext.externalFilename && s.externalFilename === ext.externalFilename))
     );
-    if (!duplicate) {
-      mergedSubs.push(ext);
+    if (duplicate) continue;
+
+    let resolvedExt: T = ext;
+    if (ext.isExternal && !ext.externalFilename && usedIds.has(ext.id)) {
+      let candidateId = `ext-sub-${ext.originalIndex}`;
+      let suffix = 2;
+      while (usedIds.has(candidateId)) {
+        candidateId = `ext-sub-${ext.originalIndex}-${suffix++}`;
+      }
+      remappedExternalIds.set(ext.id, candidateId);
+      resolvedExt = { ...ext, id: candidateId };
     }
+    usedIds.add(resolvedExt.id);
+    mergedSubs.push(resolvedExt);
   }
 
   const finalSubs = mergedSubs.length > 0 ? mergedSubs : prevTracks;
+  const resolveTrackIdInFinal = (targetId: string | null | undefined): string | null => {
+    if (!targetId) return null;
+    const remapped = remappedExternalIds.get(targetId);
+    if (remapped && finalSubs.some((t) => t.id === remapped)) {
+      return remapped;
+    }
+    const prevMatch = prevTracks.find((t) => t.id === targetId) || null;
+    if (prevMatch && !prevMatch.isExternal) {
+      const byMpvId = finalSubs.find(
+        (t) => !t.isExternal && String(t.mpvId) === String(prevMatch.mpvId)
+      );
+      if (byMpvId) return byMpvId.id;
+    }
+    const direct = finalSubs.find((t) => t.id === targetId);
+    return direct ? direct.id : null;
+  };
+
   const prevSelectedTrack = prevSelectedId
     ? prevTracks.find((t) => t.id === prevSelectedId) || null
     : null;
@@ -510,12 +602,28 @@ export function reconcileSubtitleTracks<T extends SubtitleTrackLike>(
     prevSelectedTrack?.isExternal && !prevSelectedTrack.externalFilename
   );
 
-  if (mpvSelectedUserExternal && (isNewlyAddedUserExternal || !isEmbyExternalSelected)) {
+  if (options?.hasPendingManualSelect) {
+    if (isNewlyAddedUserExternal && mpvSelectedUserExternal) {
+      nextSelectedId = mpvSelectedUserExternal.id;
+    } else if (options.pendingManualSelectId === null) {
+      nextSelectedId = null;
+    } else {
+      const resolvedPending = resolveTrackIdInFinal(options.pendingManualSelectId);
+      if (resolvedPending) {
+        nextSelectedId = resolvedPending;
+      } else if (mpvSelectedUserExternal) {
+        nextSelectedId = mpvSelectedUserExternal.id;
+      } else if (mpvSelectedInternal) {
+        nextSelectedId = mpvSelectedInternal.id;
+      }
+    }
+  } else if (mpvSelectedUserExternal && (isNewlyAddedUserExternal || !isEmbyExternalSelected)) {
     // 用户主动拖入（新增）或主动切回的本机外挂字幕已在 mpv 激活
     nextSelectedId = mpvSelectedUserExternal.id;
   } else if (isEmbyExternalSelected && prevSelectedTrack) {
     // 用户当前选中的是 Emby 外挂字幕（由托管临时文件加载或正在下载中）-> 保持该可读条目选中
-    const kept = finalSubs.find((t) => t.id === prevSelectedTrack.id);
+    const targetExtId = remappedExternalIds.get(prevSelectedTrack.id) || prevSelectedTrack.id;
+    const kept = finalSubs.find((t) => t.id === targetExtId);
     nextSelectedId = kept ? kept.id : null;
   } else if (mpvSelectedInternal) {
     nextSelectedId = mpvSelectedInternal.id;
@@ -527,8 +635,11 @@ export function reconcileSubtitleTracks<T extends SubtitleTrackLike>(
       (t) => !t.isExternal && String(t.mpvId) === String(prevSelectedTrack.mpvId)
     );
     nextSelectedId = byMpvId ? byMpvId.id : null;
-  } else if (prevSelectedId && finalSubs.some((t) => t.id === prevSelectedId)) {
-    nextSelectedId = prevSelectedId;
+  } else if (prevSelectedId) {
+    const targetId = remappedExternalIds.get(prevSelectedId) || prevSelectedId;
+    if (finalSubs.some((t) => t.id === targetId)) {
+      nextSelectedId = targetId;
+    }
   }
 
   return {

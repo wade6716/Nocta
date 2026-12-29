@@ -3,7 +3,9 @@ import test from 'node:test';
 import {
   buildExternalSubtitleCandidateUrls,
   buildHtml5VttCandidateUrls,
+  extractSubtitleExtFromUrl,
   formatMpvTrackIdPropertyValue,
+  formatSubtitleCodecLabel,
   isExternalSubtitleSource,
   isManagedTempSubtitlePath,
   isRejectedSubtitleContentType,
@@ -469,4 +471,118 @@ test('reconcileAudioTracks enriches generic mpv titles and tracks active selecti
   assert.equal(res.audioTracks[0].title, '国语 (AC3 5.1)');
   assert.equal(res.audioTracks[1].title, 'English (DTS-HD MA)');
   assert.equal(res.selectedAudioId, 'audio-2');
+});
+
+test('extractSubtitleExtFromUrl ignores dots in query parameters and normalizes format', () => {
+  assert.equal(
+    extractSubtitleExtFromUrl(
+      'https://emby.example.com/emby/Videos/1/2/Subtitles/3/Stream.ass?MediaSourceId=abc.123&api_key=tok.xyz',
+      'srt'
+    ),
+    'ass'
+  );
+  assert.equal(
+    extractSubtitleExtFromUrl(
+      'https://emby.example.com/emby/Videos/1/2/Subtitles/3/Stream?MediaSourceId=abc.123',
+      'vtt'
+    ),
+    'vtt'
+  );
+  assert.equal(
+    extractSubtitleExtFromUrl(
+      '/emby/Videos/1/2/Subtitles/3/Stream.subrip?MediaSourceId=v1.2.3',
+      'ass'
+    ),
+    'srt'
+  );
+  assert.equal(
+    extractSubtitleExtFromUrl('https://cdn.example.com/subs/ep01.webvtt#frag.4', 'srt'),
+    'vtt'
+  );
+  assert.equal(extractSubtitleExtFromUrl('', 'SUBRIP'), 'srt');
+  assert.equal(formatSubtitleCodecLabel('subrip'), 'SRT');
+  assert.equal(formatSubtitleCodecLabel('pgssub'), 'PGS');
+  assert.equal(formatSubtitleCodecLabel('ass'), 'ASS');
+});
+
+test('reconcileSubtitleTracks prevents .strm internal/external id collision and protects pendingManualSelectId', () => {
+  // 1. 模拟 .strm 或遗留外挂字幕携带 sub-1 与 mpv 内封轨道 sub-1 同 ID 冲突
+  const legacyCollidingPrev = [
+    {
+      id: 'sub-1',
+      type: 'subtitle',
+      mpvId: 'https://emby.example.com/emby/Videos/9/ms/Subtitles/1/Stream.ass?api_key=tok',
+      externalUrls: [
+        'https://emby.example.com/emby/Videos/9/ms/Subtitles/1/Stream.ass?api_key=tok',
+      ],
+      title: '简中特效外挂',
+      language: 'chi',
+      codec: 'ass',
+      isExternal: true,
+      isDefault: false,
+      originalIndex: 1,
+    },
+  ];
+  const mpvIncoming = [
+    {
+      id: 'sub-1',
+      type: 'subtitle',
+      mpvId: 1,
+      title: 'English Internal',
+      language: 'eng',
+      codec: 'subrip',
+      isExternal: false,
+      isDefault: true,
+      isSelected: true,
+      originalIndex: 1,
+    },
+    {
+      id: 'sub-2',
+      type: 'subtitle',
+      mpvId: 2,
+      title: '日本語 Internal',
+      language: 'jpn',
+      codec: 'ass',
+      isExternal: false,
+      isDefault: false,
+      isSelected: false,
+      originalIndex: 2,
+    },
+  ];
+
+  const disambiguated = reconcileSubtitleTracks(legacyCollidingPrev, 'sub-1', mpvIncoming);
+  assert.equal(disambiguated.subtitleTracks.length, 3);
+  const ids = disambiguated.subtitleTracks.map((t) => t.id);
+  assert.equal(new Set(ids).size, 3);
+  assert.ok(ids.includes('sub-1'));
+  assert.ok(ids.includes('ext-sub-1'));
+  // 原先选中的外挂字幕被消歧为 ext-sub-1 后仍保持选中，不被内封 sub-1 劫持
+  assert.equal(disambiguated.selectedSubtitleId, 'ext-sub-1');
+
+  // 2. 用户手动切到 sub-2，但过期 mpv track-list 仍报告 sub-1 isSelected=true -> 必须保持 sub-2 不回弹
+  const pendingSwitch = reconcileSubtitleTracks(
+    disambiguated.subtitleTracks,
+    'sub-2',
+    mpvIncoming,
+    { hasPendingManualSelect: true, pendingManualSelectId: 'sub-2' }
+  );
+  assert.equal(pendingSwitch.selectedSubtitleId, 'sub-2');
+
+  // 3. 用户手动点击「关闭字幕」，过期 mpv track-list 仍报告 sub-1 isSelected=true -> 必须保持 null 不回弹
+  const pendingOff = reconcileSubtitleTracks(
+    disambiguated.subtitleTracks,
+    null,
+    mpvIncoming,
+    { hasPendingManualSelect: true, pendingManualSelectId: null }
+  );
+  assert.equal(pendingOff.selectedSubtitleId, null);
+
+  // 4. 用户手动切到外挂字幕 ext-sub-1，过期 mpv track-list 仍报告内封 sub-1 isSelected=true -> 保持 ext-sub-1
+  const pendingExt = reconcileSubtitleTracks(
+    disambiguated.subtitleTracks,
+    'ext-sub-1',
+    mpvIncoming,
+    { hasPendingManualSelect: true, pendingManualSelectId: 'ext-sub-1' }
+  );
+  assert.equal(pendingExt.selectedSubtitleId, 'ext-sub-1');
 });

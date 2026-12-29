@@ -1,6 +1,7 @@
 import {
   EmbyItem,
   EmbyMediaSource,
+  EmbyMediaStream,
   MappedTrack,
   buildDirectStreamUrl,
   buildNativeDirectStreamUrl,
@@ -61,7 +62,7 @@ export function getMediaSourceQualityScore(ms: EmbyMediaSource): MediaSourceQual
       resolutionTier = 4320;
     } else if (width >= 3600 || height >= 2000) {
       resolutionTier = 2160;
-    } else if (width >= 2400 || height >= 1350) {
+    } else if (width >= 2000 || height >= 1350) {
       resolutionTier = 1440;
     } else if (width >= 1800 || height >= 950) {
       resolutionTier = 1080;
@@ -151,8 +152,50 @@ export function sortMediaSourcesByQuality(sources: EmbyMediaSource[]): EmbyMedia
     .map((entry) => entry.source);
 }
 
+function mergeMediaStreams(
+  topStreams?: EmbyMediaStream[],
+  baseStreams?: EmbyMediaStream[]
+): EmbyMediaStream[] | undefined {
+  const hasTop = Boolean(topStreams && topStreams.length > 0);
+  const hasBase = Boolean(baseStreams && baseStreams.length > 0);
+  if (!hasTop && !hasBase) {
+    return topStreams ?? baseStreams;
+  }
+  if (!hasTop) return baseStreams!.map((s) => ({ ...s }));
+  if (!hasBase) return topStreams!.map((s) => ({ ...s }));
+
+  const byIndex = new Map<number, EmbyMediaStream>();
+  for (const s of baseStreams!) {
+    byIndex.set(s.Index, { ...s });
+  }
+  for (const s of topStreams!) {
+    const prev = byIndex.get(s.Index);
+    if (!prev) {
+      byIndex.set(s.Index, { ...s });
+    } else {
+      byIndex.set(s.Index, {
+        ...prev,
+        ...s,
+        DeliveryUrl: s.DeliveryUrl || prev.DeliveryUrl,
+        DisplayTitle: s.DisplayTitle || prev.DisplayTitle,
+        Title: s.Title || prev.Title,
+        DisplayLanguage: s.DisplayLanguage || prev.DisplayLanguage,
+        Language: s.Language || prev.Language,
+        Codec: s.Codec || prev.Codec,
+        IsExternal: s.IsExternal !== undefined ? s.IsExternal : prev.IsExternal,
+        IsDefault: s.IsDefault !== undefined ? s.IsDefault : prev.IsDefault,
+        IsTextSubtitleStream:
+          s.IsTextSubtitleStream !== undefined
+            ? s.IsTextSubtitleStream
+            : prev.IsTextSubtitleStream,
+      });
+    }
+  }
+  return Array.from(byIndex.values()).sort((a, b) => a.Index - b.Index);
+}
+
 /**
- * 合并来自 PlaybackInfo 与 ItemDetail / 同集多版本条目的 MediaSources（按 Id 去重，优先保留 PlaybackInfo 的直连字段并补齐缺失元数据）。
+ * 合并来自 PlaybackInfo 与 ItemDetail / 同集多版本条目的 MediaSources（按 Id 去重，优先保留 PlaybackInfo 的直连字段并按 Index 合并 MediaStreams 补齐缺失字幕与元数据）。
  */
 export function mergeMediaSources(
   primary?: EmbyMediaSource[],
@@ -168,7 +211,7 @@ export function mergeMediaSources(
     }
     const base = preferIncoming ? existing : ms;
     const top = preferIncoming ? ms : existing;
-    map.set(ms.Id, {
+    const mergedEntry: EmbyMediaSource = {
       ...base,
       ...top,
       ItemId: top.ItemId || base.ItemId,
@@ -179,9 +222,14 @@ export function mergeMediaSources(
       Bitrate: top.Bitrate && top.Bitrate > 0 ? top.Bitrate : base.Bitrate,
       RunTimeTicks: top.RunTimeTicks && top.RunTimeTicks > 0 ? top.RunTimeTicks : base.RunTimeTicks,
       DirectStreamUrl: top.DirectStreamUrl || base.DirectStreamUrl,
-      MediaStreams:
-        top.MediaStreams && top.MediaStreams.length > 0 ? top.MediaStreams : base.MediaStreams,
-    });
+      MediaStreams: mergeMediaStreams(top.MediaStreams, base.MediaStreams),
+    };
+    if (top._isSyntheticPlaceholder && base._isSyntheticPlaceholder) {
+      mergedEntry._isSyntheticPlaceholder = true;
+    } else {
+      delete mergedEntry._isSyntheticPlaceholder;
+    }
+    map.set(ms.Id, mergedEntry);
   };
 
   for (const ms of primary || []) {
@@ -191,15 +239,15 @@ export function mergeMediaSources(
     addOrMerge(ms, false);
   }
 
-  // 若同一 ItemId 已有真实 MediaSource（Id !== ItemId），移除此前因缺少 MediaSources 合成的占位条目（Id === ItemId）
+  // 若同一 ItemId 已有真实 MediaSource，仅移除此前因缺少 MediaSources 合成的占位条目（严禁误删真实主版本 Id === ItemId）
   const realItemIds = new Set<string>();
   for (const ms of map.values()) {
-    if (ms.ItemId && ms.Id !== ms.ItemId) {
+    if (ms.ItemId && !ms._isSyntheticPlaceholder) {
       realItemIds.add(ms.ItemId);
     }
   }
   const deduped = Array.from(map.values()).filter(
-    (ms) => !(ms.ItemId && ms.Id === ms.ItemId && realItemIds.has(ms.ItemId))
+    (ms) => !(ms._isSyntheticPlaceholder === true && ms.ItemId && realItemIds.has(ms.ItemId))
   );
   return sortMediaSourcesByQuality(deduped);
 }
@@ -253,6 +301,7 @@ export function collectSiblingEpisodeMediaSources(
         Bitrate: ep.Bitrate,
         RunTimeTicks: ep.RunTimeTicks,
         MediaStreams: ep.MediaStreams,
+        _isSyntheticPlaceholder: true,
       });
     }
   }

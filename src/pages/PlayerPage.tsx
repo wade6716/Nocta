@@ -55,11 +55,13 @@ import { PlayerEngineFactory } from '../player/PlayerEngineFactory';
 import { httpClient, isTauriEnvironment } from '../api/http';
 import {
   buildHtml5VttCandidateUrls,
+  extractSubtitleExtFromUrl,
   isRejectedSubtitleContentType,
   isValidWebVttContent,
   languagesMatch,
   looksLikeHtmlErrorPayload,
   normalizeSubtitleFormatExtension,
+  normalizeSubtitlePathKey,
   redactSubtitleUrlForLog,
 } from '../player/subtitleTrackUtils';
 import { MpvDanmakuBridge } from '../components/player/MpvDanmakuBridge';
@@ -189,6 +191,7 @@ export const PlayerPage: React.FC = () => {
   const setEngineType = usePlayerStore((s) => s.setEngineType);
   const setPlaybackContext = usePlayerStore((s) => s.setPlaybackContext);
   const updateTracks = usePlayerStore((s) => s.updateTracks);
+  const mergeEmbyMediaSourceTracks = usePlayerStore((s) => s.mergeEmbyMediaSourceTracks);
   const mergeAvailableMediaSources = usePlayerStore((s) => s.mergeAvailableMediaSources);
   const enrichCurrentItem = usePlayerStore((s) => s.enrichCurrentItem);
   const updateTime = usePlayerStore((s) => s.updateTime);
@@ -218,10 +221,11 @@ export const PlayerPage: React.FC = () => {
   const reloadTokenRef = useRef(0);
   reloadTokenRef.current = reloadToken;
   const subtitleSelectSeqRef = useRef(0);
+  const manualSubtitleSelectionRef = useRef<{ id: string | null; at: number } | null>(null);
   const externalSubTempPathCacheRef = useRef<Map<string, string>>(new Map());
-  const activateSubtitleTrackRef = useRef<(track: MappedTrack | null) => Promise<void>>(
-    async () => {}
-  );
+  const activateSubtitleTrackRef = useRef<
+    (track: MappedTrack | null, prevSelectedId?: string | null) => Promise<void>
+  >(async () => {});
   const [playbackState, dispatchPlayback] = useReducer(
     playbackMachineReducer,
     INITIAL_PLAYBACK_MACHINE_STATE
@@ -276,7 +280,8 @@ export const PlayerPage: React.FC = () => {
     dur: 0,
   });
   const autoSwitchedItemIdRef = useRef<string | null>(null);
-  const appliedPrefTrackUrlRef = useRef<string | null>(null);
+  const appliedPrefAudioUrlRef = useRef<string | null>(null);
+  const appliedPrefSubUrlRef = useRef<string | null>(null);
   const episodeSwitchReqIdRef = useRef(0);
   const mediaSourceSwitchReqIdRef = useRef(0);
   const networkSpeedRef = useRef(0);
@@ -887,7 +892,9 @@ export const PlayerPage: React.FC = () => {
       setAutoNextCountdown(null);
       hasInitialSeekedRef.current = false;
       autoSwitchedItemIdRef.current = null;
-      appliedPrefTrackUrlRef.current = null;
+      appliedPrefAudioUrlRef.current = null;
+      appliedPrefSubUrlRef.current = null;
+      manualSubtitleSelectionRef.current = null;
       lastStoreTimeUpdateRef.current = { at: 0, time: 0, dur: 0 };
       resetOutroForNewStream();
       syncBridgePlaybackState();
@@ -1110,18 +1117,89 @@ export const PlayerPage: React.FC = () => {
 
     const unlistenTracks = engine.onTracksLoaded((aTracks, sTracks) => {
       if (!active) return;
-      updateTracks(aTracks, sTracks);
+      const MANUAL_SUBTITLE_SETTLE_MS = 2500;
+      const manualSel = manualSubtitleSelectionRef.current;
+      const hasPendingManualSelect =
+        manualSel !== null && Date.now() - manualSel.at < MANUAL_SUBTITLE_SETTLE_MS;
+      if (manualSel && !hasPendingManualSelect) {
+        manualSubtitleSelectionRef.current = null;
+      }
 
-      // 根据用户上次选择的偏好语言自动匹配音轨与字幕（使用 Ref 避免切集闭包陈旧，并覆盖 Emby 外挂字幕）
+      updateTracks(
+        aTracks,
+        sTracks,
+        hasPendingManualSelect
+          ? { hasPendingManualSelect: true, pendingManualSelectId: manualSel!.id }
+          : undefined
+      );
+
+      // 当 mpv 的 track-list 已确认用户手动切换的字幕状态时，提前结束保护窗口
+      if (hasPendingManualSelect && manualSel) {
+        if (manualSel.id === null) {
+          if (!sTracks.some((t) => t.isSelected)) {
+            manualSubtitleSelectionRef.current = null;
+          }
+        } else {
+          const curStore = usePlayerStore.getState();
+          const effectiveManualId =
+            curStore.selectedSubtitleId && curStore.selectedSubtitleId !== manualSel.id
+              ? curStore.selectedSubtitleId
+              : manualSel.id;
+          if (effectiveManualId !== manualSel.id) {
+            manualSubtitleSelectionRef.current = { ...manualSel, id: effectiveManualId };
+          }
+          const targetTrack = curStore.subtitleTracks.find((t) => t.id === effectiveManualId);
+          let confirmed = false;
+          if (targetTrack) {
+            if (targetTrack.isExternal) {
+              const activeItemKey = curStore.item?.Id || itemId || 'unknown';
+              const activeMsKey = curStore.mediaSource?.Id || 'default';
+              const cachedPath = externalSubTempPathCacheRef.current.get(
+                `${activeItemKey}|${activeMsKey}|${targetTrack.id}`
+              );
+              const expectedKeys = new Set<string>();
+              if (cachedPath) expectedKeys.add(normalizeSubtitlePathKey(cachedPath));
+              if (targetTrack.externalFilename) {
+                expectedKeys.add(normalizeSubtitlePathKey(targetTrack.externalFilename));
+              }
+              if (typeof targetTrack.mpvId === 'string' && targetTrack.mpvId) {
+                expectedKeys.add(normalizeSubtitlePathKey(targetTrack.mpvId));
+              }
+              for (const u of targetTrack.externalUrls || []) {
+                if (u) expectedKeys.add(normalizeSubtitlePathKey(u));
+              }
+              confirmed = sTracks.some(
+                (t) =>
+                  t.isExternal &&
+                  t.isSelected &&
+                  Boolean(
+                    t.externalFilename &&
+                      expectedKeys.has(normalizeSubtitlePathKey(t.externalFilename))
+                  )
+              );
+            } else {
+              confirmed = sTracks.some(
+                (t) =>
+                  !t.isExternal && t.isSelected && String(t.mpvId) === String(targetTrack.mpvId)
+              );
+            }
+          }
+          if (confirmed) {
+            manualSubtitleSelectionRef.current = null;
+          }
+        }
+      }
+
+      // 分别按音轨与字幕轨独立锁定偏好应用，避免首帧 track-list 仅含音轨时锁死后续外挂/延迟字幕的自动匹配
       const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
-      if (appliedPrefTrackUrlRef.current !== streamKey) {
-        appliedPrefTrackUrlRef.current = streamKey;
-        const latestState = usePlayerStore.getState();
-        const prefs = latestState.playerPreferences;
-        const mergedAudio = latestState.audioTracks;
-        const mergedSubs = latestState.subtitleTracks;
+      const latestState = usePlayerStore.getState();
+      const prefs = latestState.playerPreferences;
+      const mergedAudio = latestState.audioTracks;
+      const mergedSubs = latestState.subtitleTracks;
 
-        if (prefs.preferredAudioLang && mergedAudio.length > 0) {
+      if (appliedPrefAudioUrlRef.current !== streamKey && mergedAudio.length > 0) {
+        appliedPrefAudioUrlRef.current = streamKey;
+        if (prefs.preferredAudioLang) {
           const matchAudio = mergedAudio.find((t) =>
             languagesMatch(t.language, prefs.preferredAudioLang)
           );
@@ -1130,31 +1208,39 @@ export const PlayerPage: React.FC = () => {
             void engine.selectAudioTrack(String(matchAudio.mpvId));
           }
         }
+      }
 
-        if (mergedSubs.length > 0) {
-          const matchSub = prefs.preferredSubLang
-            ? mergedSubs.find((t) => languagesMatch(t.language, prefs.preferredSubLang))
-            : undefined;
-          if (matchSub) {
-            selectSubtitleTrack(matchSub.id);
-            void activateSubtitleTrackRef.current(matchSub);
-          } else if (latestState.selectedSubtitleId) {
-            const defaultSelected = mergedSubs.find(
-              (t) => t.id === latestState.selectedSubtitleId
-            );
-            if (defaultSelected && (defaultSelected.isExternal || !defaultSelected.isSelected)) {
-              void activateSubtitleTrackRef.current(defaultSelected);
-            }
+      const activeManualAfterConfirm =
+        manualSubtitleSelectionRef.current !== null &&
+        Date.now() - manualSubtitleSelectionRef.current.at < MANUAL_SUBTITLE_SETTLE_MS;
+      if (
+        appliedPrefSubUrlRef.current !== streamKey &&
+        mergedSubs.length > 0 &&
+        !activeManualAfterConfirm
+      ) {
+        appliedPrefSubUrlRef.current = streamKey;
+        const matchSub = prefs.preferredSubLang
+          ? mergedSubs.find((t) => languagesMatch(t.language, prefs.preferredSubLang))
+          : undefined;
+        if (matchSub) {
+          selectSubtitleTrack(matchSub.id);
+          void activateSubtitleTrackRef.current(matchSub, latestState.selectedSubtitleId);
+        } else if (latestState.selectedSubtitleId) {
+          const defaultSelected = mergedSubs.find(
+            (t) => t.id === latestState.selectedSubtitleId
+          );
+          if (defaultSelected && (defaultSelected.isExternal || !defaultSelected.isSelected)) {
+            void activateSubtitleTrackRef.current(defaultSelected, latestState.selectedSubtitleId);
           }
+        }
 
-          // MKV 切片寻址/中转回退/代理热重载后重置了 mpv secondary-sid='no'，恢复双语副字幕轨
-          if (latestState.selectedSecondarySubtitleId) {
-            const secTrack = mergedSubs.find(
-              (t) => t.id === latestState.selectedSecondarySubtitleId
-            );
-            if (secTrack && !secTrack.isExternal) {
-              void engine.selectSecondarySubtitleTrack?.(String(secTrack.mpvId));
-            }
+        // MKV 切片寻址/中转回退/代理热重载后重置了 mpv secondary-sid='no'，恢复双语副字幕轨
+        if (latestState.selectedSecondarySubtitleId) {
+          const secTrack = mergedSubs.find(
+            (t) => t.id === latestState.selectedSecondarySubtitleId
+          );
+          if (secTrack && !secTrack.isExternal) {
+            void engine.selectSecondarySubtitleTrack?.(String(secTrack.mpvId));
           }
         }
       }
@@ -1188,6 +1274,7 @@ export const PlayerPage: React.FC = () => {
     return () => {
       active = false;
       subtitleSelectSeqRef.current += 1;
+      manualSubtitleSelectionRef.current = null;
       resetDeltaSeekSession();
       unlistenTime();
       unlistenState();
@@ -1560,10 +1647,14 @@ export const PlayerPage: React.FC = () => {
         item.MediaSources.map((ms) => ({ ...ms, ItemId: ms.ItemId || item.Id }))
       );
     }
-    const currentSourcesCount = usePlayerStore.getState().availableMediaSources.length;
+    const currentPlayerState = usePlayerStore.getState();
+    const currentSourcesCount = currentPlayerState.availableMediaSources.length;
+    const activeHasSubStreams = Boolean(
+      currentPlayerState.mediaSource?.MediaStreams?.some((s) => s.Type === 'Subtitle')
+    );
     const missingSeriesIdentity =
       item.Type === 'Episode' && (!item.SeriesId || !item.SeriesName || !item.SeasonId);
-    if (item.Chapters && currentSourcesCount > 1 && !missingSeriesIdentity) {
+    if (item.Chapters && currentSourcesCount > 1 && !missingSeriesIdentity && activeHasSubStreams) {
       return;
     }
     let cancelled = false;
@@ -1575,16 +1666,81 @@ export const PlayerPage: React.FC = () => {
           setChapters(detail.Chapters);
         }
         if (detail.MediaSources && detail.MediaSources.length > 0) {
-          mergeAvailableMediaSources(
-            detail.MediaSources.map((ms) => ({ ...ms, ItemId: ms.ItemId || detail.Id }))
-          );
+          const enrichedSources = detail.MediaSources.map((ms) => ({
+            ...ms,
+            ItemId: ms.ItemId || detail.Id,
+          }));
+          mergeAvailableMediaSources(enrichedSources);
+
+          // 补齐 PlaybackInfo 缺失的外挂/多版本字幕元数据（如 .strm 或部分反代精简响应）
+          const liveStore = usePlayerStore.getState();
+          if (liveStore.item?.Id !== detail.Id) return;
+          const activeMediaSource = liveStore.mediaSource;
+          const matchedSource = activeMediaSource?.Id
+            ? enrichedSources.find((ms) => ms.Id === activeMediaSource.Id)
+            : enrichedSources[0];
+          if (matchedSource?.MediaStreams && matchedSource.MediaStreams.length > 0) {
+            const { audioTracks: mappedAudio, subtitleTracks: mappedSubs } = mapStreamTracks(
+              currentServer.url,
+              detail.Id,
+              matchedSource,
+              currentServer.accessToken
+            );
+            if (mappedAudio.length > 0 || mappedSubs.length > 0) {
+              mergeEmbyMediaSourceTracks(mappedAudio, mappedSubs);
+              const activeEngine = engineRef.current;
+              const engineLoaded =
+                Boolean(currentStreamUrlRef.current) &&
+                (activeEngine?.state === 'playing' ||
+                  activeEngine?.state === 'paused' ||
+                  activeEngine?.state === 'buffering');
+              const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
+              const latestState = usePlayerStore.getState();
+              const manualSel = manualSubtitleSelectionRef.current;
+              const hasActiveManual =
+                manualSel !== null && Date.now() - manualSel.at < 2500;
+              if (
+                engineLoaded &&
+                appliedPrefSubUrlRef.current !== streamKey &&
+                latestState.subtitleTracks.length > 0 &&
+                !hasActiveManual
+              ) {
+                appliedPrefSubUrlRef.current = streamKey;
+                const prefLang = latestState.playerPreferences.preferredSubLang;
+                const matchSub = prefLang
+                  ? latestState.subtitleTracks.find((t) => languagesMatch(t.language, prefLang))
+                  : undefined;
+                if (matchSub) {
+                  selectSubtitleTrack(matchSub.id);
+                  void activateSubtitleTrackRef.current(matchSub, latestState.selectedSubtitleId);
+                } else if (latestState.selectedSubtitleId) {
+                  const defaultSelected = latestState.subtitleTracks.find(
+                    (t) => t.id === latestState.selectedSubtitleId
+                  );
+                  if (defaultSelected && (defaultSelected.isExternal || !defaultSelected.isSelected)) {
+                    void activateSubtitleTrackRef.current(
+                      defaultSelected,
+                      latestState.selectedSubtitleId
+                    );
+                  }
+                }
+              }
+            }
+          }
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [item?.Id, currentServer?.id, mergeAvailableMediaSources, enrichCurrentItem]);
+  }, [
+    item?.Id,
+    currentServer?.id,
+    mergeAvailableMediaSources,
+    mergeEmbyMediaSourceTracks,
+    enrichCurrentItem,
+    selectSubtitleTrack,
+  ]);
 
   // 若当前是剧集，后台加载全部季与当前季分集，支持选集列表与自动连播下一集
   const {
@@ -2085,16 +2241,24 @@ export const PlayerPage: React.FC = () => {
   };
 
   const activateSubtitleTrackOnEngine = useCallback(
-    async (track: MappedTrack | null) => {
+    async (track: MappedTrack | null, prevSelectedId?: string | null) => {
       const reqId = ++subtitleSelectSeqRef.current;
       const engine = engineRef.current;
       if (!engine) return;
+
+      const revertSelectionIfCurrent = () => {
+        if (prevSelectedId !== undefined && reqId === subtitleSelectSeqRef.current) {
+          manualSubtitleSelectionRef.current = null;
+          selectSubtitleTrack(prevSelectedId);
+        }
+      };
 
       if (!track) {
         try {
           await engine.selectSubtitleTrack(null);
         } catch (err) {
           console.warn('[Subtitle] 关闭字幕失败:', err);
+          revertSelectionIfCurrent();
         }
         return;
       }
@@ -2107,7 +2271,10 @@ export const PlayerPage: React.FC = () => {
 
       // HTML5 兼容模式：通过 Emby VTT 接口经统一代理拉取 WebVTT 并挂载 <track>
       if (activeEngineType === 'html5') {
-        if (!liveServer) return;
+        if (!liveServer) {
+          revertSelectionIfCurrent();
+          return;
+        }
         const vttCandidates = buildHtml5VttCandidateUrls(
           liveServer.url,
           activeItemId,
@@ -2150,6 +2317,7 @@ export const PlayerPage: React.FC = () => {
         }
 
         if (reqId === subtitleSelectSeqRef.current) {
+          revertSelectionIfCurrent();
           showMiniHud({
             icon: 'subtitle',
             label: '字幕加载失败',
@@ -2167,6 +2335,7 @@ export const PlayerPage: React.FC = () => {
         } catch (err) {
           console.warn('[Subtitle MPV Internal Select Failed]', track, err);
           if (reqId === subtitleSelectSeqRef.current) {
+            revertSelectionIfCurrent();
             showMiniHud({
               icon: 'subtitle',
               label: '字幕切换失败',
@@ -2216,8 +2385,7 @@ export const PlayerPage: React.FC = () => {
             const bytes = new Uint8Array(buf);
             if (bytes.byteLength === 0 || looksLikeHtmlErrorPayload(bytes)) continue;
 
-            const extMatch = candidateUrl.match(/\.([a-z0-9]{2,5})(?:[?#]|$)/i);
-            const ext = extMatch ? extMatch[1].toLowerCase() : fallbackExt;
+            const ext = extractSubtitleExtFromUrl(candidateUrl, fallbackExt);
             const fileName = `sub_${activeItemId}_${activeMediaSourceId}_${track.originalIndex}.${ext}`;
             const localPath = await systemCommands.saveTempSubtitle(bytes, fileName);
             if (reqId !== subtitleSelectSeqRef.current || engineRef.current !== engine) return;
@@ -2251,6 +2419,7 @@ export const PlayerPage: React.FC = () => {
       }
 
       if (reqId === subtitleSelectSeqRef.current) {
+        revertSelectionIfCurrent();
         showMiniHud({
           icon: 'subtitle',
           label: '外挂字幕加载失败',
@@ -2259,28 +2428,54 @@ export const PlayerPage: React.FC = () => {
         });
       }
     },
-    [itemId, showMiniHud]
+    [itemId, selectSubtitleTrack, showMiniHud]
   );
 
   activateSubtitleTrackRef.current = activateSubtitleTrackOnEngine;
 
-  const handleSelectSubtitleTrack = (trackId: string | null) => {
+  const handleSelectSubtitleTrack = (trackId: string | null, silentHud = false) => {
+    const prevState = usePlayerStore.getState();
+    const prevSelectedId = prevState.selectedSubtitleId;
+    const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
+
+    manualSubtitleSelectionRef.current = { id: trackId, at: Date.now() };
+    appliedPrefSubUrlRef.current = streamKey;
+
+    if (trackId !== null && prevState.selectedSecondarySubtitleId === trackId) {
+      selectSecondarySubtitleTrack(null);
+      void engineRef.current?.selectSecondarySubtitleTrack?.(null);
+    }
+
     selectSubtitleTrack(trackId);
+    const track = trackId
+      ? prevState.subtitleTracks.find((t) => t.id === trackId) || null
+      : null;
+
+    if (!silentHud) {
+      showMiniHud({
+        icon: 'subtitle',
+        label: track ? `字幕: ${track.title}` : trackId ? '正在切换字幕' : '字幕已关闭',
+      });
+    }
+
     if (!engineRef.current) return;
     if (!trackId) {
-      void activateSubtitleTrackOnEngine(null);
+      void activateSubtitleTrackOnEngine(null, prevSelectedId);
       return;
     }
-    const latestSubs = usePlayerStore.getState().subtitleTracks;
-    const track = latestSubs.find((t) => t.id === trackId) || null;
     if (track?.language) {
       updatePlayerPreferences({ preferredSubLang: track.language });
     }
     if (track) {
-      void activateSubtitleTrackOnEngine(track);
+      void activateSubtitleTrackOnEngine(track, prevSelectedId);
     } else {
-      subtitleSelectSeqRef.current += 1;
-      void engineRef.current.selectSubtitleTrack(trackId).catch(() => {});
+      const reqId = ++subtitleSelectSeqRef.current;
+      void engineRef.current.selectSubtitleTrack(trackId).catch(() => {
+        if (reqId === subtitleSelectSeqRef.current) {
+          manualSubtitleSelectionRef.current = null;
+          selectSubtitleTrack(prevSelectedId);
+        }
+      });
     }
   };
 
@@ -2438,7 +2633,7 @@ export const PlayerPage: React.FC = () => {
       ? subtitleTracks.findIndex((t) => t.id === selectedSubtitleId)
       : -1;
     const nextTrack = idx + 1 < subtitleTracks.length ? subtitleTracks[idx + 1] : null;
-    handleSelectSubtitleTrack(nextTrack ? nextTrack.id : null);
+    handleSelectSubtitleTrack(nextTrack ? nextTrack.id : null, true);
     showMiniHud({
       icon: 'subtitle',
       label: nextTrack ? `字幕: ${nextTrack.title}` : '字幕已关闭',

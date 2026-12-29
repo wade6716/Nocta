@@ -6,6 +6,7 @@
 #include <stddef.h>
 
 typedef void (*NoctaFullscreenCallback)(int is_fullscreen);
+typedef void (*NoctaMouseMoveCallback)(double x, double y);
 
 static NSWindow *g_parent_window = nil;
 static NSWindow *g_mpv_window = nil;
@@ -19,6 +20,14 @@ static id g_main_become_key_observer = nil;
 static id g_app_become_active_observer = nil;
 static id g_app_resign_active_observer = nil;
 static id g_screen_params_observer = nil;
+static id g_local_mouse_move_monitor = nil;
+static id g_global_mouse_move_monitor = nil;
+static NoctaMouseMoveCallback g_mouse_move_callback = NULL;
+static BOOL g_has_last_mouse_pos = NO;
+static double g_last_mouse_x = 0.0;
+static double g_last_mouse_y = 0.0;
+static CFTimeInterval g_last_mouse_emit_at = 0.0;
+static BOOL g_last_sync_fullscreen = NO;
 
 // 传统无边框全屏（Legacy Borderless Fullscreen）状态与进入前窗口快照
 static BOOL g_legacy_fullscreen_active = NO;
@@ -42,7 +51,7 @@ static BOOL g_app_icon_locked = NO;
 static BOOL g_allow_app_icon_update = NO;
 
 int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen);
-static void sync_mpv_window(void);
+static void sync_mpv_window(BOOL forceReorder);
 static void sync_notch_backdrop_window(NSWindow *parent);
 
 @implementation NSApplication (NoctaIconGuard)
@@ -641,15 +650,85 @@ static void sync_window_shadows(void) {
     }
 }
 
-static void sync_mpv_window(void) {
+static void handle_player_mouse_move_event(void) {
+    if (!g_mouse_move_callback || !NSApp || ![NSApp isActive]) {
+        return;
+    }
+    NSWindow *parent = g_parent_window;
+    if (!parent || ![parent isVisible] || [parent isMiniaturized]) {
+        return;
+    }
+    NSPoint loc = [NSEvent mouseLocation];
+    if (!NSPointInRect(loc, [parent frame])) {
+        return;
+    }
+    if (g_has_last_mouse_pos &&
+        fabs(loc.x - g_last_mouse_x) < 1.0 &&
+        fabs(loc.y - g_last_mouse_y) < 1.0) {
+        return;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    if (g_last_mouse_emit_at > 0.0 && (now - g_last_mouse_emit_at) < 0.06) {
+        return;
+    }
+    g_has_last_mouse_pos = YES;
+    g_last_mouse_x = loc.x;
+    g_last_mouse_y = loc.y;
+    g_last_mouse_emit_at = now;
+    g_mouse_move_callback((double)loc.x, (double)loc.y);
+}
+
+static void stop_monitoring_player_mouse_move(void) {
+    if (g_local_mouse_move_monitor) {
+        [NSEvent removeMonitor:g_local_mouse_move_monitor];
+        g_local_mouse_move_monitor = nil;
+    }
+    if (g_global_mouse_move_monitor) {
+        [NSEvent removeMonitor:g_global_mouse_move_monitor];
+        g_global_mouse_move_monitor = nil;
+    }
+    g_has_last_mouse_pos = NO;
+    g_last_mouse_x = 0.0;
+    g_last_mouse_y = 0.0;
+    g_last_mouse_emit_at = 0.0;
+}
+
+static void start_monitoring_player_mouse_move(void) {
+    if (!g_local_mouse_move_monitor) {
+        g_local_mouse_move_monitor = [NSEvent
+            addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
+                                         handler:^NSEvent * _Nullable(NSEvent *event) {
+            handle_player_mouse_move_event();
+            return event;
+        }];
+    }
+    if (!g_global_mouse_move_monitor) {
+        g_global_mouse_move_monitor = [NSEvent
+            addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
+                                          handler:^(__unused NSEvent *event) {
+            handle_player_mouse_move_event();
+        }];
+    }
+}
+
+static void sync_mpv_window(BOOL forceReorder) {
     if (g_parent_window && g_mpv_window) {
         NSRect targetFrame = [g_parent_window frame];
-        if (!NSEqualRects([g_mpv_window frame], targetFrame)) {
+        BOOL frameChanged = !NSEqualRects([g_mpv_window frame], targetFrame);
+        if (frameChanged) {
             [g_mpv_window setFrame:targetFrame display:YES];
         }
+        BOOL parentChanged = ([g_mpv_window parentWindow] != g_parent_window);
+        BOOL levelChanged = ([g_mpv_window level] != [g_parent_window level]);
+        BOOL currentFs = is_parent_fullscreen_active(g_parent_window);
+        BOOL fsChanged = (currentFs != g_last_sync_fullscreen);
+        g_last_sync_fullscreen = currentFs;
+
         apply_mpv_window_corner_mask(g_parent_window, g_mpv_window);
         sync_window_shadows();
-        reorder_mpv_window_below();
+        if (forceReorder || parentChanged || frameChanged || levelChanged || fsChanged) {
+            reorder_mpv_window_below();
+        }
     }
     sync_notch_backdrop_window(g_configured_main_window);
 }
@@ -693,21 +772,21 @@ static void observe_parent_window(NSWindow *parent) {
                             object:parent
                              queue:queue
                         usingBlock:^(__unused NSNotification *note) {
-        sync_mpv_window();
+        sync_mpv_window(YES);
     }];
     g_resize_observer =
         [center addObserverForName:NSWindowDidResizeNotification
                             object:parent
                              queue:queue
                         usingBlock:^(__unused NSNotification *note) {
-        sync_mpv_window();
+        sync_mpv_window(YES);
     }];
     g_move_observer =
         [center addObserverForName:NSWindowDidMoveNotification
                             object:parent
                              queue:queue
                         usingBlock:^(__unused NSNotification *note) {
-        sync_mpv_window();
+        sync_mpv_window(YES);
     }];
 }
 
@@ -765,8 +844,10 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
 
     g_parent_window = parent;
     g_mpv_window = mpv_window;
+    [parent setAcceptsMouseMovedEvents:YES];
     observe_parent_window(parent);
-    sync_mpv_window();
+    start_monitoring_player_mouse_move();
+    sync_mpv_window(YES);
 
     reorder_mpv_window_below();
     sync_notch_backdrop_window(parent);
@@ -779,7 +860,7 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
         g_sync_timer = [NSTimer scheduledTimerWithTimeInterval:0.2
                                                        repeats:YES
                                                          block:^(__unused NSTimer *timer) {
-            sync_mpv_window();
+            sync_mpv_window(NO);
         }];
     }
 
@@ -790,6 +871,7 @@ void nocta_detach_mpv_window(void) {
     [g_sync_timer invalidate];
     g_sync_timer = nil;
     stop_observing_parent_window();
+    stop_monitoring_player_mouse_move();
 
     if (g_mpv_window) {
         [g_mpv_window setHasShadow:NO];
@@ -805,6 +887,7 @@ void nocta_detach_mpv_window(void) {
         [g_parent_window invalidateShadow];
     }
     g_parent_shadow_captured = NO;
+    g_last_sync_fullscreen = NO;
 
     g_parent_window = nil;
     g_mpv_window = nil;
@@ -813,6 +896,10 @@ void nocta_detach_mpv_window(void) {
 
 void nocta_register_fullscreen_callback(NoctaFullscreenCallback cb) {
     g_fullscreen_callback = cb;
+}
+
+void nocta_register_mouse_move_callback(NoctaMouseMoveCallback cb) {
+    g_mouse_move_callback = cb;
 }
 
 int nocta_is_legacy_fullscreen(void *window_ptr) {
@@ -837,7 +924,7 @@ int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen) {
             if (!NSEqualRects([window frame], targetFrame)) {
                 [window setFrame:targetFrame display:YES animate:NO];
             }
-            sync_mpv_window();
+            sync_mpv_window(YES);
             ensure_webview_first_responder(window);
         }
         return g_legacy_fullscreen_active ? 1 : 0;
@@ -872,6 +959,7 @@ int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen) {
 
         // 切换为 Borderless 彻底移除 macOS 11+ 系统强制窗口圆角遮罩与红黄绿交通灯
         [window setStyleMask:NSWindowStyleMaskBorderless];
+        [window setAcceptsMouseMovedEvents:YES];
         if (contentView && [window contentView] != contentView) {
             [window setContentView:contentView];
         }
@@ -893,7 +981,7 @@ int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen) {
             [contentView setFrame:NSMakeRect(0.0, 0.0, fsFrame.size.width, fsFrame.size.height)];
         }
 
-        sync_mpv_window();
+        sync_mpv_window(YES);
         if ([NSApp isActive]) {
             [window makeKeyAndOrderFront:nil];
         }
@@ -915,6 +1003,7 @@ int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen) {
                NSWindowStyleMaskFullSizeContentView);
 
         [window setStyleMask:restoreMask];
+        [window setAcceptsMouseMovedEvents:YES];
         if (contentView && [window contentView] != contentView) {
             [window setContentView:contentView];
         }
@@ -949,7 +1038,7 @@ int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen) {
         restore_overlay_traffic_lights_position(window);
 
         if (g_mpv_window) {
-            sync_mpv_window();
+            sync_mpv_window(YES);
         } else {
             [window setHasShadow:g_legacy_fs_saved_has_shadow];
             [window invalidateShadow];
@@ -977,6 +1066,7 @@ void nocta_configure_main_window(void *window_ptr) {
 
     NSWindow *window = (__bridge NSWindow *)window_ptr;
     g_configured_main_window = window;
+    [window setAcceptsMouseMovedEvents:YES];
 
     // 保留 FullScreenPrimary 使左上角绿灯呈现原生全屏双箭头图标，同时拦截 toggleFullScreen: 路由至传统无边框全屏
     NSWindowCollectionBehavior behavior = [window collectionBehavior];
@@ -1039,7 +1129,7 @@ void nocta_configure_main_window(void *window_ptr) {
                         usingBlock:^(NSNotification *note) {
         if (g_legacy_fullscreen_active) {
             apply_fullscreen_presentation_options(YES);
-            sync_mpv_window();
+            sync_mpv_window(YES);
         }
         restoreFocusBlock(note);
     }];
@@ -1058,7 +1148,7 @@ void nocta_configure_main_window(void *window_ptr) {
             if (cv) {
                 [cv setFrame:NSMakeRect(0.0, 0.0, fsFrame.size.width, fsFrame.size.height)];
             }
-            sync_mpv_window();
+            sync_mpv_window(YES);
         }
     }];
 

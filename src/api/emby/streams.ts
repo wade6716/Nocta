@@ -3,15 +3,62 @@
 import { httpClient } from '../http';
 import {
   buildExternalSubtitleCandidateUrls,
+  formatSubtitleCodecLabel,
   normalizeSubtitleFormatExtension,
 } from '../../player/subtitleTrackUtils';
 import { buildEmbyHeaders, normalizeServerUrl } from './headers';
 import type {
   EmbyItem,
   EmbyMediaSource,
+  EmbyMediaStream,
   EmbyPlaybackInfoResponse,
   MappedTrack,
 } from './types';
+
+const DIRECT_SUBTITLE_FORMATS = [
+  'srt',
+  'subrip',
+  'ass',
+  'ssa',
+  'vtt',
+  'webvtt',
+  'sub',
+  'smi',
+  'pgssub',
+  'dvdsub',
+  'ttml',
+  'lrc',
+  'mov_text',
+  'tx3g',
+] as const;
+
+/**
+ * 构造 100% 零转码原画直出 PlaybackInfo 请求体：
+ * - 显式声明 SubtitleProfiles（External + Embed），促使 Emby/Jellyfin 直接返回外挂字幕 DeliveryUrl
+ *   而非将其标记为 Encode/转码烧录；
+ * - 严禁声明任何 TranscodingProfiles，严格维持零转码直出红线。
+ */
+export function buildPlaybackInfoRequestBody() {
+  return {
+    DeviceProfile: {
+      MaxStreamingBitrate: 200000000,
+      DirectPlayProfiles: [
+        {
+          Container: 'mkv,mp4,avi,mov,ts,m2ts,webm,flv,iso,wmv',
+          Type: 'Video',
+        },
+      ],
+      SubtitleProfiles: [
+        ...DIRECT_SUBTITLE_FORMATS.map((Format) => ({ Format, Method: 'External' as const })),
+        ...DIRECT_SUBTITLE_FORMATS.map((Format) => ({ Format, Method: 'Embed' as const })),
+      ],
+    },
+    EnableDirectPlay: true,
+    EnableDirectStream: true,
+    AllowVideoStreamCopy: true,
+    AllowAudioStreamCopy: true,
+  };
+}
 
 export async function getPlaybackInfo(
   serverUrl: string,
@@ -24,21 +71,7 @@ export async function getPlaybackInfo(
   const res = await httpClient(url, {
     method: 'POST',
     headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),
-    body: JSON.stringify({
-      DeviceProfile: {
-        MaxStreamingBitrate: 200000000,
-        DirectPlayProfiles: [
-          {
-            Container: 'mkv,mp4,avi,mov,ts,m2ts,webm,flv,iso,wmv',
-            Type: 'Video',
-          },
-        ],
-      },
-      EnableDirectPlay: true,
-      EnableDirectStream: true,
-      AllowVideoStreamCopy: true,
-      AllowAudioStreamCopy: true,
-    }),
+    body: JSON.stringify(buildPlaybackInfoRequestBody()),
   });
   if (!res.ok) throw new Error(`获取播放流信息失败: ${res.status}`);
   return res.json();
@@ -427,6 +460,61 @@ export function buildExternalSubtitleUrl(
   return `${base}/emby/Videos/${itemId}/${mediaSourceId}/Subtitles/${streamIndex}/Stream.${ext}?api_key=${encodeURIComponent(accessToken)}`;
 }
 
+function buildSubtitleTrackTitle(stream: EmbyMediaStream, fallbackTitle: string): string {
+  const displayTitle = (stream.DisplayTitle || '').trim();
+  const rawTitle = (stream.Title || '').trim();
+  const langLabel = (stream.DisplayLanguage || stream.Language || '').trim();
+
+  if (displayTitle) {
+    if (rawTitle && !displayTitle.toLowerCase().includes(rawTitle.toLowerCase())) {
+      return `${displayTitle} · ${rawTitle}`;
+    }
+    return displayTitle;
+  }
+  return rawTitle || langLabel || fallbackTitle;
+}
+
+function disambiguateSubtitleTrackTitles(tracks: MappedTrack[]): void {
+  const baseCounts = new Map<string, number>();
+  for (const t of tracks) {
+    const key = t.title.trim().toLowerCase();
+    baseCounts.set(key, (baseCounts.get(key) || 0) + 1);
+  }
+
+  for (const t of tracks) {
+    const key = t.title.trim().toLowerCase();
+    if ((baseCounts.get(key) || 0) <= 1) continue;
+
+    const tags: string[] = [];
+    const lowerTitle = t.title.toLowerCase();
+    const codecLabel = formatSubtitleCodecLabel(t.codec);
+    if (codecLabel && !lowerTitle.includes(codecLabel.toLowerCase())) {
+      tags.push(codecLabel);
+    }
+    if (t.isExternal && !t.title.includes('外挂') && !lowerTitle.includes('external')) {
+      tags.push('外挂');
+    }
+    if (tags.length > 0) {
+      t.title = `${t.title} (${tags.join(' · ')})`;
+    }
+  }
+
+  const finalCounts = new Map<string, number>();
+  for (const t of tracks) {
+    const key = t.title.trim().toLowerCase();
+    finalCounts.set(key, (finalCounts.get(key) || 0) + 1);
+  }
+
+  const seenOrdinals = new Map<string, number>();
+  for (const t of tracks) {
+    const key = t.title.trim().toLowerCase();
+    if ((finalCounts.get(key) || 0) <= 1) continue;
+    const ord = (seenOrdinals.get(key) || 0) + 1;
+    seenOrdinals.set(key, ord);
+    t.title = `${t.title} #${ord}`;
+  }
+}
+
 /**
  * 音轨与字幕轨映射算法 (关键避坑点 6)
  * Emby 的 MediaStream.Index 是全局索引，而 libmpv 的 aid/sid 分别从 1 开始独立自增
@@ -464,6 +552,7 @@ export function mapStreamTracks(
     } else if (stream.Type === 'Subtitle') {
       if (stream.IsExternal) {
         // 外挂字幕：优先复用 Emby DeliveryUrl 并规范化 subrip->srt / webvtt->vtt，同时保留候选回退 URL 列表
+        // 关键避坑：外挂字幕使用独立命名空间 `ext-sub-${Index}`，严禁与 mpv 1-based 内封轨道 `sub-1`/`sub-2` 冲突
         const candidateUrls = buildExternalSubtitleCandidateUrls(
           serverUrl,
           itemId,
@@ -483,10 +572,13 @@ export function mapStreamTracks(
             stream.DeliveryUrl
           );
         subtitleTracks.push({
-          id: `sub-${stream.Index}`,
+          id: `ext-sub-${stream.Index}`,
           type: 'subtitle',
           mpvId: subUrl,
-          title: stream.DisplayTitle || `外挂字幕 (${stream.Language || '未知'})`,
+          title: buildSubtitleTrackTitle(
+            stream,
+            `外挂字幕 (${stream.DisplayLanguage || stream.Language || '未知'})`
+          ),
           language: stream.Language || stream.DisplayLanguage,
           codec: stream.Codec,
           isExternal: true,
@@ -496,11 +588,12 @@ export function mapStreamTracks(
         });
       } else {
         // 内封字幕：对应 mpv 的 sid
+        const sid = internalSubCounter++;
         subtitleTracks.push({
           id: `sub-${stream.Index}`,
           type: 'subtitle',
-          mpvId: internalSubCounter++,
-          title: stream.DisplayTitle || stream.Language || `内封字幕 ${internalSubCounter - 1}`,
+          mpvId: sid,
+          title: buildSubtitleTrackTitle(stream, `内封字幕 ${sid}`),
           language: stream.Language || stream.DisplayLanguage,
           codec: stream.Codec,
           isExternal: false,
@@ -510,6 +603,8 @@ export function mapStreamTracks(
       }
     }
   }
+
+  disambiguateSubtitleTrackTitles(subtitleTracks);
 
   return { audioTracks, subtitleTracks };
 }

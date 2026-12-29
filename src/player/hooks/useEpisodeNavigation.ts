@@ -573,10 +573,15 @@ export function useEpisodeNavigation(
           pbSources.find((s) => s.Id === ms.Id) ||
           (targetItemId !== item.Id ? pbSources[0] : undefined);
         if (matched) {
+          const mergedMatch =
+            mergeMediaSources([matched], [resolvedMs]).find((s) => s.Id === matched.Id) || matched;
           resolvedMs = {
-            ...resolvedMs,
-            ...matched,
-            ItemId: matched.ItemId || targetItemId,
+            ...mergedMatch,
+            ItemId: mergedMatch.ItemId || targetItemId,
+            MediaStreams:
+              mergedMatch.MediaStreams && mergedMatch.MediaStreams.length > 0
+                ? mergedMatch.MediaStreams
+                : resolvedMs.MediaStreams,
           };
         }
         if (pbSources.length > 0) {

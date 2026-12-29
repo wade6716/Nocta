@@ -21,8 +21,9 @@ import {
   VideoAspectPreset,
 } from '../../player/types';
 import { MappedTrack } from '../../api/embyClient';
-import { usePlayerStore } from '../../stores/usePlayerStore';
+import { PlayerPreferences, usePlayerStore } from '../../stores/usePlayerStore';
 import {
+  classifySubtitleTrackKind,
   DEFAULT_SUBTITLE_COLOR,
   SUBTITLE_COLOR_PRESETS,
 } from '../../player/subtitleStyleUtils';
@@ -151,6 +152,22 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
 
   // 次字幕仅支持内封或数字 ID 轨道
   const internalSubTracks = subtitleTracks.filter((t) => !t.isExternal && typeof t.mpvId === 'number');
+  const activeSubtitleTrack = subtitleTracks.find((t) => t.id === selectedSubtitleId) || null;
+  const activeSubtitleKind = classifySubtitleTrackKind(activeSubtitleTrack?.codec);
+  const subtitleKindBadge =
+    activeSubtitleKind === 'ass'
+      ? { label: 'ASS 特效', cls: 'bg-sky-500/15 text-sky-300 border-sky-400/25' }
+      : activeSubtitleKind === 'bitmap'
+      ? { label: '图形字幕', cls: 'bg-amber-500/15 text-amber-300 border-amber-400/25' }
+      : activeSubtitleKind === 'text'
+      ? { label: '文本字幕', cls: 'bg-white/10 text-gray-300 border-white/10' }
+      : null;
+
+  const updateSubtitleAppearance = (patch: Partial<PlayerPreferences>) => {
+    updatePlayerPreferences(
+      playerPreferences.subOverrideAssStyle ? patch : { ...patch, subOverrideAssStyle: true }
+    );
+  };
 
   return (
     <>
@@ -849,8 +866,17 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
               {/* 字幕外观样式 */}
               {isMpv && (
                 <div className="bg-black/35 rounded-2xl p-4 border border-white/10 space-y-3.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-white">字幕外观样式</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-medium text-white">字幕外观样式</span>
+                      {activeSubtitleTrack && subtitleKindBadge && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md text-[10px] leading-none font-medium border shrink-0 ${subtitleKindBadge.cls}`}
+                        >
+                          {subtitleKindBadge.label}
+                        </span>
+                      )}
+                    </div>
                     <button
                       onClick={() =>
                         updatePlayerPreferences({
@@ -865,7 +891,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                           subAvoidOsd: true,
                         })
                       }
-                      className="flex items-center space-x-1 text-[11px] text-gray-300 hover:text-white transition cursor-pointer"
+                      className="flex items-center space-x-1 text-[11px] text-gray-300 hover:text-white transition cursor-pointer shrink-0"
                       title="恢复字幕默认样式与位置"
                     >
                       <RotateCcw className="w-3 h-3" />
@@ -889,7 +915,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                           return (
                             <button
                               key={preset.value}
-                              onClick={() => updatePlayerPreferences({ subColor: preset.value })}
+                              onClick={() => updateSubtitleAppearance({ subColor: preset.value })}
                               className={`w-6 h-6 rounded-full border transition cursor-pointer ${
                                 isSelected
                                   ? 'ring-2 ring-primary ring-offset-2 ring-offset-[#141416] border-white'
@@ -914,7 +940,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                           type="color"
                           value={playerPreferences.subColor}
                           onChange={(e) =>
-                            updatePlayerPreferences({ subColor: e.target.value.toUpperCase() })
+                            updateSubtitleAppearance({ subColor: e.target.value.toUpperCase() })
                           }
                           className="sr-only"
                         />
@@ -937,7 +963,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                       step="5"
                       value={playerPreferences.subOpacity}
                       onChange={(e) =>
-                        updatePlayerPreferences({ subOpacity: parseInt(e.target.value, 10) })
+                        updateSubtitleAppearance({ subOpacity: parseInt(e.target.value, 10) })
                       }
                       className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
                     />
@@ -958,7 +984,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                       step="0.5"
                       value={playerPreferences.subBorderSize}
                       onChange={(e) =>
-                        updatePlayerPreferences({ subBorderSize: parseFloat(e.target.value) })
+                        updateSubtitleAppearance({ subBorderSize: parseFloat(e.target.value) })
                       }
                       className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
                     />
@@ -981,7 +1007,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                       step="5"
                       value={playerPreferences.subBackOpacity}
                       onChange={(e) =>
-                        updatePlayerPreferences({ subBackOpacity: parseInt(e.target.value, 10) })
+                        updateSubtitleAppearance({ subBackOpacity: parseInt(e.target.value, 10) })
                       }
                       className="w-full h-1.5 bg-white/20 rounded-lg cursor-pointer accent-primary"
                     />
@@ -991,7 +1017,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                   <div className="grid grid-cols-2 gap-2 pt-0.5">
                     <button
                       onClick={() =>
-                        updatePlayerPreferences({ subBold: !playerPreferences.subBold })
+                        updateSubtitleAppearance({ subBold: !playerPreferences.subBold })
                       }
                       className={`px-3 py-2 rounded-xl text-[11px] font-medium border transition cursor-pointer flex items-center justify-between ${
                         playerPreferences.subBold
@@ -1016,7 +1042,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                           ? 'bg-primary/20 border-primary text-white'
                           : 'bg-white/5 border-white/10 text-gray-300 hover:bg-white/10'
                       }`}
-                      title="开启后将强制接管 ASS/SSA 特效字幕的自带颜色与半透明度"
+                      title="开启后将剥离 ASS/SSA 与 SRT 内联样式标签以应用自定义外观；关闭可恢复原生 ASS 特效"
                     >
                       <span>覆盖 ASS 样式</span>
                       <span className="font-mono text-[10px]">
@@ -1026,7 +1052,7 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                   </div>
 
                   <p className="text-[11px] text-gray-400 leading-relaxed">
-                    若 ASS 字幕自带半透明色值，开启「覆盖 ASS 样式」即可应用自定义颜色与不透明度；蓝光图形字幕（PGS/VobSub）仅支持缩放与位置调节。
+                    调整颜色、不透明度、描边、背景底框或加粗时会自动开启「覆盖 ASS 样式」以剥离 ASS 内联透明与色值标签；关闭即可恢复原生 ASS 样式；蓝光图形字幕（PGS/VobSub）仅支持缩放与位置调节。
                   </p>
                 </div>
               )}

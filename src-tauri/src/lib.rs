@@ -25,6 +25,24 @@ extern "C" fn handle_macos_fullscreen_changed(is_fullscreen: i32) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, serde::Serialize)]
+struct MacosPlayerMouseMovePayload {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn handle_macos_player_mouse_move(x: f64, y: f64) {
+    use tauri::Emitter;
+    if let Some(app) = MACOS_FULLSCREEN_APP_HANDLE.get() {
+        let _ = app.emit(
+            "nocta://player-mouse-move",
+            MacosPlayerMouseMovePayload { x, y },
+        );
+    }
+}
+
 #[tauri::command]
 async fn set_window_fullscreen(
     window: tauri::WebviewWindow,
@@ -444,6 +462,7 @@ pub fn run() {
             {
                 let _ = MACOS_FULLSCREEN_APP_HANDLE.set(app.handle().clone());
                 mpv_embed::register_fullscreen_callback(handle_macos_fullscreen_changed);
+                mpv_embed::register_mouse_move_callback(handle_macos_player_mouse_move);
                 if let Some(main_win) = app.get_webview_window("main") {
                     if let Ok(ns_win) = main_win.ns_window() {
                         let ns_win_addr = ns_win as usize;

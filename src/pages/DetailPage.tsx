@@ -40,9 +40,10 @@ import {
   formatSeriesEpisodeBadge,
 } from '../api/embyClient';
 import {
+  collectSiblingEpisodeMediaSources,
   fetchAndPreparePlaybackSession,
   formatMediaSourceMeta,
-  sortMediaSourcesByQuality,
+  mergeMediaSources,
 } from '../player/playbackSessionService';
 import { getEmbyServerSemanticKey } from '../services/configMerge';
 import {
@@ -258,10 +259,17 @@ export const DetailPage: React.FC = () => {
     ? selectedEpisode || (item?.Type === 'Episode' ? item : null)
     : item;
 
-  const sortedItemMediaSources = useMemo(
-    () => sortMediaSourcesByQuality(activePlayableItem?.MediaSources || []),
-    [activePlayableItem?.MediaSources]
-  );
+  const sortedItemMediaSources = useMemo(() => {
+    const primarySources = activePlayableItem?.MediaSources?.map((ms) => ({
+      ...ms,
+      ItemId: ms.ItemId || activePlayableItem.Id,
+    }));
+    const siblingSources =
+      activePlayableItem?.Type === 'Episode'
+        ? collectSiblingEpisodeMediaSources(activePlayableItem, episodes)
+        : undefined;
+    return mergeMediaSources(primarySources, siblingSources);
+  }, [activePlayableItem, episodes]);
 
   // 预热当前剧集元数据到本地缓存，起播记账时无需重复向当前服拉取父剧集
   useEffect(() => {
@@ -904,12 +912,20 @@ export const DetailPage: React.FC = () => {
     if (!currentServer) return;
     try {
       setStartingPlay(true);
+      let effectiveTargetItem = targetItem;
+      if (preferredMediaSourceId) {
+        const chosenSource = sortedItemMediaSources.find((ms) => ms.Id === preferredMediaSourceId);
+        if (chosenSource?.ItemId && chosenSource.ItemId !== targetItem.Id) {
+          const siblingEpisode = episodes.find((ep) => ep.Id === chosenSource.ItemId);
+          effectiveTargetItem = siblingEpisode || { ...targetItem, Id: chosenSource.ItemId };
+        }
+      }
       const engineType = usePlayerStore.getState().engineType;
       const session = await fetchAndPreparePlaybackSession(
         currentServer,
-        targetItem.Id,
+        effectiveTargetItem.Id,
         engineType,
-        targetItem,
+        effectiveTargetItem,
         preferredMediaSourceId
       );
 
@@ -922,7 +938,7 @@ export const DetailPage: React.FC = () => {
       }
 
       setPlaybackContext(session);
-      navigate(`/player/${targetItem.Id}`);
+      navigate(`/player/${effectiveTargetItem.Id}`);
     } catch (err: any) {
       window.dispatchEvent(
         new CustomEvent('nocta:toast', {
@@ -946,7 +962,10 @@ export const DetailPage: React.FC = () => {
     const matchedEp = watchLedgerSuggestion.matchedEpisode as EmbyItem | undefined;
     if (matchedEp) {
       const useSelectedSource =
-        matchedEp.Id === activePlayableItem?.Id ? selectedMediaSourceId : undefined;
+        matchedEp.Id === activePlayableItem?.Id ||
+        sortedItemMediaSources.some((ms) => ms.ItemId === matchedEp.Id)
+          ? selectedMediaSourceId
+          : undefined;
       await startPlayback(matchedEp, useSelectedSource, watchLedgerSuggestion.resumeSeconds);
       return;
     }
@@ -1750,7 +1769,12 @@ export const DetailPage: React.FC = () => {
               selectedSeasonId={selectedSeasonId}
               onSeasonChange={handleSeasonChange}
               onSelectEpisode={handleSelectEpisode}
-              onPlayEpisode={(ep) => startPlayback(ep)}
+              onPlayEpisode={(ep) =>
+                startPlayback(
+                  ep,
+                  ep.Id === activePlayableItem?.Id ? selectedMediaSourceId : undefined
+                )
+              }
             />
           )}
         </div>

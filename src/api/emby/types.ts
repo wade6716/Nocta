@@ -89,6 +89,8 @@ export interface EmbyMediaSource {
   DefaultSubtitleStreamIndex?: number;
   DirectStreamUrl?: string;
   MediaStreams?: EmbyMediaStream[];
+  /** 客户端内部标记：仅用于 collectSiblingEpisodeMediaSources 缺失 MediaSources 时的兜底占位条目去重，绝不持久化或外发 */
+  _isSyntheticPlaceholder?: boolean;
 }
 
 export interface EmbyChapter {

@@ -274,7 +274,12 @@ interface PlayerState {
     subtitleTracks: MappedTrack[];
     initialTime?: number;
   }) => void;
-  updateTracks: (audioTracks: MappedTrack[], subtitleTracks: MappedTrack[]) => void;
+  updateTracks: (
+    audioTracks: MappedTrack[],
+    subtitleTracks: MappedTrack[],
+    options?: { pendingManualSelectId?: string | null; hasPendingManualSelect?: boolean }
+  ) => void;
+  mergeEmbyMediaSourceTracks: (audioTracks: MappedTrack[], subtitleTracks: MappedTrack[]) => void;
   mergeAvailableMediaSources: (sources: EmbyMediaSource[]) => void;
   enrichCurrentItem: (detail: EmbyItem) => void;
   updateTime: (currentTime: number, duration?: number) => void;
@@ -744,7 +749,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     });
   },
 
-  updateTracks: (audioTracks, subtitleTracks) => {
+  updateTracks: (audioTracks, subtitleTracks, options) => {
     set((state) => {
       const { audioTracks: finalAudio, selectedAudioId } = reconcileAudioTracks(
         state.audioTracks,
@@ -754,7 +759,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       const { subtitleTracks: finalSubs, selectedSubtitleId } = reconcileSubtitleTracks(
         state.subtitleTracks,
         state.selectedSubtitleId,
-        subtitleTracks
+        subtitleTracks,
+        options
       );
 
       return {
@@ -766,25 +772,205 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     });
   },
 
+  mergeEmbyMediaSourceTracks: (incomingAudio, incomingSubs) => {
+    if (incomingAudio.length === 0 && incomingSubs.length === 0) return;
+    const isGenericTitle = (title: string | undefined, prefix: string): boolean => {
+      const trimmed = (title || '').trim();
+      if (!trimmed || trimmed.startsWith(prefix)) return true;
+      return /^[a-z]{2,3}$/i.test(trimmed);
+    };
+
+    set((state) => {
+      let audioChanged = false;
+      let nextAudio = state.audioTracks;
+      let nextSelectedAudioId = state.selectedAudioId;
+
+      if (incomingAudio.length > 0) {
+        if (state.audioTracks.length === 0) {
+          nextAudio = incomingAudio;
+          audioChanged = true;
+          if (!nextSelectedAudioId) {
+            nextSelectedAudioId =
+              incomingAudio.find((t) => t.isDefault)?.id || incomingAudio[0]?.id || null;
+          }
+        } else {
+          const incomingAudioByMpvId = new Map<string, MappedTrack>();
+          for (const t of incomingAudio) {
+            if (t.mpvId !== undefined) {
+              incomingAudioByMpvId.set(String(t.mpvId), t);
+            }
+          }
+          nextAudio = state.audioTracks.map((existing) => {
+            const match = incomingAudioByMpvId.get(String(existing.mpvId));
+            if (!match) return existing;
+            const shouldUseMatchTitle =
+              isGenericTitle(existing.title, '音频音轨 ') && Boolean(match.title?.trim());
+            const nextTitle = shouldUseMatchTitle ? match.title : existing.title;
+            const nextLang = existing.language || match.language;
+            const nextCodec = existing.codec || match.codec;
+            if (
+              nextTitle === existing.title &&
+              nextLang === existing.language &&
+              nextCodec === existing.codec
+            ) {
+              return existing;
+            }
+            audioChanged = true;
+            return {
+              ...existing,
+              title: nextTitle,
+              language: nextLang,
+              codec: nextCodec,
+            };
+          });
+        }
+      }
+
+      let subsChanged = false;
+      let nextSubs = [...state.subtitleTracks];
+      const existingHasInternal = nextSubs.some((s) => !s.isExternal);
+
+      if (incomingSubs.length > 0) {
+        const incomingInternal = incomingSubs.filter((s) => !s.isExternal);
+        const incomingExternal = incomingSubs.filter((s) => s.isExternal);
+
+        if (incomingInternal.length > 0) {
+          if (!existingHasInternal) {
+            nextSubs = [...incomingInternal, ...nextSubs];
+            subsChanged = true;
+          } else {
+            const incomingByMpvId = new Map<string, MappedTrack>();
+            for (const t of incomingInternal) {
+              if (t.mpvId !== undefined) {
+                incomingByMpvId.set(String(t.mpvId), t);
+              }
+            }
+            nextSubs = nextSubs.map((existing) => {
+              if (existing.isExternal) return existing;
+              const match = incomingByMpvId.get(String(existing.mpvId));
+              if (!match) return existing;
+              const shouldUseMatchTitle =
+                isGenericTitle(existing.title, '字幕 ') && Boolean(match.title?.trim());
+              const nextTitle = shouldUseMatchTitle ? match.title : existing.title;
+              const nextLang = existing.language || match.language;
+              const nextCodec = existing.codec || match.codec;
+              if (
+                nextTitle === existing.title &&
+                nextLang === existing.language &&
+                nextCodec === existing.codec
+              ) {
+                return existing;
+              }
+              subsChanged = true;
+              return {
+                ...existing,
+                title: nextTitle,
+                language: nextLang,
+                codec: nextCodec,
+              };
+            });
+          }
+        }
+
+        for (const ext of incomingExternal) {
+          const extUrls = new Set<string>(ext.externalUrls || []);
+          if (typeof ext.mpvId === 'string' && /^https?:\/\//i.test(ext.mpvId)) {
+            extUrls.add(ext.mpvId);
+          }
+          const matchIdx = nextSubs.findIndex(
+            (s) =>
+              s.isExternal &&
+              (s.id === ext.id ||
+                (!s.externalFilename && s.originalIndex === ext.originalIndex) ||
+                (typeof s.mpvId === 'string' && extUrls.has(s.mpvId)) ||
+                Boolean(s.externalUrls?.some((u) => extUrls.has(u))))
+          );
+          if (matchIdx === -1) {
+            nextSubs.push(ext);
+            subsChanged = true;
+          } else {
+            const existing = nextSubs[matchIdx];
+            const mergedUrls = Array.from(
+              new Set([...(existing.externalUrls || []), ...(ext.externalUrls || [])])
+            );
+            const nextTitle =
+              isGenericTitle(existing.title, '字幕 ') && ext.title?.trim()
+                ? ext.title
+                : existing.title;
+            const nextLang = existing.language || ext.language;
+            const nextCodec = existing.codec || ext.codec;
+            const urlsExpanded = mergedUrls.length > (existing.externalUrls?.length || 0);
+            if (
+              urlsExpanded ||
+              nextTitle !== existing.title ||
+              nextLang !== existing.language ||
+              nextCodec !== existing.codec
+            ) {
+              nextSubs[matchIdx] = {
+                ...existing,
+                title: nextTitle,
+                language: nextLang,
+                codec: nextCodec,
+                externalUrls: mergedUrls.length > 0 ? mergedUrls : existing.externalUrls,
+              };
+              subsChanged = true;
+            }
+          }
+        }
+      }
+
+      if (!audioChanged && !subsChanged) {
+        return state;
+      }
+      return {
+        audioTracks: audioChanged ? nextAudio : state.audioTracks,
+        selectedAudioId: nextSelectedAudioId,
+        subtitleTracks: subsChanged ? nextSubs : state.subtitleTracks,
+      };
+    });
+  },
+
   mergeAvailableMediaSources: (sources) => {
     if (!sources || sources.length === 0) return;
     set((state) => {
       const merged = mergeMediaSources(state.availableMediaSources, sources);
-      const unchanged =
-        merged.length === state.availableMediaSources.length &&
-        merged.every(
-          (ms, i) =>
-            ms.Id === state.availableMediaSources[i]?.Id &&
-            ms.ItemId === state.availableMediaSources[i]?.ItemId &&
-            ms.Name === state.availableMediaSources[i]?.Name &&
-            ms.Container === state.availableMediaSources[i]?.Container &&
-            ms.Size === state.availableMediaSources[i]?.Size &&
-            ms.DirectStreamUrl === state.availableMediaSources[i]?.DirectStreamUrl &&
-            (ms.MediaStreams?.length ?? 0) ===
-              (state.availableMediaSources[i]?.MediaStreams?.length ?? 0)
+      const hasMediaSourceChanged = (
+        nextMs: EmbyMediaSource | undefined | null,
+        prevMs: EmbyMediaSource | undefined | null
+      ): boolean => {
+        if (!nextMs && !prevMs) return false;
+        if (!nextMs || !prevMs) return true;
+        const nextVideo = nextMs.MediaStreams?.find((s) => s.Type === 'Video');
+        const prevVideo = prevMs.MediaStreams?.find((s) => s.Type === 'Video');
+        return (
+          nextMs.Id !== prevMs.Id ||
+          nextMs.ItemId !== prevMs.ItemId ||
+          nextMs.Name !== prevMs.Name ||
+          nextMs.Container !== prevMs.Container ||
+          nextMs.Size !== prevMs.Size ||
+          nextMs.DirectStreamUrl !== prevMs.DirectStreamUrl ||
+          (nextMs.MediaStreams?.length ?? 0) !== (prevMs.MediaStreams?.length ?? 0) ||
+          nextVideo?.Width !== prevVideo?.Width ||
+          nextVideo?.Height !== prevVideo?.Height
         );
-      if (unchanged) return state;
-      return { availableMediaSources: merged };
+      };
+
+      const listUnchanged =
+        merged.length === state.availableMediaSources.length &&
+        merged.every((ms, i) => !hasMediaSourceChanged(ms, state.availableMediaSources[i]));
+
+      const matchedActive = state.mediaSource
+        ? merged.find((ms) => ms.Id === state.mediaSource!.Id)
+        : undefined;
+      const activeChanged = Boolean(
+        matchedActive && hasMediaSourceChanged(matchedActive, state.mediaSource)
+      );
+
+      if (listUnchanged && !activeChanged) return state;
+      return {
+        ...(listUnchanged ? {} : { availableMediaSources: merged }),
+        ...(activeChanged && matchedActive ? { mediaSource: matchedActive } : {}),
+      };
     });
   },
 

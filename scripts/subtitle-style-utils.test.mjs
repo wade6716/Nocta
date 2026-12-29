@@ -4,12 +4,14 @@ import {
   clampSubtitleBackOpacity,
   clampSubtitleBorderSize,
   clampSubtitleOpacity,
+  classifySubtitleTrackKind,
   computeEffectiveSubPos,
   computeSafeMaxSubPos,
   DEFAULT_SAFE_MAX_SUB_POS,
   DEFAULT_SUBTITLE_COLOR,
   formatMpvArgbColor,
   normalizeHexColor,
+  resolveMpvAssOverrideMode,
 } from '../src/player/subtitleStyleUtils.ts';
 
 test('normalizeHexColor normalizes #RGB, #RRGGBB and falls back on invalid inputs', () => {
@@ -112,4 +114,58 @@ test('computeEffectiveSubPos lifts only when OSD is visible and avoidOsd is enab
     }),
     96
   );
+});
+
+test('resolveMpvAssOverrideMode maps false/undefined to scale and true to strip', () => {
+  assert.equal(resolveMpvAssOverrideMode(false), 'scale');
+  assert.equal(resolveMpvAssOverrideMode(true), 'strip');
+  assert.equal(resolveMpvAssOverrideMode(undefined), 'scale');
+});
+
+test('classifySubtitleTrackKind distinguishes ASS, bitmap, text, and unknown subtitle codecs', () => {
+  assert.equal(classifySubtitleTrackKind('ass'), 'ass');
+  assert.equal(classifySubtitleTrackKind('SSA'), 'ass');
+
+  for (const bitmapCodec of [
+    'hdmv_pgs_subtitle',
+    'pgssub',
+    'pgs',
+    'dvd_subtitle',
+    'dvdsub',
+    'vobsub',
+    'dvbsub',
+    'dvb_subtitle',
+    'xsub',
+  ]) {
+    assert.equal(
+      classifySubtitleTrackKind(bitmapCodec),
+      'bitmap',
+      `Expected bitmap for ${bitmapCodec}`
+    );
+  }
+
+  for (const textCodec of [
+    'subrip',
+    'srt',
+    'webvtt',
+    'vtt',
+    'mov_text',
+    'tx3g',
+    'ttml',
+    'smi',
+    'sami',
+    'microdvd',
+    'text',
+  ]) {
+    assert.equal(
+      classifySubtitleTrackKind(textCodec),
+      'text',
+      `Expected text for ${textCodec}`
+    );
+  }
+
+  assert.equal(classifySubtitleTrackKind(''), 'unknown');
+  assert.equal(classifySubtitleTrackKind(null), 'unknown');
+  assert.equal(classifySubtitleTrackKind(undefined), 'unknown');
+  assert.equal(classifySubtitleTrackKind('unknown_codec'), 'unknown');
 });

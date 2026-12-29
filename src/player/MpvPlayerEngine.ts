@@ -30,6 +30,7 @@ import {
   DEFAULT_SUBTITLE_COLOR,
   formatMpvArgbColor,
   normalizeHexColor,
+  resolveMpvAssOverrideMode,
 } from './subtitleStyleUtils';
 import { DEFAULT_EMBY_USER_AGENT, MappedTrack } from '../api/embyClient';
 import {
@@ -232,6 +233,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
   private initPromise: Promise<void> | null = null;
   private pendingSeekTime: number | null = null;
   private pendingAlignment: { verticalOffsetPercent: number; bottomAlign: boolean } | null = null;
+  private pendingSubtitleStyle: SubtitleStyleOptions | null = null;
   private bufferConfig: BufferConfigOptions = {
     bufferDurationSeconds: 300,
     cacheMemoryCapMB: 1024,
@@ -306,6 +308,8 @@ export class MpvPlayerEngine implements IPlayerEngine {
   private subOpacity = 100;
   /** 记录本片源已通过 sub-add 挂载的外挂字幕路径/URL -> mpv sid，避免反复切换时重复挂载 */
   private externalSubSidMap: Map<string, number> = new Map();
+  /** 记录当前激活的副字幕 sid（字符串），用于切换主字幕至同一轨道前先清除 secondary-sid 避免冲突 */
+  private activeSecondarySid: string | null = null;
 
   private timeUpdateListeners: Set<(currentTime: number, duration: number) => void> = new Set();
   private stateChangeListeners: Set<(state: PlayerState) => void> = new Set();
@@ -482,6 +486,10 @@ export class MpvPlayerEngine implements IPlayerEngine {
     if (this.pendingAlignment) {
       const { verticalOffsetPercent, bottomAlign } = this.pendingAlignment;
       await this.applyVideoAlignment(verticalOffsetPercent, bottomAlign);
+    }
+
+    if (!this.isDestroyed && this.pendingSubtitleStyle) {
+      await this.applySubtitleStyleToMpv({ ...this.pendingSubtitleStyle });
     }
   }
 
@@ -1185,6 +1193,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this.audioReloadController.reset();
     this._hasAudioTrack = false;
     this.externalSubSidMap.clear();
+    this.activeSecondarySid = null;
     this.setState('loading');
 
     // 先在队列外异步解析代理路由，避免慢速代理探测阻塞队列；解析完立即校验 epoch 丢弃过期负载
@@ -1521,15 +1530,31 @@ export class MpvPlayerEngine implements IPlayerEngine {
       }
       await setProperty('sub-visibility', 'yes').catch(() => {});
       if (isExternalSubtitleSource(trackId)) {
-        const cachedSid = this.externalSubSidMap.get(normalizeSubtitlePathKey(trackId));
+        const pathKey = normalizeSubtitlePathKey(trackId);
+        const cachedSid = this.externalSubSidMap.get(pathKey);
         if (cachedSid !== undefined) {
-          await setProperty('sid', formatMpvTrackIdPropertyValue(cachedSid));
-          return;
+          const targetSid = formatMpvTrackIdPropertyValue(cachedSid);
+          if (this.activeSecondarySid !== null && this.activeSecondarySid === targetSid) {
+            await setProperty('secondary-sid', 'no').catch(() => {});
+            this.activeSecondarySid = null;
+          }
+          try {
+            await setProperty('sid', targetSid);
+            return;
+          } catch {
+            // 缓存的 sid 已失效（如切流/重建轨道），移除脏缓存并回退 sub-add
+            this.externalSubSidMap.delete(pathKey);
+          }
         }
         await command('sub-add', [trackId, 'select']);
         return;
       }
-      await setProperty('sid', formatMpvTrackIdPropertyValue(trackId));
+      const targetSid = formatMpvTrackIdPropertyValue(trackId);
+      if (this.activeSecondarySid !== null && this.activeSecondarySid === targetSid) {
+        await setProperty('secondary-sid', 'no').catch(() => {});
+        this.activeSecondarySid = null;
+      }
+      await setProperty('sid', targetSid);
     } catch (err) {
       console.warn('[MpvEngine SelectSubtitleTrack Error]', err);
       throw err;
@@ -1683,15 +1708,35 @@ export class MpvPlayerEngine implements IPlayerEngine {
   }
 
   async setSubtitleStyle(opts: SubtitleStyleOptions): Promise<void> {
+    this.pendingSubtitleStyle = { ...(this.pendingSubtitleStyle || {}), ...opts };
     if (!this.isInitialized || this.isDestroyed) return;
+    await this.applySubtitleStyleToMpv(opts);
+  }
+
+  private async applySubtitleStyleToMpv(opts: SubtitleStyleOptions): Promise<void> {
+    const setSubProp = async (prop: string, value: string | number) => {
+      if (this.isDestroyed) return;
+      try {
+        await setProperty(prop, value);
+      } catch (err) {
+        console.warn('[MpvEngine SetSubtitleStyle Warning]', prop, err);
+      }
+    };
+
+    // 先下发 sub-ass-override / secondary-sub-ass-override，确保后续样式属性在 strip/scale 模式下立即生效
+    if (opts.overrideAssStyle !== undefined) {
+      const mode = resolveMpvAssOverrideMode(opts.overrideAssStyle);
+      await setSubProp('sub-ass-override', mode);
+      await setSubProp('secondary-sub-ass-override', mode);
+    }
     if (opts.delay !== undefined) {
-      await setProperty('sub-delay', opts.delay).catch(() => {});
+      await setSubProp('sub-delay', opts.delay);
     }
     if (opts.scale !== undefined) {
-      await setProperty('sub-scale', opts.scale).catch(() => {});
+      await setSubProp('sub-scale', opts.scale);
     }
     if (opts.pos !== undefined) {
-      await setProperty('sub-pos', opts.pos).catch(() => {});
+      await setSubProp('sub-pos', opts.pos);
     }
     if (opts.color !== undefined || opts.opacity !== undefined) {
       if (opts.color !== undefined) {
@@ -1700,29 +1745,26 @@ export class MpvPlayerEngine implements IPlayerEngine {
       if (opts.opacity !== undefined) {
         this.subOpacity = clampSubtitleOpacity(opts.opacity, this.subOpacity);
       }
-      await setProperty('sub-color', formatMpvArgbColor(this.subColor, this.subOpacity)).catch(() => {});
-      await setProperty('sub-border-color', formatMpvArgbColor('#000000', this.subOpacity)).catch(() => {});
+      await setSubProp('sub-color', formatMpvArgbColor(this.subColor, this.subOpacity));
+      await setSubProp('sub-border-color', formatMpvArgbColor('#000000', this.subOpacity));
     }
     if (opts.borderSize !== undefined) {
-      await setProperty('sub-border-size', clampSubtitleBorderSize(opts.borderSize)).catch(() => {});
+      await setSubProp('sub-border-size', clampSubtitleBorderSize(opts.borderSize));
     }
     if (opts.backOpacity !== undefined) {
       const backPct = clampSubtitleBackOpacity(opts.backOpacity);
       if (backPct <= 0) {
-        await setProperty('sub-border-style', 'outline-and-shadow').catch(() => {});
-        await setProperty('sub-back-color', '#00000000').catch(() => {});
-        await setProperty('sub-shadow-offset', 1).catch(() => {});
+        await setSubProp('sub-border-style', 'outline-and-shadow');
+        await setSubProp('sub-back-color', '#00000000');
+        await setSubProp('sub-shadow-offset', 1);
       } else {
-        await setProperty('sub-border-style', 'background-box').catch(() => {});
-        await setProperty('sub-back-color', formatMpvArgbColor('#000000', backPct)).catch(() => {});
-        await setProperty('sub-shadow-offset', 0).catch(() => {});
+        await setSubProp('sub-border-style', 'background-box');
+        await setSubProp('sub-back-color', formatMpvArgbColor('#000000', backPct));
+        await setSubProp('sub-shadow-offset', 4);
       }
     }
     if (opts.bold !== undefined) {
-      await setProperty('sub-bold', opts.bold ? 'yes' : 'no').catch(() => {});
-    }
-    if (opts.overrideAssStyle !== undefined) {
-      await setProperty('sub-ass-override', opts.overrideAssStyle ? 'force' : 'yes').catch(() => {});
+      await setSubProp('sub-bold', opts.bold ? 'yes' : 'no');
     }
   }
 
@@ -1731,18 +1773,23 @@ export class MpvPlayerEngine implements IPlayerEngine {
     try {
       if (!trackId) {
         await setProperty('secondary-sid', 'no');
+        this.activeSecondarySid = null;
         return;
       }
       await setProperty('secondary-sub-visibility', 'yes').catch(() => {});
       if (isExternalSubtitleSource(trackId)) {
         const cachedSid = this.externalSubSidMap.get(normalizeSubtitlePathKey(trackId));
         if (cachedSid !== undefined) {
-          await setProperty('secondary-sid', formatMpvTrackIdPropertyValue(cachedSid));
+          const sidVal = formatMpvTrackIdPropertyValue(cachedSid);
+          await setProperty('secondary-sid', sidVal);
+          this.activeSecondarySid = sidVal === 'no' ? null : sidVal;
           return;
         }
         return;
       }
-      await setProperty('secondary-sid', formatMpvTrackIdPropertyValue(trackId));
+      const sidVal = formatMpvTrackIdPropertyValue(trackId);
+      await setProperty('secondary-sid', sidVal);
+      this.activeSecondarySid = sidVal === 'no' ? null : sidVal;
     } catch (err) {
       console.warn('[MpvEngine SelectSecondarySubtitleTrack Error]', err);
     }
@@ -1832,6 +1879,9 @@ export class MpvPlayerEngine implements IPlayerEngine {
     this.clearSeekBufferTimer();
     this.audioReloadController.reset();
     this._hasAudioTrack = false;
+    this.externalSubSidMap.clear();
+    this.activeSecondarySid = null;
+    this.pendingSubtitleStyle = null;
     this.seekSeq += 1;
     this.seekCommandDispatched = true;
     this.seekGuard = null;

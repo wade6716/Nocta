@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type React from 'react';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { EmbyItem } from '../../api/embyClient';
+import { isTauriEnvironment } from '../../api/http';
 
 export interface PlayerContextMenuState {
   visible: boolean;
@@ -150,6 +152,7 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
   const hideTimerRef = useRef<number | null>(null);
   const isOsdHoveredRef = useRef(false);
   const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastNativeMousePosRef = useRef<{ x: number; y: number } | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressActiveRef = useRef(false);
   const preLongPressRateRef = useRef(1.0);
@@ -173,6 +176,9 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
     }
   }, [isAnyPanelOpen, paused, isLoadingVideo, videoError, setIsOsdVisible]);
 
+  const resetHideTimerRef = useRef(resetHideTimer);
+  resetHideTimerRef.current = resetHideTimer;
+
   const setOsdHovered = useCallback(
     (hovered: boolean) => {
       if (isOsdHoveredRef.current === hovered) return;
@@ -192,7 +198,7 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
   );
 
   useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
+    const handlePointerOrMouseMove = (e: MouseEvent | PointerEvent) => {
       const prev = lastMousePosRef.current;
       if (prev && prev.x === e.clientX && prev.y === e.clientY) {
         return;
@@ -206,12 +212,14 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
         resetHideTimer();
       }
     };
-    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mousemove', handlePointerOrMouseMove);
+    window.addEventListener('pointermove', handlePointerOrMouseMove);
     document.addEventListener('mouseleave', handleDocumentMouseLeave);
     resetHideTimer();
 
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mousemove', handlePointerOrMouseMove);
+      window.removeEventListener('pointermove', handlePointerOrMouseMove);
       document.removeEventListener('mouseleave', handleDocumentMouseLeave);
       if (hideTimerRef.current) {
         clearTimeout(hideTimerRef.current);
@@ -220,6 +228,49 @@ export function usePlayerKeyboardAndGestures<TPanel extends string>(
       document.body.style.cursor = 'default';
     };
   }, [resetHideTimer]);
+
+  // macOS 透明 WKWebView 在 OSD 自动隐藏后视频区域 alpha=0，WindowServer 会跳过 mouseMoved 派发；
+  // 订阅原生 NSEvent 鼠标移动桥接事件，确保移动鼠标立即可唤醒 OSD 与光标。
+  useEffect(() => {
+    const isMacDesktop =
+      typeof navigator !== 'undefined' &&
+      /macintosh|mac os x|macintel/i.test(`${navigator.platform || ''} ${navigator.userAgent || ''}`);
+    if (!isTauriEnvironment() || !isMacDesktop) return;
+
+    let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
+
+    listen<{ x: number; y: number }>('nocta://player-mouse-move', (event) => {
+      if (cancelled) return;
+      const payload = event.payload;
+      if (!payload || typeof payload.x !== 'number' || typeof payload.y !== 'number') {
+        return;
+      }
+      const prev = lastNativeMousePosRef.current;
+      if (prev && prev.x === payload.x && prev.y === payload.y) {
+        return;
+      }
+      lastNativeMousePosRef.current = { x: payload.x, y: payload.y };
+      resetHideTimerRef.current();
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      lastNativeMousePosRef.current = null;
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     return () => {

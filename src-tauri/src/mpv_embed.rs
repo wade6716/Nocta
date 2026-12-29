@@ -1,6 +1,7 @@
 use std::ffi::{c_char, c_void, CString};
 
 pub type FullscreenChangeCallback = extern "C" fn(is_fullscreen: i32);
+pub type MouseMoveCallback = extern "C" fn(x: f64, y: f64);
 
 extern "C" {
     fn nocta_attach_mpv_window(parent: *mut c_void, title: *const c_char) -> i32;
@@ -8,6 +9,7 @@ extern "C" {
     fn nocta_configure_main_window(window: *mut c_void);
     fn nocta_protect_app_icon(fallback_icon_bytes: *const c_void, fallback_icon_len: usize);
     fn nocta_register_fullscreen_callback(cb: FullscreenChangeCallback);
+    fn nocta_register_mouse_move_callback(cb: MouseMoveCallback);
     fn nocta_set_legacy_fullscreen(window: *mut c_void, fullscreen: i32) -> i32;
     fn nocta_is_legacy_fullscreen(window: *mut c_void) -> i32;
 }
@@ -27,6 +29,10 @@ pub fn configure_main_window(window: *mut c_void) {
 
 pub fn register_fullscreen_callback(cb: FullscreenChangeCallback) {
     unsafe { nocta_register_fullscreen_callback(cb) };
+}
+
+pub fn register_mouse_move_callback(cb: MouseMoveCallback) {
+    unsafe { nocta_register_mouse_move_callback(cb) };
 }
 
 pub fn set_legacy_fullscreen(window: *mut c_void, fullscreen: bool) -> bool {

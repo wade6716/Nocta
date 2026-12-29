@@ -99,6 +99,57 @@ export function computeSafeMaxSubPos(
   return Math.max(60, Math.min(92, safe));
 }
 
+export type MpvAssOverrideMode = 'strip' | 'scale';
+
+/**
+ * 将「覆盖 ASS 样式」偏好映射为 libmpv `sub-ass-override` / `secondary-sub-ass-override` 取值：
+ * - 开启时使用 `'strip'`，彻底剥离 ASS 内联透明/色值标签与 SRT 内联 HTML 标签，确保自定义外观生效；
+ * - 关闭时使用 mpv 原生默认 `'scale'`，保留 ASS 特效排版同时允许字体缩放生效。
+ */
+export function resolveMpvAssOverrideMode(overrideAssStyle?: boolean): MpvAssOverrideMode {
+  return overrideAssStyle ? 'strip' : 'scale';
+}
+
+export type SubtitleTrackKind = 'ass' | 'bitmap' | 'text' | 'unknown';
+
+const BITMAP_SUBTITLE_CODECS = new Set([
+  'pgs',
+  'pgssub',
+  'hdmv_pgs_subtitle',
+  'dvdsub',
+  'dvd_subtitle',
+  'vobsub',
+  'dvbsub',
+  'dvb_subtitle',
+  'xsub',
+]);
+
+const TEXT_SUBTITLE_CODECS = new Set([
+  'srt',
+  'subrip',
+  'webvtt',
+  'vtt',
+  'mov_text',
+  'tx3g',
+  'ttml',
+  'smi',
+  'sami',
+  'microdvd',
+  'text',
+]);
+
+/**
+ * 根据字幕编码名识别字幕类型（ASS 特效 / 图形字幕 / 文本字幕 / 未知）。
+ */
+export function classifySubtitleTrackKind(codec?: string | null): SubtitleTrackKind {
+  const norm = (codec || '').trim().toLowerCase();
+  if (!norm) return 'unknown';
+  if (norm === 'ass' || norm === 'ssa') return 'ass';
+  if (BITMAP_SUBTITLE_CODECS.has(norm)) return 'bitmap';
+  if (TEXT_SUBTITLE_CODECS.has(norm)) return 'text';
+  return 'unknown';
+}
+
 export interface EffectiveSubPosParams {
   baseSubPos: number;
   avoidOsd: boolean;

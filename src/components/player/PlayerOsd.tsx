@@ -38,6 +38,7 @@ import { PlayerTelemetry, ResolvedStreamProxyInfo } from '../../player/types';
 import { formatMediaSourceMeta } from '../../player/playbackSessionService';
 import { hasSeekPositionConverged } from '../../player/playbackStateGuard';
 import { computeSafeMaxSubPos } from '../../player/subtitleStyleUtils';
+import { formatSubtitleCodecLabel } from '../../player/subtitleTrackUtils';
 import { SkipSegments, SkipSettings } from '../../stores/usePlayerStore';
 import type { DanmakuPeakPhrase } from '../../player/danmakuWorkerCore';
 
@@ -1018,7 +1019,7 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                         onNextEpisode?.();
                       }
                     }}
-                    className={`px-2 py-1.5 rounded-lg text-xs font-medium transition flex items-center space-x-1 shrink-0 ${
+                    className={`p-1.5 rounded-lg transition flex items-center justify-center shrink-0 ${
                       isNextEpisodeBusy
                         ? 'text-white/75 opacity-50 cursor-wait'
                         : 'text-white/95 hover:text-white hover:bg-white/15 cursor-pointer'
@@ -1038,7 +1039,6 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                     ) : (
                       <SkipForward className="w-4 h-4 shrink-0" />
                     )}
-                    <span className="hidden lg:inline">下一集</span>
                   </button>
                 );
               })()}
@@ -1687,23 +1687,54 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                       >
                         关闭字幕
                       </button>
-                      {subtitleTracks.map((track) => (
-                        <button
-                          key={track.id}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectSubtitleTrack(track.id);
-                            setShowSubtitleMenu(false);
-                          }}
-                          className={`w-full text-left px-3 py-2 rounded-lg text-xs transition truncate cursor-pointer ${
-                            selectedSubtitleId === track.id
-                              ? 'bg-white text-[#1D1D1F] font-semibold'
-                              : 'hover:bg-white/10 text-white/85'
-                          }`}
-                        >
-                          {track.title}
-                        </button>
-                      ))}
+                      {subtitleTracks.map((track) => {
+                        const isActive = selectedSubtitleId === track.id;
+                        const codecBadge = formatSubtitleCodecLabel(track.codec);
+                        return (
+                          <button
+                            key={track.id}
+                            title={track.title}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectSubtitleTrack(track.id);
+                              setShowSubtitleMenu(false);
+                            }}
+                            className={`w-full text-left px-3 py-2 rounded-lg text-xs transition flex items-center justify-between gap-2 cursor-pointer ${
+                              isActive
+                                ? 'bg-white text-[#1D1D1F] font-semibold'
+                                : 'hover:bg-white/10 text-white/85'
+                            }`}
+                          >
+                            <span className="truncate min-w-0">{track.title}</span>
+                            {(track.isExternal || codecBadge) && (
+                              <span className="flex items-center gap-1 shrink-0">
+                                {track.isExternal && (
+                                  <span
+                                    className={`px-1 py-0.5 rounded text-[10px] leading-none font-medium ${
+                                      isActive
+                                        ? 'bg-black/10 text-[#1D1D1F]/80'
+                                        : 'bg-sky-400/20 text-sky-300'
+                                    }`}
+                                  >
+                                    外挂
+                                  </span>
+                                )}
+                                {codecBadge && (
+                                  <span
+                                    className={`px-1 py-0.5 rounded text-[10px] leading-none font-mono ${
+                                      isActive
+                                        ? 'bg-black/10 text-[#1D1D1F]/75'
+                                        : 'bg-white/10 text-white/60'
+                                    }`}
+                                  >
+                                    {codecBadge}
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

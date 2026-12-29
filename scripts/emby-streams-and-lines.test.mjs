@@ -2,12 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildNativeDirectStreamUrl,
+  buildPlaybackInfoRequestBody,
   buildStandardEmbyStaticStreamUrl,
   mapStreamTracks,
   rebaseMediaSourceForServerUrl,
   resolveEmbyDirectStreamCandidate,
   resolveEmbyFallbackStreamCandidates,
 } from '../src/api/emby/streams.ts';
+import {
+  collectSiblingEpisodeMediaSources,
+  formatMediaSourceMeta,
+  getMediaSourceQualityScore,
+  mergeMediaSources,
+} from '../src/player/playbackSessionService.ts';
 import {
   buildItemImageUrl,
   bumpImageProxyRevision,
@@ -325,13 +332,269 @@ test('mapStreamTracks maps global Emby MediaStream.Index into independent 1-base
   assert.equal(audioTracks[1].originalIndex, 2);
 
   assert.equal(subtitleTracks.length, 3);
+  assert.equal(subtitleTracks[0].id, 'sub-3');
   assert.equal(subtitleTracks[0].mpvId, 1);
   assert.equal(subtitleTracks[0].isExternal, false);
+  assert.equal(subtitleTracks[1].id, 'ext-sub-4');
   assert.equal(subtitleTracks[1].isExternal, true);
   assert.equal(typeof subtitleTracks[1].mpvId, 'string');
   assert.match(String(subtitleTracks[1].mpvId), /\.srt\?/);
+  assert.equal(subtitleTracks[2].id, 'sub-5');
   assert.equal(subtitleTracks[2].mpvId, 2);
   assert.equal(subtitleTracks[2].originalIndex, 5);
+});
+
+test('buildPlaybackInfoRequestBody declares External & Embed SubtitleProfiles without transcoding', () => {
+  const body = buildPlaybackInfoRequestBody();
+  assert.equal(body.EnableDirectPlay, true);
+  assert.equal(body.EnableDirectStream, true);
+  assert.equal('TranscodingProfiles' in body.DeviceProfile, false);
+
+  const profiles = body.DeviceProfile.SubtitleProfiles;
+  assert.ok(Array.isArray(profiles) && profiles.length > 0);
+  for (const fmt of [
+    'srt',
+    'subrip',
+    'ass',
+    'ssa',
+    'vtt',
+    'webvtt',
+    'sub',
+    'smi',
+    'pgssub',
+    'dvdsub',
+    'ttml',
+    'lrc',
+    'mov_text',
+    'tx3g',
+  ]) {
+    assert.ok(
+      profiles.some((p) => p.Format === fmt && p.Method === 'External'),
+      `Missing External SubtitleProfile for ${fmt}`
+    );
+    assert.ok(
+      profiles.some((p) => p.Format === fmt && p.Method === 'Embed'),
+      `Missing Embed SubtitleProfile for ${fmt}`
+    );
+  }
+});
+
+test('mapStreamTracks uses ext-sub- namespace for external subtitles and disambiguates multi-version titles', () => {
+  const { subtitleTracks } = mapStreamTracks(
+    'https://emby.example.com',
+    'item-strm',
+    {
+      Id: 'ms-strm',
+      MediaStreams: [
+        // 模拟 .strm 中外挂字幕 Index=1 与内封字幕同处低位索引
+        { Index: 1, Type: 'Subtitle', Codec: 'ass', Language: 'chi', DisplayTitle: '简体中文', IsExternal: false },
+        { Index: 2, Type: 'Subtitle', Codec: 'subrip', Language: 'chi', DisplayTitle: '简体中文', IsExternal: true },
+        { Index: 3, Type: 'Subtitle', Codec: 'subrip', Language: 'chi', DisplayTitle: '简体中文', IsExternal: true },
+        { Index: 4, Type: 'Subtitle', Codec: 'ass', Language: 'chi', DisplayTitle: 'Chinese', Title: '双语特效', IsExternal: true },
+      ],
+    },
+    'tok-1'
+  );
+
+  assert.deepEqual(
+    subtitleTracks.map((t) => t.id),
+    ['sub-1', 'ext-sub-2', 'ext-sub-3', 'ext-sub-4']
+  );
+  assert.equal(subtitleTracks[0].title, '简体中文 (ASS)');
+  assert.equal(subtitleTracks[1].title, '简体中文 (SRT · 外挂) #1');
+  assert.equal(subtitleTracks[2].title, '简体中文 (SRT · 外挂) #2');
+  assert.equal(subtitleTracks[3].title, 'Chinese · 双语特效');
+});
+
+test('mergeMediaSources merges MediaStreams by Index without wiping subtitle DeliveryUrl or extra tracks', () => {
+  const merged = mergeMediaSources(
+    [
+      {
+        Id: 'ms-1',
+        Container: 'mkv',
+        DirectStreamUrl: '/videos/1/stream.mkv?MediaSourceId=ms-1',
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 },
+          {
+            Index: 2,
+            Type: 'Subtitle',
+            Codec: 'subrip',
+            IsExternal: true,
+            DeliveryUrl: '/Videos/1/ms-1/Subtitles/2/0/Stream.srt',
+          },
+        ],
+      },
+    ],
+    [
+      {
+        Id: 'ms-1',
+        Container: 'mkv',
+        MediaStreams: [
+          { Index: 0, Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 },
+          { Index: 1, Type: 'Audio', Codec: 'aac', Language: 'jpn', DisplayTitle: 'Japanese AAC' },
+          {
+            Index: 2,
+            Type: 'Subtitle',
+            Codec: 'subrip',
+            Language: 'chi',
+            DisplayTitle: '简体中文外挂',
+            Title: '特效版',
+            IsExternal: true,
+          },
+          {
+            Index: 3,
+            Type: 'Subtitle',
+            Codec: 'ass',
+            Language: 'eng',
+            DisplayTitle: 'English ASS',
+            IsExternal: true,
+          },
+        ],
+      },
+    ]
+  );
+
+  assert.equal(merged.length, 1);
+  const streams = merged[0].MediaStreams || [];
+  assert.deepEqual(
+    streams.map((s) => s.Index),
+    [0, 1, 2, 3]
+  );
+  // Index 2 既保留 primary 的 DeliveryUrl，又补齐 secondary 的 DisplayTitle/Title/Language
+  const sub2 = streams.find((s) => s.Index === 2);
+  assert.equal(sub2?.DeliveryUrl, '/Videos/1/ms-1/Subtitles/2/0/Stream.srt');
+  assert.equal(sub2?.DisplayTitle, '简体中文外挂');
+  assert.equal(sub2?.Title, '特效版');
+  assert.equal(sub2?.Language, 'chi');
+  // Index 1 与 Index 3 仅存在于 secondary，绝不丢失
+  assert.equal(streams.find((s) => s.Index === 1)?.DisplayTitle, 'Japanese AAC');
+  assert.equal(streams.find((s) => s.Index === 3)?.DisplayTitle, 'English ASS');
+});
+
+test('mergeMediaSources preserves primary version when ms.Id === ms.ItemId and drops only synthetic placeholders', () => {
+  // 1. 真实合并多版本：主版本 4K 的 Id 恰好等于 ItemId，次版本 2K 的 Id !== ItemId -> 必须同时保留并 4K 优先
+  const mergedReal = mergeMediaSources(
+    [
+      {
+        Id: 'ep-100',
+        ItemId: 'ep-100',
+        Name: '4K HEVC',
+        Container: 'mkv',
+        MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 }],
+      },
+      {
+        Id: 'ms-2k-alt',
+        ItemId: 'ep-100',
+        Name: '2K DCI',
+        Container: 'mkv',
+        MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'h264', Width: 2048, Height: 1080 }],
+      },
+    ],
+    [
+      {
+        Id: 'ep-100',
+        ItemId: 'ep-100',
+        Name: '4K HEVC',
+        Size: 8_000_000_000,
+      },
+    ]
+  );
+
+  assert.equal(mergedReal.length, 2);
+  assert.deepEqual(
+    mergedReal.map((ms) => ms.Id),
+    ['ep-100', 'ms-2k-alt']
+  );
+  assert.equal(mergedReal[0].Size, 8_000_000_000);
+  assert.equal(mergedReal[0]._isSyntheticPlaceholder, undefined);
+
+  // 2. collectSiblingEpisodeMediaSources 合成的占位条目（_isSyntheticPlaceholder: true）在合并真实 MediaSource 后仍被剔除
+  const currentEp = {
+    Id: 'ep-a',
+    Name: 'EP01 4K',
+    Type: 'Episode',
+    SeasonId: 's-1',
+    IndexNumber: 1,
+    ParentIndexNumber: 1,
+    MediaSources: [
+      {
+        Id: 'ep-a',
+        Name: '4K',
+        MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'hevc', Width: 3840, Height: 2160 }],
+      },
+    ],
+  };
+  const siblingWithoutMediaSources = {
+    Id: 'ep-b',
+    Name: 'EP01 2K',
+    Type: 'Episode',
+    SeasonId: 's-1',
+    IndexNumber: 1,
+    ParentIndexNumber: 1,
+  };
+
+  const siblingSources = collectSiblingEpisodeMediaSources(currentEp, [
+    currentEp,
+    siblingWithoutMediaSources,
+  ]);
+  const placeholder = siblingSources.find((s) => s.Id === 'ep-b');
+  assert.equal(placeholder?._isSyntheticPlaceholder, true);
+
+  // 合并真实 PlaybackInfo 源（Id !== ItemId）后，占位条目被自动移除
+  const afterRealSiblingLoaded = mergeMediaSources(siblingSources, [
+    {
+      Id: 'ms-real-b',
+      ItemId: 'ep-b',
+      Name: '2K Real',
+      MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'hevc', Width: 2048, Height: 858 }],
+    },
+  ]);
+  assert.deepEqual(
+    afterRealSiblingLoaded.map((ms) => ms.Id),
+    ['ep-a', 'ms-real-b']
+  );
+
+  // 若真实源 Id 恰好与占位条目 Id 相同（ep-b），合并后清除占位标记并保留该真实源
+  const afterSameIdPromoted = mergeMediaSources(siblingSources, [
+    {
+      Id: 'ep-b',
+      ItemId: 'ep-b',
+      Name: '2K Real SameId',
+      MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'hevc', Width: 2048, Height: 1080 }],
+    },
+  ]);
+  assert.deepEqual(
+    afterSameIdPromoted.map((ms) => ms.Id),
+    ['ep-a', 'ep-b']
+  );
+  assert.equal(afterSameIdPromoted[1]._isSyntheticPlaceholder, undefined);
+});
+
+test('getMediaSourceQualityScore and formatMediaSourceMeta classify DCI 2K as 2K while keeping 1920x1080 as 1080p', () => {
+  const cases = [
+    { width: 3840, height: 2160, expectedTier: 2160, expectedLabel: '4K' },
+    { width: 2048, height: 1080, expectedTier: 1440, expectedLabel: '2K' },
+    { width: 2048, height: 858, expectedTier: 1440, expectedLabel: '2K' },
+    { width: 1920, height: 1080, expectedTier: 1080, expectedLabel: '1080p' },
+  ];
+
+  for (const { width, height, expectedTier, expectedLabel } of cases) {
+    const ms = {
+      Id: `ms-${width}x${height}`,
+      Container: 'mkv',
+      MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'hevc', Width: width, Height: height }],
+    };
+    assert.equal(
+      getMediaSourceQualityScore(ms).resolutionTier,
+      expectedTier,
+      `Expected tier ${expectedTier} for ${width}x${height}`
+    );
+    assert.equal(
+      formatMediaSourceMeta(ms).resolutionLabel,
+      expectedLabel,
+      `Expected label ${expectedLabel} for ${width}x${height}`
+    );
+  }
 });
 
 // =============================================================================

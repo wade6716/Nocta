@@ -2,6 +2,17 @@
 
 本文件记录 **Nocta · 诺塔** 各正式版本与里程碑的主要功能变更，并在发版时由 [generate-release-notes.mjs](scripts/generate-release-notes.mjs) 自动同步至 GitHub Release 说明与客户端内「检查更新」弹窗。
 
+## [v0.3.38] - 2026-12-29
+
+### 🐛 问题修复与体验优化
+- **修复多版本媒体无法切换字幕**：为 Emby `PlaybackInfo` 补齐全格式 `SubtitleProfiles`（零转码直出），统一外挂字幕 `ext-sub-*` 命名空间彻底消除与 `mpv` 内嵌轨道 ID 冲突；加固 `libmpv` 主/副字幕互斥清理、外挂 `sub-add` 失败回退及手动切字幕防回弹保护，同步在字幕下拉列表展示外挂/编码标识与同名区分。
+- **修复字幕透明度与自定义样式不生效**：修正 `sub-ass-override`（同步 `secondary-sub-ass-override`）由默认 `'yes'` / `'force'` 改为 `'scale'`（保留原 ASS 特效并支持缩放）与 `'strip'`（彻底剥离 ASS 行内半透明/色值标签与 SRT HTML 标签）；用户在面板调整颜色、不透明度、描边、底框或加粗时自动开启覆盖立即生效，并新增当前字幕格式标签（`ASS 特效` / `文本字幕` / `图形字幕`）及底框边距优化。
+- **修复 macOS 播放界面移动光标控制栏无法及时唤起**：解决透明 `WKWebView` 在控制栏隐藏后 `alpha = 0` 区域鼠标穿透及全屏切换 `styleMask` 重置 `acceptsMouseMovedEvents` 的问题，新增播放态轻量本地/全局 `NSEventMaskMouseMoved` 节流监听与前端 `pointermove` 联动，并消除 200ms 定时器的无意义窗口层级重排。
+- **修复详情页与播放页多版本及 2K 分辨率显示不一致**：修复 `mergeMediaSources` 误删 `Id === ItemId` 的真实 Emby 主版本导致双版本坍缩为「单版本」的问题；为分集接口补齐 `MediaStreams` 并将 DCI 2K（如 `2048×1080` / `2048×858`）统一识别为 `2K`，同步统一详情页与播放页多版本合并与透传逻辑。
+- **精简底部控制栏「下一集」按钮**：移除按钮内冗余文字，改为与播放/暂停一致的纯图标样式（保留悬停提示、加载反馈与 `N` 快捷键）。
+
+---
+
 ## [v0.3.37] - 2026-12-28
 
 ### ✨ 体验优化与新特性

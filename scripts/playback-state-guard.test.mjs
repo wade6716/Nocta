@@ -1304,15 +1304,17 @@ test('AudioRouteReloadController: bounded <=350ms resume await finishes fast reb
   activeGate.resolve();
   await fastPromise;
   state.paused = false;
-  ctrl.onResumeSettled();
-  assert.deepEqual(fastResult, { triggered: true, timedOut: false });
+  ctrl.onResumeSettled(fastResult.token);
+  assert.equal(fastResult.triggered, true);
+  assert.equal(fastResult.timedOut, false);
+  assert.ok(fastResult.token > 0);
   assert.equal(ctrl.hasPendingAudioReload, false);
 
   // Case B: Slow BT handoff (> 350ms) times out at 350ms so video unpauses without stalling,
   // while the background ao-reload still completes cleanly
-  ctrl.onPauseRequested();
+  const pauseToken = ctrl.onPauseRequested();
   state.paused = true;
-  ctrl.onPauseSettled();
+  ctrl.onPauseSettled(pauseToken);
   ctrl.handleAudioRouteChanged('slow-bt');
   activeGate = createDeferred();
 
@@ -1328,13 +1330,15 @@ test('AudioRouteReloadController: bounded <=350ms resume await finishes fast reb
 
   await timers.advanceBy(1);
   await slowPromise;
-  assert.deepEqual(slowResult, { triggered: true, timedOut: true });
+  assert.equal(slowResult.triggered, true);
+  assert.equal(slowResult.timedOut, true);
+  assert.ok(slowResult.token > fastResult.token);
   assert.equal(ctrl.isInFlight, true);
 
   // Video unpauses while reload continues in background -> onResumeUnpaused must not duplicate ao-reload
   state.paused = false;
   await ctrl.onResumeUnpaused(slowResult.triggered);
-  ctrl.onResumeSettled();
+  ctrl.onResumeSettled(slowResult.token);
   assert.equal(reloadCalls, 2);
 
   // Background reload completes later and clears pendingAudioReload
@@ -1342,4 +1346,185 @@ test('AudioRouteReloadController: bounded <=350ms resume await finishes fast reb
   await timers.flushMicrotasks();
   assert.equal(ctrl.isInFlight, false);
   assert.equal(ctrl.hasPendingAudioReload, false);
+});
+
+test('AudioRouteReloadController: deferred route change during loading is flushed via flushPendingIfReady after load unpause', async () => {
+  const timers = createFakeTimerHarness();
+  const state = {
+    isInitialized: true,
+    isDestroyed: false,
+    paused: true,
+    isLoading: true,
+    awaitingFileLoaded: true,
+    hasAudioTrack: true,
+    hasFirstFrame: false,
+  };
+  let reloadCalls = 0;
+
+  const ctrl = new AudioRouteReloadController({
+    getState: () => state,
+    setAudioDeviceAuto: async () => {},
+    reloadAudioOutputCommand: async () => {
+      reloadCalls += 1;
+    },
+    restoreVolume: async () => {},
+    queryCurrentAo: async () => 'coreaudio',
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  // Route change while loading + awaitingFileLoaded is deferred
+  ctrl.handleAudioRouteChanged('route-during-load');
+  assert.equal(ctrl.hasPendingAudioReload, true);
+  await timers.advanceBy(1000);
+  assert.equal(reloadCalls, 0);
+
+  // Even if file-loaded/vo-configured completes before load() sets paused=false, flush waits for unpause
+  state.isLoading = false;
+  state.awaitingFileLoaded = false;
+  state.hasFirstFrame = true;
+  ctrl.flushPendingIfReady('deferred-after-load');
+  await timers.advanceBy(500);
+  assert.equal(reloadCalls, 0);
+  assert.equal(ctrl.hasPendingAudioReload, true);
+
+  // Once load() clears paused=false and calls flushPendingIfReady('after-load-unpause'), reload runs
+  state.paused = false;
+  ctrl.flushPendingIfReady('after-load-unpause');
+  await timers.advanceBy(250);
+  assert.equal(reloadCalls, 1);
+  assert.equal(ctrl.hasPendingAudioReload, false);
+});
+
+test('AudioRouteReloadController: overlapping play() and concurrent play()/pause() enforce monotonic intentSeq tokens', async () => {
+  const timers = createFakeTimerHarness();
+  const state = {
+    isInitialized: true,
+    isDestroyed: false,
+    paused: true,
+    isLoading: false,
+    awaitingFileLoaded: false,
+    hasAudioTrack: true,
+    hasFirstFrame: true,
+  };
+  let gate = createDeferred();
+  let reloadCalls = 0;
+
+  const ctrl = new AudioRouteReloadController({
+    getState: () => state,
+    setAudioDeviceAuto: async () => {},
+    reloadAudioOutputCommand: async () => {
+      reloadCalls += 1;
+      await gate.promise;
+    },
+    restoreVolume: async () => {},
+    queryCurrentAo: async () => 'coreaudio',
+    resumeTimeoutMs: 350,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  // 1) Overlapping play() calls: play #2 supersedes play #1
+  ctrl.handleAudioRouteChanged('bt-switch');
+  const play1Promise = ctrl.prepareResumeBeforeUnpause();
+  await timers.flushMicrotasks();
+  assert.equal(reloadCalls, 1);
+
+  const prevGate = gate;
+  gate = createDeferred();
+  const play2Promise = ctrl.prepareResumeBeforeUnpause();
+  await timers.flushMicrotasks();
+
+  // play #1 wakes up because its resume race was cancelled by play #2
+  const res1 = await play1Promise;
+  assert.equal(ctrl.isResumeTokenCurrent(res1.token), false);
+
+  // Stale play #1 settling must NOT clear play #2's active resume intent
+  ctrl.onResumeSettled(res1.token);
+
+  prevGate.resolve();
+  gate.resolve();
+  const res2 = await play2Promise;
+  assert.ok(res2.token > res1.token);
+  assert.equal(ctrl.isResumeTokenCurrent(res2.token), true);
+  ctrl.onResumeSettled(res2.token);
+  assert.equal(ctrl.isResumeTokenCurrent(res2.token), false);
+
+  // 2) Concurrent play() interrupted by pause()
+  state.paused = true;
+  ctrl.handleAudioRouteChanged('bt-switch-2');
+  gate = createDeferred();
+  const play3Promise = ctrl.prepareResumeBeforeUnpause();
+  await timers.flushMicrotasks();
+
+  const pauseToken = ctrl.onPauseRequested();
+  assert.equal(ctrl.isPauseIntentPending(), true);
+
+  const res3 = await play3Promise;
+  assert.equal(ctrl.isResumeTokenCurrent(res3.token), false);
+
+  // Stale play #3 finally block must NOT clear active pause intent
+  ctrl.onResumeSettled(res3.token);
+  assert.equal(ctrl.isPauseIntentPending(), true);
+
+  // Overlapping pause #2 supersedes pause #1; settling pause #1 must NOT clear pause #2
+  const pauseToken2 = ctrl.onPauseRequested();
+  assert.ok(pauseToken2 > pauseToken);
+  ctrl.onPauseSettled(pauseToken);
+  assert.equal(ctrl.isPauseIntentPending(), true);
+  ctrl.onPauseSettled(pauseToken2);
+  assert.equal(ctrl.isPauseIntentPending(), false);
+
+  gate.resolve();
+  await timers.flushMicrotasks();
+});
+
+test('AudioRouteReloadController: onResumeUnpaused(false) triggers resume-post-unpause reload when AO drops during unpause', async () => {
+  const timers = createFakeTimerHarness();
+  const state = {
+    isInitialized: true,
+    isDestroyed: false,
+    paused: true,
+    isLoading: false,
+    awaitingFileLoaded: false,
+    hasAudioTrack: true,
+    hasFirstFrame: true,
+  };
+  let reloadCalls = 0;
+  const errorReasons = [];
+
+  const ctrl = new AudioRouteReloadController({
+    getState: () => state,
+    setAudioDeviceAuto: async () => {},
+    reloadAudioOutputCommand: async () => {
+      reloadCalls += 1;
+      if (reloadCalls === 1) {
+        throw new Error('probe-reason');
+      }
+    },
+    restoreVolume: async () => {},
+    queryCurrentAo: async () => 'coreaudio',
+    onError: (reason) => errorReasons.push(reason),
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  ctrl.onCurrentAoObserved('coreaudio');
+
+  // Before unpause, AO looks healthy -> prepareResumeBeforeUnpause does not trigger reload
+  const res = await ctrl.prepareResumeBeforeUnpause();
+  assert.equal(res.triggered, false);
+  assert.equal(ctrl.isResumeTokenCurrent(res.token), true);
+  assert.equal(reloadCalls, 0);
+
+  // During setProperty('pause', false), AO falls back to 'null'
+  state.paused = false;
+  ctrl.onCurrentAoObserved('null');
+
+  // onResumeUnpaused(false) catches the null AO and triggers 'resume-post-unpause' reload
+  await ctrl.onResumeUnpaused(res.triggered);
+  ctrl.onResumeSettled(res.token);
+
+  assert.equal(reloadCalls, 1);
+  assert.deepEqual(errorReasons, ['resume-post-unpause']);
 });

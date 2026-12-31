@@ -39,11 +39,6 @@ interface DanmuState {
   getActiveServer: () => DanmuServerEntry;
   testServerConnection: (id: string) => Promise<{ ok: boolean; latency: number; error?: string }>;
   importServers: (servers: DanmuServerEntry[], activeId?: string, mode?: 'merge' | 'replace') => void;
-  syncServersFromRemote: (
-    servers: DanmuServerEntry[],
-    activeServerId: string,
-    shouldPersist?: boolean
-  ) => void;
 }
 
 const SERVERS_KEY = 'emby_danmu_servers_v2';
@@ -428,69 +423,6 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
         persist(next, nextActive);
         return { servers: next, activeServerId: nextActive };
       });
-    },
-
-    syncServersFromRemote: (nextServers, nextActiveId, shouldPersist = false) => {
-      const prevState = get();
-      const prevServers = prevState.servers;
-      const prevActiveId = prevState.activeServerId;
-      let resolvedList = nextServers.length > 0 ? nextServers : [DEFAULT_SERVER];
-      const resolvedActive = resolvedList.some((s) => s.id === nextActiveId)
-        ? nextActiveId
-        : resolvedList[0].id;
-
-      let configMutated = false;
-      if (shouldPersist && !isApplyingSyncedConfig()) {
-        const now = Date.now();
-        const prevById = new Map(prevServers.map((s) => [s.id, s]));
-        const nextIds = new Set(resolvedList.map((s) => s.id));
-
-        // 为从 OSD 浮层传回主窗口落盘的新增/编辑节点补齐 updatedAt 并清理墓碑
-        resolvedList = resolvedList.map((s) => {
-          const prev = prevById.get(s.id);
-          const changed =
-            !prev ||
-            prev.name !== s.name ||
-            prev.baseUrl !== s.baseUrl ||
-            prev.token !== s.token ||
-            prev.preferredPlatform !== s.preferredPlatform;
-          if (!changed) return s;
-          configMutated = true;
-          if (prev?.baseUrl) clearServerCapabilitiesCache(prev.baseUrl);
-          if (s.baseUrl) clearServerCapabilitiesCache(s.baseUrl);
-          clearDeletedTombstone('danmuServers', {
-            id: s.id,
-            key: normalizeDanmuKey(s.baseUrl),
-          });
-          return {
-            ...s,
-            updatedAt: Math.max(now, (prev?.updatedAt || 0) + 1),
-          };
-        });
-
-        // 为从 OSD 浮层删除的节点在主窗口记录墓碑
-        for (const prev of prevServers) {
-          if (!nextIds.has(prev.id)) {
-            configMutated = true;
-            if (prev.baseUrl) clearServerCapabilitiesCache(prev.baseUrl);
-            recordDeletedTombstone('danmuServers', {
-              id: prev.id,
-              key: normalizeDanmuKey(prev.baseUrl),
-              minTimestamp:
-                prev.updatedAt && prev.updatedAt > 0 ? prev.updatedAt + 1 : undefined,
-            });
-          }
-        }
-      }
-
-      const activeChanged = prevActiveId !== resolvedActive;
-      if (shouldPersist && (configMutated || activeChanged)) {
-        persist(resolvedList, resolvedActive);
-      }
-      set({ servers: resolvedList, activeServerId: resolvedActive });
-      if (shouldPersist && configMutated) {
-        notifyLocalConfigMutated('osd_overlay_danmu_sync');
-      }
     },
   };
 });

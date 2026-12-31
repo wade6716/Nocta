@@ -183,3 +183,56 @@ test('filterEpisodesForPlaybackSeason isolates Specials and multi-season episode
     ['s1-a', 's1-b']
   );
 });
+
+test('filterEpisodesForPlaybackSeason filters by matchSeason when present and falls back to allEpisodes when empty', () => {
+  const s1 = makeSeason('season-1', 1);
+  const s3 = makeSeason('season-3', 3);
+  const sp1 = makeEpisode('sp-1', 1, 0, { SeasonId: 'season-0' });
+  const s1e1 = makeEpisode('s1-1', 1, 1, { SeasonId: 'season-1' });
+  const s1e2 = makeEpisode('s1-2', 2, 1, { SeasonId: undefined });
+  const s2e1 = makeEpisode('s2-1', 1, 2, { SeasonId: 'season-2' });
+  const all = [sp1, s1e1, s1e2, s2e1];
+
+  // 1. matchSeason !== null 时同时匹配 SeasonId 与 ParentIndexNumber
+  const matchedS1 = filterEpisodesForPlaybackSeason(all, s1e1, s1);
+  assert.deepEqual(
+    matchedS1.map((e) => e.Id),
+    ['s1-1', 's1-2']
+  );
+
+  // 2. matchSeason 不命中任何分集时安全回退到 allEpisodes，避免播放队列被掏空
+  const fallbackAll = filterEpisodesForPlaybackSeason(all, s1e1, s3);
+  assert.deepEqual(
+    fallbackAll.map((e) => e.Id),
+    ['sp-1', 's1-1', 's1-2', 's2-1']
+  );
+});
+
+test('isSameEpisodeSlot handles symmetric currentItem.MediaSources matching', () => {
+  const mergedCurrent = makeEpisode('ep-1-1080p', 1, 1, {
+    MediaSources: [
+      { Id: 'ep-1-1080p', Name: '1080P' },
+      { Id: 'ep-1-4k', Name: '4K' },
+    ],
+  });
+  const unmergedAltCandidate: EmbyItem = {
+    Id: 'ep-1-4k',
+    Name: '4K 版',
+    Type: 'Episode',
+    SeriesId: 'series-1',
+  };
+
+  assert.equal(isSameEpisodeSlot(mergedCurrent, unmergedAltCandidate), true);
+  assert.equal(isSameEpisodeSlot(unmergedAltCandidate, mergedCurrent), true);
+});
+
+test('formatEpisodeShortLabel formats Specials without showing Season 0 prefix', () => {
+  const s1e12 = makeEpisode('s1-12', 12, 1, { SeasonId: 'season-1' });
+  const sp1 = makeEpisode('sp-1', 1, 0, { SeasonId: 'season-0', Name: 'OVA 番外篇' });
+  const sp0 = makeEpisode('sp-0', 0, 0, { SeasonId: 'season-0', Name: '总集篇' });
+
+  // 特别篇不加「第 0 季」前缀
+  assert.equal(formatEpisodeShortLabel(sp1, s1e12), '第 1 集 · OVA 番外篇');
+  // IndexNumber === 0 时直接展示名称
+  assert.equal(formatEpisodeShortLabel(sp0, sp1), '总集篇');
+});

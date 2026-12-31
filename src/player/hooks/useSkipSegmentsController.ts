@@ -352,6 +352,10 @@ export function useSkipSegmentsController({
         (existingSegments?.updatedAt && existingSegments.updatedAt > 0
           ? existingSegments.updatedAt
           : undefined);
+      const shouldMigrateOutro =
+        (directExisting?.outroStart === undefined && existingSegments?.outroStart !== undefined) ||
+        (directExisting?.outroOffsetFromEnd === undefined &&
+          existingSegments?.outroOffsetFromEnd !== undefined);
       setSkipSegment(skipKey, {
         itemId: item.Id,
         introEnd: rounded,
@@ -363,11 +367,8 @@ export function useSkipSegmentsController({
         existingSegments?.outroOffsetFromEnd !== undefined
           ? { outroOffsetFromEnd: existingSegments.outroOffsetFromEnd }
           : {}),
-        ...(directExisting?.outroUpdatedAt === undefined &&
-        (existingSegments?.outroStart !== undefined ||
-          existingSegments?.outroOffsetFromEnd !== undefined) &&
-        migratedOutroTs !== undefined
-          ? { outroUpdatedAt: migratedOutroTs }
+        ...(shouldMigrateOutro && migratedOutroTs !== undefined
+          ? { outroUpdatedAt: Math.max(directExisting?.outroUpdatedAt ?? 0, migratedOutroTs) }
           : {}),
         ...(canonicalKey ? { canonicalKey } : {}),
         ...(seriesName ? { seriesName } : {}),
@@ -419,16 +420,16 @@ export function useSkipSegmentsController({
         (existingSegments?.updatedAt && existingSegments.updatedAt > 0
           ? existingSegments.updatedAt
           : undefined);
+      const shouldMigrateIntro =
+        directExisting?.introEnd === undefined && existingSegments?.introEnd !== undefined;
       setSkipSegment(skipKey, {
         ...patch,
         // 若此前片头保存在单集键或跨服旧 SeriesId 键下，合并迁移到主存储键并保留原片头时间戳防止虚高
         ...(directExisting?.introEnd === undefined && existingSegments?.introEnd !== undefined
           ? { introEnd: existingSegments.introEnd }
           : {}),
-        ...(directExisting?.introUpdatedAt === undefined &&
-        existingSegments?.introEnd !== undefined &&
-        migratedIntroTs !== undefined
-          ? { introUpdatedAt: migratedIntroTs }
+        ...(shouldMigrateIntro && migratedIntroTs !== undefined
+          ? { introUpdatedAt: Math.max(directExisting?.introUpdatedAt ?? 0, migratedIntroTs) }
           : {}),
         ...(canonicalKey ? { canonicalKey } : {}),
         ...(seriesName ? { seriesName } : {}),

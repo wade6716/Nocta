@@ -986,7 +986,8 @@ function mergeTimestampedRecordWithDeletes<T>(
   remoteDelTs: Record<string, number> | undefined,
   now: number,
   combineEntries?: (localEntry: T, remoteEntry: T) => T,
-  isEmptyEntry?: (entry: T) => boolean
+  isEmptyEntry?: (entry: T) => boolean,
+  applyDeleteTimestamp?: (entry: T, delTs: number) => T
 ): {
   merged: Record<string, T>;
   deleteTimestamps: Record<string, number>;
@@ -1018,9 +1019,12 @@ function mergeTimestampedRecordWithDeletes<T>(
     }
 
     if (winner) {
+      if (delTs > 0 && applyDeleteTimestamp) {
+        winner = applyDeleteTimestamp(winner, delTs);
+      }
       const entryTs = getEntryTs(winner);
       if (isEmptyEntry?.(winner)) {
-        // 双端并发分别清除不同字段导致条目全空 -> 转为删除墓碑，彻底杜绝空壳记录反复同步乒乓
+        // 双端并发分别清除不同字段或全量删除墓碑折叠后导致条目全空 -> 转为删除墓碑，彻底杜绝空壳记录反复同步乒乓
         const effectiveDelTs = Math.max(delTs, entryTs);
         if (effectiveDelTs >= cutoff) {
           deleteTimestamps[k] = effectiveDelTs;
@@ -1317,7 +1321,7 @@ export function mergeConfigDataWithReport(
     now
   );
 
-  // 6. 片头片尾标记合并（字段级 LWW 合并片头/片尾防互相覆盖 + 并发全清自动转墓碑防空壳乒乓）
+  // 6. 片头片尾标记合并（字段级 LWW 合并片头/片尾防互相覆盖 + 并发全清自动转墓碑防空壳乒乓 + 全清墓碑按字段折叠防旧字段复活）
   const skipSegmentsResult = mergeTimestampedRecordWithDeletes(
     local.skipSegments,
     remote.skipSegments,
@@ -1326,7 +1330,14 @@ export function mergeConfigDataWithReport(
     remoteMapTs.skipSegments,
     now,
     mergeSkipSegmentEntries,
-    (entry) => !hasActiveSkipSegments(entry)
+    (entry) => !hasActiveSkipSegments(entry),
+    (entry, delTs) =>
+      mergeSkipSegmentEntries(entry, {
+        itemId: entry.itemId,
+        introUpdatedAt: delTs,
+        outroUpdatedAt: delTs,
+        updatedAt: delTs,
+      })
   );
 
   const mergedMapEntryTs: ConfigMapEntryTimestamps = {};

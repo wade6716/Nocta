@@ -30,7 +30,6 @@ import {
 import {
   clearConfigMapEntry,
   getMapEntryTimestampsSnapshot,
-  isApplyingSyncedConfig,
   isOsdOverlayWindow,
   notifyLocalConfigMutated,
   touchConfigMapEntry,
@@ -166,19 +165,6 @@ export interface SkipSettings {
   skipOutroAction: SkipOutroAction;
 }
 
-export interface PlayerOverlayStorePatch {
-  danmakuSettings?: DanmakuSettings;
-  playerPreferences?: PlayerPreferences;
-  videoLayouts?: Record<string, VideoLayoutConfig>;
-  itemOffsets?: Record<string, number>;
-  seriesOffsets?: Record<string, number>;
-  danmakuBindings?: Record<string, DanmakuBinding>;
-  seriesDanmakuBindings?: Record<string, SeriesDanmakuBinding>;
-  skipSegments?: Record<string, SkipSegments>;
-  skipSettings?: SkipSettings;
-  engineType?: 'mpv' | 'html5';
-}
-
 export const DEFAULT_SKIP_SETTINGS: SkipSettings = {
   skipIntroEnabled: true,
   skipOutroEnabled: true,
@@ -308,7 +294,6 @@ interface PlayerState {
   clearSkipSegment: (key: string, field: 'introEnd' | 'outroStart') => void;
   updateSkipSettings: (settings: Partial<SkipSettings>) => void;
   setEngineType: (type: 'mpv' | 'html5') => void;
-  applyRemoteStoreSnapshot: (patch: PlayerOverlayStorePatch, persist?: boolean) => void;
   resetPlayer: () => void;
   importPlayerConfigs: (
     configs: {
@@ -763,11 +748,28 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         options
       );
 
+      let selectedSecondarySubtitleId: string | null = null;
+      if (state.selectedSecondarySubtitleId) {
+        const prevSec = state.subtitleTracks.find(
+          (t) => t.id === state.selectedSecondarySubtitleId
+        );
+        const matchedSec =
+          finalSubs.find((t) => !t.isExternal && t.id === state.selectedSecondarySubtitleId) ||
+          (prevSec && !prevSec.isExternal && prevSec.mpvId !== undefined
+            ? finalSubs.find(
+                (t) => !t.isExternal && String(t.mpvId) === String(prevSec.mpvId)
+              )
+            : undefined);
+        selectedSecondarySubtitleId =
+          matchedSec && matchedSec.id !== selectedSubtitleId ? matchedSec.id : null;
+      }
+
       return {
         audioTracks: finalAudio,
         subtitleTracks: finalSubs,
         selectedAudioId,
         selectedSubtitleId,
+        selectedSecondarySubtitleId,
       };
     });
   },
@@ -1525,257 +1527,5 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         engineType: nextEngine,
       };
     });
-  },
-
-  applyRemoteStoreSnapshot: (patch, shouldPersist = false) => {
-    const prevState = get();
-    let persistedSyncRelevant = false;
-    let appliedVideoLayouts: Record<string, VideoLayoutConfig> | undefined;
-    let appliedItemOffsets: Record<string, number> | undefined;
-    let appliedSeriesOffsets: Record<string, number> | undefined;
-    let appliedDanmakuBindings: Record<string, DanmakuBinding> | undefined;
-    let appliedSeriesDanmakuBindings: Record<string, SeriesDanmakuBinding> | undefined;
-    let appliedSkipSegments: Record<string, SkipSegments> | undefined;
-    set((state) => {
-      const next: Partial<PlayerState> = {};
-
-      if (patch.danmakuSettings !== undefined) {
-        next.danmakuSettings = patch.danmakuSettings;
-        if (shouldPersist) saveStorageDebounced(SETTINGS_KEY, patch.danmakuSettings);
-      }
-      if (patch.playerPreferences !== undefined) {
-        const normalized = normalizePlayerPreferences(patch.playerPreferences, state.playerPreferences);
-        next.playerPreferences = normalized;
-        if (shouldPersist) saveStorageDebounced(PREFERENCES_KEY, normalized);
-      }
-      if (patch.videoLayouts !== undefined) {
-        const capped = pruneRecordMaxEntries(patch.videoLayouts, PLAYER_DICTIONARY_CAPS.videoLayouts);
-        appliedVideoLayouts = capped;
-        next.videoLayouts = capped;
-        if (shouldPersist) saveStorageDebounced(VIDEO_LAYOUTS_KEY, capped);
-      }
-      if (patch.itemOffsets !== undefined) {
-        const capped = pruneRecordMaxEntries(patch.itemOffsets, PLAYER_DICTIONARY_CAPS.itemOffsets);
-        appliedItemOffsets = capped;
-        next.itemOffsets = capped;
-        if (shouldPersist) saveStorageDebounced(OFFSETS_KEY, capped);
-      }
-      if (patch.seriesOffsets !== undefined) {
-        const capped = pruneRecordMaxEntries(patch.seriesOffsets, PLAYER_DICTIONARY_CAPS.seriesOffsets);
-        appliedSeriesOffsets = capped;
-        next.seriesOffsets = capped;
-        if (shouldPersist) saveStorageDebounced(SERIES_OFFSETS_KEY, capped);
-      }
-      if (patch.danmakuBindings !== undefined) {
-        const capped = pruneRecordByTimestamp(patch.danmakuBindings, PLAYER_DICTIONARY_CAPS.danmakuBindings, (b) => b.boundAt);
-        appliedDanmakuBindings = capped;
-        next.danmakuBindings = capped;
-        if (shouldPersist) saveStorageImmediate(BINDINGS_KEY, capped);
-      }
-      if (patch.seriesDanmakuBindings !== undefined) {
-        const capped = pruneRecordByTimestamp(patch.seriesDanmakuBindings, PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings, (b) => b.boundAt);
-        appliedSeriesDanmakuBindings = capped;
-        next.seriesDanmakuBindings = capped;
-        if (shouldPersist) saveStorageImmediate(SERIES_BINDINGS_KEY, capped);
-      }
-      if (patch.skipSegments !== undefined) {
-        const capped = pruneRecordByTimestamp(patch.skipSegments, PLAYER_DICTIONARY_CAPS.skipSegments, (s) => s.updatedAt);
-        appliedSkipSegments = capped;
-        next.skipSegments = capped;
-        if (shouldPersist) saveStorageImmediate(SKIP_SEGMENTS_KEY, capped);
-      }
-      if (patch.skipSettings !== undefined) {
-        next.skipSettings = patch.skipSettings;
-        if (shouldPersist) saveStorageDebounced(SKIP_SETTINGS_KEY, patch.skipSettings);
-      }
-      if (patch.engineType !== undefined) {
-        next.engineType = patch.engineType;
-        if (shouldPersist) saveStorageImmediate(ENGINE_TYPE_KEY, patch.engineType);
-      }
-
-      return Object.keys(next).length > 0 ? next : state;
-    });
-
-    // 主窗口持久化来自 macOS 全屏 OSD 浮层的修改时，补全对应的同步时间戳并触发自动同步。
-    // 严格对比裁剪后的实际落盘快照 (applied*)，并在容量淘汰 (prev >= cap && next >= cap) 时
-    // 抑制缺失键的删除墓碑，防止浮层达上限淘汰旧键误发 90 天跨端删除墓碑。
-    if (shouldPersist && !isApplyingSyncedConfig()) {
-      if (patch.danmakuSettings !== undefined) {
-        touchConfigSection('danmakuSettings');
-        persistedSyncRelevant = true;
-      }
-      if (patch.playerPreferences !== undefined) {
-        touchConfigSection('playerPreferences');
-        persistedSyncRelevant = true;
-      }
-      if (patch.skipSettings !== undefined) {
-        touchConfigSection('skipSettings');
-        persistedSyncRelevant = true;
-      }
-      if (patch.engineType !== undefined) {
-        touchConfigSection('engineType');
-        persistedSyncRelevant = true;
-      }
-      if (appliedVideoLayouts !== undefined) {
-        const prevKeys = Object.keys(prevState.videoLayouts);
-        const nextKeys = Object.keys(appliedVideoLayouts);
-        const likelyEviction =
-          prevKeys.length >= PLAYER_DICTIONARY_CAPS.videoLayouts &&
-          nextKeys.length >= PLAYER_DICTIONARY_CAPS.videoLayouts;
-        const allKeys = new Set([...prevKeys, ...nextKeys]);
-        for (const k of allKeys) {
-          const hadPrev = k in prevState.videoLayouts;
-          const hasNext = k in appliedVideoLayouts;
-          if (hadPrev && !hasNext) {
-            if (!likelyEviction) {
-              touchConfigMapEntry('videoLayouts', k);
-              persistedSyncRelevant = true;
-            }
-          } else if (
-            hasNext &&
-            JSON.stringify(prevState.videoLayouts[k]) !== JSON.stringify(appliedVideoLayouts[k])
-          ) {
-            touchConfigMapEntry('videoLayouts', k);
-            persistedSyncRelevant = true;
-          }
-        }
-      }
-      if (appliedItemOffsets !== undefined) {
-        const prevKeys = Object.keys(prevState.itemOffsets);
-        const nextKeys = Object.keys(appliedItemOffsets);
-        const likelyEviction =
-          prevKeys.length >= PLAYER_DICTIONARY_CAPS.itemOffsets &&
-          nextKeys.length >= PLAYER_DICTIONARY_CAPS.itemOffsets;
-        const allKeys = new Set([...prevKeys, ...nextKeys]);
-        for (const k of allKeys) {
-          const hadPrev = k in prevState.itemOffsets;
-          const hasNext = k in appliedItemOffsets;
-          if (hadPrev && !hasNext) {
-            if (!likelyEviction) {
-              touchConfigMapEntry('itemOffsets', k);
-              persistedSyncRelevant = true;
-            }
-          } else if (hasNext && prevState.itemOffsets[k] !== appliedItemOffsets[k]) {
-            touchConfigMapEntry('itemOffsets', k);
-            persistedSyncRelevant = true;
-          }
-        }
-      }
-      if (appliedSeriesOffsets !== undefined) {
-        const prevKeys = Object.keys(prevState.seriesOffsets);
-        const nextKeys = Object.keys(appliedSeriesOffsets);
-        const likelyEviction =
-          prevKeys.length >= PLAYER_DICTIONARY_CAPS.seriesOffsets &&
-          nextKeys.length >= PLAYER_DICTIONARY_CAPS.seriesOffsets;
-        const allKeys = new Set([...prevKeys, ...nextKeys]);
-        for (const k of allKeys) {
-          const hadPrev = k in prevState.seriesOffsets;
-          const hasNext = k in appliedSeriesOffsets;
-          if (hadPrev && !hasNext) {
-            if (!likelyEviction) {
-              touchConfigMapEntry('seriesOffsets', k);
-              persistedSyncRelevant = true;
-            }
-          } else if (hasNext && prevState.seriesOffsets[k] !== appliedSeriesOffsets[k]) {
-            touchConfigMapEntry('seriesOffsets', k);
-            persistedSyncRelevant = true;
-          }
-        }
-      }
-      if (appliedDanmakuBindings !== undefined) {
-        const prevKeys = Object.keys(prevState.danmakuBindings);
-        const nextKeys = Object.keys(appliedDanmakuBindings);
-        const likelyEviction =
-          prevKeys.length >= PLAYER_DICTIONARY_CAPS.danmakuBindings &&
-          nextKeys.length >= PLAYER_DICTIONARY_CAPS.danmakuBindings;
-        const allKeys = new Set([...prevKeys, ...nextKeys]);
-        for (const k of allKeys) {
-          const hadPrev = k in prevState.danmakuBindings;
-          const hasNext = k in appliedDanmakuBindings;
-          if (hadPrev && !hasNext) {
-            if (!likelyEviction) {
-              const prevBoundAt = prevState.danmakuBindings[k]?.boundAt || 0;
-              touchConfigMapEntry(
-                'danmakuBindings',
-                k,
-                Date.now(),
-                prevBoundAt > 0 ? prevBoundAt + 1 : undefined
-              );
-              persistedSyncRelevant = true;
-            }
-          } else if (
-            hasNext &&
-            JSON.stringify(prevState.danmakuBindings[k]) !== JSON.stringify(appliedDanmakuBindings[k])
-          ) {
-            clearConfigMapEntry('danmakuBindings', k);
-            persistedSyncRelevant = true;
-          }
-        }
-      }
-      if (appliedSeriesDanmakuBindings !== undefined) {
-        const prevKeys = Object.keys(prevState.seriesDanmakuBindings);
-        const nextKeys = Object.keys(appliedSeriesDanmakuBindings);
-        const likelyEviction =
-          prevKeys.length >= PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings &&
-          nextKeys.length >= PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings;
-        const allKeys = new Set([...prevKeys, ...nextKeys]);
-        for (const k of allKeys) {
-          const hadPrev = k in prevState.seriesDanmakuBindings;
-          const hasNext = k in appliedSeriesDanmakuBindings;
-          if (hadPrev && !hasNext) {
-            if (!likelyEviction) {
-              const prevBoundAt = prevState.seriesDanmakuBindings[k]?.boundAt || 0;
-              touchConfigMapEntry(
-                'seriesDanmakuBindings',
-                k,
-                Date.now(),
-                prevBoundAt > 0 ? prevBoundAt + 1 : undefined
-              );
-              persistedSyncRelevant = true;
-            }
-          } else if (
-            hasNext &&
-            JSON.stringify(prevState.seriesDanmakuBindings[k]) !==
-              JSON.stringify(appliedSeriesDanmakuBindings[k])
-          ) {
-            clearConfigMapEntry('seriesDanmakuBindings', k);
-            persistedSyncRelevant = true;
-          }
-        }
-      }
-      if (appliedSkipSegments !== undefined) {
-        const prevKeys = Object.keys(prevState.skipSegments);
-        const nextKeys = Object.keys(appliedSkipSegments);
-        const likelyEviction =
-          prevKeys.length >= PLAYER_DICTIONARY_CAPS.skipSegments &&
-          nextKeys.length >= PLAYER_DICTIONARY_CAPS.skipSegments;
-        const allKeys = new Set([...prevKeys, ...nextKeys]);
-        for (const k of allKeys) {
-          const hadPrev = k in prevState.skipSegments;
-          const hasNext = k in appliedSkipSegments;
-          if (hadPrev && !hasNext) {
-            if (!likelyEviction) {
-              const prevUpdatedAt = prevState.skipSegments[k]?.updatedAt || 0;
-              touchConfigMapEntry(
-                'skipSegments',
-                k,
-                Date.now(),
-                prevUpdatedAt > 0 ? prevUpdatedAt + 1 : undefined
-              );
-              persistedSyncRelevant = true;
-            }
-          } else if (
-            hasNext &&
-            JSON.stringify(prevState.skipSegments[k]) !== JSON.stringify(appliedSkipSegments[k])
-          ) {
-            clearConfigMapEntry('skipSegments', k);
-            persistedSyncRelevant = true;
-          }
-        }
-      }
-      if (persistedSyncRelevant) {
-        notifyLocalConfigMutated('osd_overlay_player_sync');
-      }
-    }
   },
 }));

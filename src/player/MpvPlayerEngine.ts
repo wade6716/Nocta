@@ -517,6 +517,9 @@ export class MpvPlayerEngine implements IPlayerEngine {
             this._paused = isPaused;
             if (this._state !== 'loading' && !this.awaitingFileLoaded) {
               this.updateCurrentState();
+              if (!isPaused) {
+                this.audioReloadController.flushPendingIfReady('observed-unpause');
+              }
             }
             break;
           }
@@ -1380,6 +1383,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
         await setProperty('pause', false);
         if (isStale()) return;
         this._paused = false;
+        this.audioReloadController.flushPendingIfReady('after-load-unpause');
       } catch (err: any) {
         if (isStale()) return;
         this.awaitingFileLoaded = false;
@@ -1395,24 +1399,28 @@ export class MpvPlayerEngine implements IPlayerEngine {
 
   async play(): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
+    let resumeToken: number | undefined;
     try {
-      const { triggered } = await this.audioReloadController.prepareResumeBeforeUnpause();
-      if (this.isDestroyed || this.audioReloadController.isPauseIntentPending()) return;
+      const { triggered, token } = await this.audioReloadController.prepareResumeBeforeUnpause();
+      resumeToken = token;
+      if (this.isDestroyed || !this.audioReloadController.isResumeTokenCurrent(token)) return;
       await setProperty('pause', false);
-      if (this.isDestroyed || this.audioReloadController.isPauseIntentPending()) return;
+      if (this.isDestroyed || !this.audioReloadController.isResumeTokenCurrent(token)) return;
       this._paused = false;
       this.updateCurrentState();
       await this.audioReloadController.onResumeUnpaused(triggered);
     } catch (err) {
       console.warn('[MpvEngine Play Error]', err);
     } finally {
-      this.audioReloadController.onResumeSettled();
+      if (resumeToken !== undefined) {
+        this.audioReloadController.onResumeSettled(resumeToken);
+      }
     }
   }
 
   async pause(): Promise<void> {
     if (!this.isInitialized || this.isDestroyed) return;
-    this.audioReloadController.onPauseRequested();
+    const token = this.audioReloadController.onPauseRequested();
     try {
       await setProperty('pause', true);
       if (this.isDestroyed) return;
@@ -1423,7 +1431,7 @@ export class MpvPlayerEngine implements IPlayerEngine {
     } catch (err) {
       console.warn('[MpvEngine Pause Error]', err);
     } finally {
-      this.audioReloadController.onPauseSettled();
+      this.audioReloadController.onPauseSettled(token);
     }
   }
 
@@ -1778,20 +1786,27 @@ export class MpvPlayerEngine implements IPlayerEngine {
       }
       await setProperty('secondary-sub-visibility', 'yes').catch(() => {});
       if (isExternalSubtitleSource(trackId)) {
-        const cachedSid = this.externalSubSidMap.get(normalizeSubtitlePathKey(trackId));
+        const pathKey = normalizeSubtitlePathKey(trackId);
+        const cachedSid = this.externalSubSidMap.get(pathKey);
         if (cachedSid !== undefined) {
           const sidVal = formatMpvTrackIdPropertyValue(cachedSid);
-          await setProperty('secondary-sid', sidVal);
-          this.activeSecondarySid = sidVal === 'no' ? null : sidVal;
-          return;
+          try {
+            await setProperty('secondary-sid', sidVal);
+            this.activeSecondarySid = sidVal === 'no' ? null : sidVal;
+            return;
+          } catch (err) {
+            this.externalSubSidMap.delete(pathKey);
+            throw err;
+          }
         }
-        return;
+        throw new Error('Secondary external subtitle track is not loaded');
       }
       const sidVal = formatMpvTrackIdPropertyValue(trackId);
       await setProperty('secondary-sid', sidVal);
       this.activeSecondarySid = sidVal === 'no' ? null : sidVal;
     } catch (err) {
       console.warn('[MpvEngine SelectSecondarySubtitleTrack Error]', err);
+      throw err;
     }
   }
 

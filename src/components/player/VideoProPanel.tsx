@@ -812,8 +812,9 @@ export const VideoProPanel: React.FC<VideoProPanelProps> = ({
                   >
                     <option value="">关闭双语次字幕</option>
                     {internalSubTracks.map((t) => (
-                      <option key={t.id} value={t.id}>
+                      <option key={t.id} value={t.id} disabled={t.id === selectedSubtitleId}>
                         {t.title}
+                        {t.id === selectedSubtitleId ? ' (主字幕使用中)' : ''}
                       </option>
                     ))}
                   </select>

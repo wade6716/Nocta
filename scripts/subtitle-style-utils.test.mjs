@@ -130,6 +130,7 @@ test('classifySubtitleTrackKind distinguishes ASS, bitmap, text, and unknown sub
     'hdmv_pgs_subtitle',
     'pgssub',
     'pgs',
+    'sup',
     'dvd_subtitle',
     'dvdsub',
     'vobsub',
@@ -152,9 +153,13 @@ test('classifySubtitleTrackKind distinguishes ASS, bitmap, text, and unknown sub
     'mov_text',
     'tx3g',
     'ttml',
+    'dfxp',
     'smi',
     'sami',
     'microdvd',
+    'subviewer',
+    'utf8',
+    'plain',
     'text',
   ]) {
     assert.equal(

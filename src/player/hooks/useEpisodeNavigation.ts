@@ -93,6 +93,7 @@ export interface UseEpisodeNavigationReturn {
   selectedSeasonId: string | null;
   episodes: EmbyItem[];
   episodesLoading: boolean;
+  drawerEpisodesLoading: boolean;
   isSwitchingEpisode: boolean;
   prevEpisode: EmbyItem | null;
   nextEpisode: EmbyItem | null;
@@ -169,6 +170,7 @@ export function useEpisodeNavigation(
   const [drawerEpisodes, setDrawerEpisodes] = useState<EmbyItem[]>([]);
   const [nextSeasonFirstEpisode, setNextSeasonFirstEpisode] = useState<EmbyItem | null>(null);
   const [episodesLoading, setEpisodesLoading] = useState(false);
+  const [drawerEpisodesLoading, setDrawerEpisodesLoading] = useState(false);
   const [isSwitchingEpisode, setIsSwitchingEpisode] = useState(false);
   const [cancelAutoNext, setCancelAutoNext] = useState(false);
   cancelAutoNextRef.current = cancelAutoNext;
@@ -188,6 +190,7 @@ export function useEpisodeNavigation(
       setPlaybackEpisodes([]);
       setDrawerEpisodes([]);
       setEpisodesLoading(false);
+      setDrawerEpisodesLoading(false);
       setIsSwitchingEpisode(false);
       return;
     }
@@ -200,6 +203,7 @@ export function useEpisodeNavigation(
       setPlaybackEpisodes([]);
       setDrawerEpisodes([]);
       setEpisodesLoading(false);
+      setDrawerEpisodesLoading(false);
       setIsSwitchingEpisode(false);
       return;
     }
@@ -212,6 +216,7 @@ export function useEpisodeNavigation(
       setPlaybackSeasonId(null);
       setPlaybackEpisodes([]);
       setDrawerEpisodes([]);
+      setDrawerEpisodesLoading(false);
       setIsSwitchingEpisode(false);
     }
 
@@ -324,7 +329,7 @@ export function useEpisodeNavigation(
       setSelectedSeasonId(seasonId);
       if (seasonId === playbackSeasonId && playbackEpisodes.length > 0) {
         seasonReqIdRef.current += 1;
-        setEpisodesLoading(false);
+        setDrawerEpisodesLoading(false);
         setDrawerEpisodes(playbackEpisodes);
         return;
       }
@@ -332,7 +337,7 @@ export function useEpisodeNavigation(
       if (!currentServer || !targetSeriesId) return;
       const reqId = ++seasonReqIdRef.current;
       try {
-        setEpisodesLoading(true);
+        setDrawerEpisodesLoading(true);
         const epRes = await getSeriesEpisodes(
           currentServer.url,
           currentServer.userId,
@@ -347,7 +352,7 @@ export function useEpisodeNavigation(
         console.warn(e);
       } finally {
         if (isMountedRef.current && reqId === seasonReqIdRef.current) {
-          setEpisodesLoading(false);
+          setDrawerEpisodesLoading(false);
         }
       }
     },
@@ -728,6 +733,7 @@ export function useEpisodeNavigation(
     selectedSeasonId,
     episodes: drawerEpisodes,
     episodesLoading,
+    drawerEpisodesLoading,
     isSwitchingEpisode,
     prevEpisode,
     nextEpisode,

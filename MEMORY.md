@@ -38,13 +38,13 @@
 - **入口**：
   - 首页顶栏 `Server` 图标按钮，或点击标题旁当前的服务器名称徽标（带铅笔提示）；
   - 登录页「已保存的服务器」列表中的编辑按钮与右上角「管理」按钮。
-- **组件**：[`EmbyServerModal.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/settings/EmbyServerModal.tsx)
+- **组件**：[`EmbyServerModal.tsx`](src/components/settings/EmbyServerModal.tsx)
   （支持列表查看、新增、编辑、切换、删除，样式与弹幕节点弹窗保持一致）。
 - **编辑规则（关键）**：
   - 仅修改**名称**时不做网络请求，直接经 `useAuthStore.updateServer` 落库；
   - 修改**地址 / 用户名**或填写了**新密码**时，先 `testServerConnection` 再做 `authenticateByName`，成功后一次性更新 `url / userId / username / accessToken`；
   - 编辑采用**原地更新**（保留原有服务器 ID 与 `lastActive` 排序，不改变当前选中项），避免产生重复条目；
-  - 若被编辑的正是当前使用的服务器，必须调用 `useMediaStore.clearMediaCache()` 作废旧媒体库缓存，并且 [`HomePage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/HomePage.tsx) 的加载 effect 依赖 `currentServer?.url` 与 `currentServer?.accessToken`，确保换址/换令牌后自动重新拉取媒体库。
+  - 若被编辑的正是当前使用的服务器，必须调用 `useMediaStore.clearMediaCache()` 作废旧媒体库缓存，并且 [`HomePage.tsx`](src/pages/HomePage.tsx) 的加载 effect 依赖 `currentServer?.url` 与 `currentServer?.accessToken`，确保换址/换令牌后自动重新拉取媒体库。
 - **记住并可查看密码**：
   - `SavedServer` 增加可选字段 `password`，登录/新增/重新认证成功后与 `accessToken` 一起写入本机 `localStorage`（`emby_auth_store`）。
   - 查看入口：服务器列表每行的眼睛按钮（明文展开，同时只展开一台）；编辑弹窗密码框会自动预填，配合右侧眼睛按钮查看。
@@ -63,10 +63,10 @@
 ### 2.2 “继续观看”与“最近播放”过滤与聚合规则
 1. **坚决排除非视频内容**：
    - 音乐、音频（Audio）、歌单（MusicAlbum/Playlist）等**一律不展示**在“继续观看”和“最近播放”中。
-   - 判定标准：[`isVideoMedia(item)`](file:///d:/wade/code/emby-tauri-player/src/api/embyClient.ts)（严格校验 `MediaType === 'Video'` 且排除 `Audio`/`Music`）。
+   - 判定标准：[`isVideoMedia(item)`](src/api/embyClient.ts)（严格校验 `MediaType === 'Video'` 且排除 `Audio`/`Music`）。
 2. **剧集按相同媒体聚合（去重）**：
    - 同一部电视剧（Series）观看过多集时，只在“继续观看”卡片中保留**最新观看的那一集**，并在卡片上注明集数（例如 `第 5 集`）与准确进度条。
-   - 聚合函数：[`mergeMediaBySeries(items)`](file:///d:/wade/code/emby-tauri-player/src/api/embyClient.ts)。
+   - 聚合函数：[`mergeMediaBySeries(items)`](src/api/embyClient.ts)。
 3. **封面海报完整性保障**：
    - 单集视频可能未单独上传海报，解析图片时需优先读取自身海报，若缺失则级联回退到电视剧集封面：`SeriesPrimary` -> `ParentBackdropImageTags` -> `Primary`，确保所有“继续观看”卡片均具有完整封面海报。
 
@@ -129,24 +129,24 @@
 
 ## 4. 应用图标（App Icons）规范与存放指南
 
-- **矢量母版文件**：[`app-icon.svg`](file:///d:/wade/code/emby-tauri-player/app-icon.svg)（位于项目根目录，深空渐变、播放棱镜与三色弹幕光轨设计）。
-- **Tauri 打包与系统图标**：存放在 [`src-tauri/icons/`](file:///d:/wade/code/emby-tauri-player/src-tauri/icons/)：
+- **矢量母版文件**：[`app-icon.svg`](app-icon.svg)（位于项目根目录，深空渐变、播放棱镜与三色弹幕光轨设计）。
+- **Tauri 打包与系统图标**：存放在 [`src-tauri/icons/`](src-tauri/icons/)：
   - `icon.ico`：Windows 客户端与安装程序图标
   - `icon.png`：512x512 高清启动图标
   - `icon.icns`：macOS 应用图标
   - `32x32.png`、`128x128.png` 等多尺寸系统图标
   - *一键全自动编译命令*：`pnpm tauri icon app-icon.svg`
 - **前端与界面图标**：
-  - 存放在 [`public/app-icon.svg`](file:///d:/wade/code/emby-tauri-player/public/app-icon.svg)
-  - 作用：HTML Favicon（[`index.html`](file:///d:/wade/code/emby-tauri-player/index.html)）及无边框自定义窗口标题栏（[`TitleBar.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/layout/TitleBar.tsx)）Logo 图标。
+  - 存放在 [`public/app-icon.svg`](public/app-icon.svg)
+  - 作用：HTML Favicon（[`index.html`](index.html)）及无边框自定义窗口标题栏（[`TitleBar.tsx`](src/components/layout/TitleBar.tsx)）Logo 图标。
 
 ---
 
 ## 5. 项目窗口与标题规范
 
-- **桌面窗口标题**：统一为 `Nocta · 诺塔`（[`tauri.conf.json`](file:///d:/wade/code/emby-tauri-player/src-tauri/tauri.conf.json)、[`index.html`](file:///d:/wade/code/emby-tauri-player/index.html)、[`App.tsx`](file:///d:/wade/code/emby-tauri-player/src/App.tsx)）。
+- **桌面窗口标题**：统一为 `Nocta · 诺塔`（[`tauri.conf.json`](src-tauri/tauri.conf.json)、[`index.html`](index.html)、[`App.tsx`](src/App.tsx)）。
 - **无边框窗口控制与播放页交互规范**：
-  - 非播放页：展示统一自定义标题栏 [`TitleBar.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/layout/TitleBar.tsx)，左上角包含 Nocta App Logo 与应用标题，右上角包含最小化、最大化/还原、关闭。
+  - 非播放页：展示统一自定义标题栏 [`TitleBar.tsx`](src/components/layout/TitleBar.tsx)，左上角包含 Nocta App Logo 与应用标题，右上角包含最小化、最大化/还原、关闭。
   - 播放页（交互与布局参考哔哩哔哩）：
     - **无遮挡顶部栏**：彻底取消播放界面右上角的窗口控制按钮，避免遮挡右侧弹幕控制中心；左上角集成“返回”与“首页”快捷按钮及剧集标题。
     - **双击全屏与画面手势**：双击视频画面任意空白处切换全屏，单击切换播放/暂停（附带屏幕中央微动效指示徽标），防抖避免双击误触发暂停。
@@ -193,7 +193,7 @@ pnpm tauri build
   - **标签触发（`push: tags: ['v*']`）**：保留兼容，Tag 触发时只读继承 `main` 上已构建的共享缓存，不向孤立 Tag 回写缓存。
 - **三阶段流水线与多层缓存体系**：
   - `build-frontend`（`ubuntu-latest`）：解析版本元数据与 `@tauri-apps/cli` 版本，单次执行 `pnpm install && pnpm build` 并上传 `frontend-dist` Artifact；
-  - `release-tauri`（4 端并发矩阵）：免装 Node/pnpm，直接下载 `dist/` 并使用 [`src-tauri/tauri.ci.conf.json`](file:///d:/wade/code/emby-tauri-player/src-tauri/tauri.ci.conf.json)（`beforeBuildCommand: ""`）+ 官方预编译 `cargo-tauri`（`tauriScript: 'cargo tauri'`）构建；同时配置平台架构隔离的 `swatinem/rust-cache@v2`、`src-tauri/lib/` 整包缓存（`mpv-bundle-v1`）、Linux APT 包缓存（`awalsh128/cache-apt-pkgs-action`）、`setup-mpv.mjs` 原生 `7z`/`unzip` 解压与 macOS 并行 `codesign`。
+  - `release-tauri`（4 端并发矩阵）：免装 Node/pnpm，直接下载 `dist/` 并使用 [`src-tauri/tauri.ci.conf.json`](src-tauri/tauri.ci.conf.json)（`beforeBuildCommand: ""`）+ 官方预编译 `cargo-tauri`（`tauriScript: 'cargo tauri'`）构建；同时配置平台架构隔离的 `swatinem/rust-cache@v2`、`src-tauri/lib/` 整包缓存（`mpv-bundle-v1`）、Linux APT 包缓存（`awalsh128/cache-apt-pkgs-action`）、`setup-mpv.mjs` 原生 `7z`/`unzip` 解压与 macOS 并行 `codesign`。
 - **多平台多架构编译矩阵与产物命名**：
   - **Windows x64** (`windows-latest`)：输出带平台标识的 `Nocta_*_windows_x64-setup.exe` (NSIS 一键安装包，启用 `zlib` 压缩加速打包，已移除 WiX MSI 冗余打包并排除 Defender 扫描)；
   - **macOS Apple Silicon** (`macos-15`, `--target aarch64-apple-darwin`)：输出原生适配 M 系列芯片的 `Nocta_*_macos_aarch64.dmg`；
@@ -213,26 +213,26 @@ pnpm tauri build
 - **方案**：采用 **Tauri 2.0 + `libmpv` (tauri-plugin-libmpv) + 双层穿透视窗 (Window Layering)**。
 
 ### 8.2 统一播放器引擎接口 (`IPlayerEngine`)
-- 位于 [`src/player/types.ts`](file:///d:/wade/code/emby-tauri-player/src/player/types.ts)，抽象出播放、暂停、跳转、音量、倍速、音轨切换、字幕切换、宽银幕底对齐等统一接口。
+- 位于 [`src/player/types.ts`](src/player/types.ts)，抽象出播放、暂停、跳转、音量、倍速、音轨切换、字幕切换、宽银幕底对齐等统一接口。
 - **实现类**：
-  1. [`MpvPlayerEngine`](file:///d:/wade/code/emby-tauri-player/src/player/MpvPlayerEngine.ts)：基于 `tauri-plugin-libmpv-api` 驱动底层的 `libmpv-2.dll` 进行 Direct3D11/Vulkan 硬件硬解。
-  2. [`Html5PlayerEngine`](file:///d:/wade/code/emby-tauri-player/src/player/Html5PlayerEngine.ts)：封装标准 HTML5 `<video>` 元素，作为 Web 开发调试和兼容回退引擎。
-  3. [`PlayerEngineFactory`](file:///d:/wade/code/emby-tauri-player/src/player/PlayerEngineFactory.ts)：根据运行环境与用户偏好自动实例化引擎。
+  1. [`MpvPlayerEngine`](src/player/MpvPlayerEngine.ts)：基于 `tauri-plugin-libmpv-api` 驱动底层的 `libmpv-2.dll` 进行 Direct3D11/Vulkan 硬件硬解。
+  2. [`Html5PlayerEngine`](src/player/Html5PlayerEngine.ts)：封装标准 HTML5 `<video>` 元素，作为 Web 开发调试和兼容回退引擎。
+  3. [`PlayerEngineFactory`](src/player/PlayerEngineFactory.ts)：根据运行环境与用户偏好自动实例化引擎。
 
 ### 8.3 Emby 服务端 0 转码直出 (`buildNativeDirectStreamUrl`)
-- 在 [`src/api/embyClient.ts`](file:///d:/wade/code/emby-tauri-player/src/api/embyClient.ts) 中增加 `buildNativeDirectStreamUrl`，强制以 `static=true` 直取原始文件流。
+- 在 [`src/api/embyClient.ts`](src/api/embyClient.ts) 中增加 `buildNativeDirectStreamUrl`，强制以 `static=true` 直取原始文件流。
 - 完全废除针对 MKV 的 `VideoCodec=copy&AudioCodec=aac` 强制重封装，本地直接硬解 HEVC/AV1/VC-1 并直解/直通 DTS-HD MA、Dolby TrueHD、Atmos 与 EAC3。
 
 ### 8.4 双层穿透渲染 (Window Layering) 与 Canvas 弹幕融合
 - `src-tauri/tauri.conf.json` 开启 `"transparent": true`。
 - 根容器 `App.tsx` 在非播放路由使用坚实的 `bg-background`（`#0f1115`），仅在 `/player` 路由变为 `bg-transparent`。
-- 底层 GPU 视频表面直接显露，顶层透明 WebView 承载 120Hz/144Hz Canvas 弹幕（[`DanmakuLayer.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/DanmakuLayer.tsx)）与现代 OSD 控制栏（[`PlayerOsd.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/PlayerOsd.tsx)），并接管所有点击与快捷键事件。
+- 底层 GPU 视频表面直接显露，顶层透明 WebView 承载 120Hz/144Hz Canvas 弹幕（[`DanmakuLayer.tsx`](src/components/player/DanmakuLayer.tsx)）与现代 OSD 控制栏（[`PlayerOsd.tsx`](src/components/player/PlayerOsd.tsx)），并接管所有点击与快捷键事件。
 - 宽银幕底对齐通过 mpv 的 `video-align-y` 属性（0.0 居中 ~ 1.0 完全贴底）原生调节，丝滑无卡顿。
 
 ### 8.5 视窗穿透与原生视频画面遮挡避坑指南 (Critical Pitfalls)
 1. **全局 CSS `#root` 背景色遮挡**：
    - Tauri 窗口即使开启了 `"transparent": true`，若 `src/index.css` 的 `html, body, #root` 存在不透明背景色（如 `background-color: #0f1115;`），WebView2 将会把该深色完整渲染出来，从而 100% 遮盖底层 Win32 硬件表面，表现为「只有弹幕在黑色背景上飞过，画面完全不可见」；
-   - **规范**：`src/index.css` 的 `html, body, #root` 必须保持 `background-color: transparent;`，深色背景由 [`App.tsx`](file:///d:/wade/code/emby-tauri-player/src/App.tsx) 根据路由按需动态赋予。
+   - **规范**：`src/index.css` 的 `html, body, #root` 必须保持 `background-color: transparent;`，深色背景由 [`App.tsx`](src/App.tsx) 根据路由按需动态赋予。
 2. **缓冲状态监听不可使用 `core-idle`**：
    - `core-idle` 在解复用、起播初始缓冲及跳进度时均为 `true`，极易导致播放器卡在 `buffering` 状态；
    - **规范**：必须监听 `paused-for-cache` 判断网络缓存下溢，且在 `time-pos` 推进时主动重置 `_isBuffering = false` 并解除上层 Loading 遮罩。
@@ -254,9 +254,9 @@ pnpm tauri build
   - 标准化输出完整 URL 格式（如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:10808`）。
 
 ### 9.3 统一代理中枢与播放器透传
-- **前端网络层**：[`src/api/http.ts`](file:///d:/wade/code/emby-tauri-player/src/api/http.ts) 提供 `resolveEffectiveProxy()` 与 `registerProxyGetter()`，为所有 `httpClient`（Emby API / 弹幕）请求动态附加 `{ proxy: { all: proxyUrl } }`。
-- **原生播放器内核**：[`MpvPlayerEngine.ts`](file:///d:/wade/code/emby-tauri-player/src/player/MpvPlayerEngine.ts) 在 `init()` 阶段注入 `initialOptions['http-proxy'] = proxyUrl`，并在每次 `load()` 新视频时动态同步 `setProperty('http-proxy', proxyUrl || '')`。
-- **UI 配置与多目标测速**：系统设置页 [`SettingsPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/SettingsPage.tsx) 与弹窗 [`NetworkProxyModal.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/settings/NetworkProxyModal.tsx) 均支持一键切换「跟随系统代理 (默认)」、「手动自定义 (HTTP/SOCKS5)」、「强制直连」，并提供测试目标下拉选择框（1. Google 全球连通性 / 2. 当前 Emby 服务器 / 3. 自定义网址输入），探测往返延迟与链路健康状态。
+- **前端网络层**：[`src/api/http.ts`](src/api/http.ts) 提供 `resolveEffectiveProxy()` 与 `registerProxyGetter()`，为所有 `httpClient`（Emby API / 弹幕）请求动态附加 `{ proxy: { all: proxyUrl } }`。
+- **原生播放器内核**：[`MpvPlayerEngine.ts`](src/player/MpvPlayerEngine.ts) 在 `init()` 阶段注入 `initialOptions['http-proxy'] = proxyUrl`，并在每次 `load()` 新视频时动态同步 `setProperty('http-proxy', proxyUrl || '')`。
+- **UI 配置与多目标测速**：系统设置页 [`SettingsPage.tsx`](src/pages/SettingsPage.tsx) 与弹窗 [`NetworkProxyModal.tsx`](src/components/settings/NetworkProxyModal.tsx) 均支持一键切换「跟随系统代理 (默认)」、「手动自定义 (HTTP/SOCKS5)」、「强制直连」，并提供测试目标下拉选择框（1. Google 全球连通性 / 2. 当前 Emby 服务器 / 3. 自定义网址输入），探测往返延迟与链路健康状态。
 
 ---
 
@@ -371,7 +371,7 @@ pnpm tauri build
 
 ## 14. Tauri v2 HTTP 插件 URL 作用域端口与通配规范 (WHATWG URLPattern Port Whitelisting)
 
-> **⚠️ 历史记录提示（文件路径已迁移）**：单体 `src-tauri/capabilities/default.json` 已删除，现已拆分为主窗口 [`src-tauri/capabilities/main.json`](src-tauri/capabilities/main.json) 与最小权限浮层 [`src-tauri/capabilities/osd-overlay.json`](src-tauri/capabilities/osd-overlay.json)（参见 [`AGENTS.md`](AGENTS.md) §二.5）。
+> **⚠️ 历史记录提示（文件路径已迁移）**：单体 `src-tauri/capabilities/default.json` 已删除，现行权限清单位于主窗口 [`src-tauri/capabilities/main.json`](src-tauri/capabilities/main.json)（原拆分出的 `src-tauri/capabilities/osd-overlay.json` 已随 `v0.3.35` 移除 macOS 双窗口 OSD 浮层而删除，参见 [`AGENTS.md`](AGENTS.md) §二.3 / §二.5）。
 
 ### 14.1 默认端口拦截陷阱
 - Tauri v2 底层采用 WHATWG URLPattern 解析 HTTP 作用域。当在 `capabilities/default.json` 配置 `{ "url": "http://**" }` 时，其协议默认端口被固定为 80（HTTPS 为 443）；
@@ -507,7 +507,7 @@ pnpm tauri build
 
 ## 21. macOS 原生全屏 OSD 独立浮层 (Fullscreen OSD Overlay)
 
-> **⚠️ 历史记录提示（窗口层级方案已废弃并明令禁止）**：本节所述「独立窗口 + `NSStatusWindowLevel` + `orderFrontRegardless`」会在 `Ctrl+←` 切换桌面时导致浮层泄漏至普通桌面，已被 [`AGENTS.md`](AGENTS.md) §二.3 **严厉禁止**。现行实现须以 `addChildWindow:ordered:NSWindowAbove` 绑定全屏主窗口、显式启用 `FullScreenAuxiliary | IgnoresCycle | Managed`，并监听 `NSWorkspaceActiveSpaceDidChangeNotification` 校验 `[main isOnActiveSpace]`。
+> **⚠️ 历史记录提示（双窗口 OSD 浮层已于 `v0.3.35` 移除）**：本节所述方案以及后续 `addChildWindow` 独立浮层与 `src-tauri/capabilities/osd-overlay.json` 均已于 `v0.3.35` 废弃删除。macOS 现行全屏已统一迁移至单 WebView 传统无边框全屏（Legacy Fullscreen），参见 [`AGENTS.md`](AGENTS.md) §二.3。
 
 - **问题现象**：改为原生全屏后，视频正常但底部进度条/控制栏消失。排查确认不是 React 显隐逻辑或 CSS，而是原生全屏 Space 中 mpv 的 `FullScreenAuxiliary` 子窗口被 Window Server 抬到主窗口之上，WebView 的 OSD/弹幕被整块视频遮挡；`NSWindowBelow` 排序与定时校正无法改变全屏合成器的层级。
 - **架构选择**：macOS + MPV + 原生全屏时，启用第二个透明 Tauri 窗口 `osd-overlay` 作为交互浮层：
@@ -552,109 +552,109 @@ pnpm tauri build
 
 ### 23.1 专注非阻断式浮层体系与桌面交互升级
 1. **组件解耦**：
-   - [`PlayerOsd.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/PlayerOsd.tsx)：修复无边框顶栏拖拽区 `pointer-events` 失效问题；重塑高能多维进度条（本地 Scrub 防抖、`demuxer-cache-time` 缓冲条、SVG 弹幕热度波峰曲线、Emby 章节标记与 A-B 循环区间）；顶栏新增实时时钟、硬解状态徽章与窗口置顶 Pin；与 macOS 全屏浮层 `overlayMode` 及片头片尾标记面板全面兼容。
-   - [`MiniActionHud.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/MiniActionHud.tsx)：屏幕轻量反馈胶囊（音量含 >100% 软件增益变色、连按快进累加、长按 `→` 临时 2.5x 倍速胶囊、无损 PNG 截图带「打开目录」按钮），按键调节不再强行拉起整套上下大工具栏。
-   - [`PlayerContextMenu.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/PlayerContextMenu.tsx) & [`ShortcutsModal.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/ShortcutsModal.tsx)：原生感暗色毛玻璃右键菜单、桌面滚轮/Shift+滚轮手势与 `?` 键快捷键指南。
+   - [`PlayerOsd.tsx`](src/components/player/PlayerOsd.tsx)：修复无边框顶栏拖拽区 `pointer-events` 失效问题；重塑高能多维进度条（本地 Scrub 防抖、`demuxer-cache-time` 缓冲条、SVG 弹幕热度波峰曲线、Emby 章节标记与 A-B 循环区间）；顶栏新增实时时钟、硬解状态徽章与窗口置顶 Pin；与 macOS 全屏浮层 `overlayMode` 及片头片尾标记面板全面兼容。
+   - [`MiniActionHud.tsx`](src/components/player/MiniActionHud.tsx)：屏幕轻量反馈胶囊（音量含 >100% 软件增益变色、连按快进累加、长按 `→` 临时 2.5x 倍速胶囊、无损 PNG 截图带「打开目录」按钮），按键调节不再强行拉起整套上下大工具栏。
+   - [`PlayerContextMenu.tsx`](src/components/player/PlayerContextMenu.tsx) & [`ShortcutsModal.tsx`](src/components/player/ShortcutsModal.tsx)：原生感暗色毛玻璃右键菜单、桌面滚轮/Shift+滚轮手势与 `?` 键快捷键指南。
 2. **追番闭环与多版本源切换**：
-   - [`EpisodeDrawer.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/EpisodeDrawer.tsx) & [`UpNextOverlay.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/UpNextOverlay.tsx)：支持季/集抽屉选集、原地无缝切集（不销毁底层 `mpv` 单例）、Emby 多版本片源原画直连切换、自动连播倒计时以及 Emby `Chapters`（`IntroStart`/`IntroEnd`/OP 启发式）与手动标记相结合的跳过片头体验。
+   - [`EpisodeDrawer.tsx`](src/components/player/EpisodeDrawer.tsx) & [`UpNextOverlay.tsx`](src/components/player/UpNextOverlay.tsx)：支持季/集抽屉选集、原地无缝切集（不销毁底层 `mpv` 单例）、Emby 多版本片源原画直连切换、自动连播倒计时以及 Emby `Chapters`（`IntroStart`/`IntroEnd`/OP 启发式）与手动标记相结合的跳过片头体验。
 
 ### 23.2 libmpv 硬解深度能力与真实遥测
-- [`VideoProPanel.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/VideoProPanel.tsx)：集中承载硬解策略 (`auto-safe`/`auto`/`auto-copy`/`no`)、画面比例/填充、宽银幕贴底（从弹幕抽屉迁移并保留每剧记忆）、HDR 色调映射 (`tone-mapping`)、动画去色带 (`deband`)、亮度/对比度/饱和度/伽马调校、双语次字幕 (`secondary-sid`)、拖放本地外挂字幕 (`onDragDropEvent`)、软件音量 200% 增益、夜间人声动态均衡 (`dynaudnorm`)、音频/字幕延迟与无损截图 (`get_screenshot_dir`)。
-- [`PlaybackInfoModal.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/PlaybackInfoModal.tsx)：修复 `audio-<Index>` 匹配 Emby 音轨元数据失效的问题，并实时呈现 `hwdec-current`、实时 FPS、丢帧数、缓冲量与流代理路由详情。
+- [`VideoProPanel.tsx`](src/components/player/VideoProPanel.tsx)：集中承载硬解策略 (`auto-safe`/`auto`/`auto-copy`/`no`)、画面比例/填充、宽银幕贴底（从弹幕抽屉迁移并保留每剧记忆）、HDR 色调映射 (`tone-mapping`)、动画去色带 (`deband`)、亮度/对比度/饱和度/伽马调校、双语次字幕 (`secondary-sid`)、拖放本地外挂字幕 (`onDragDropEvent`)、软件音量 200% 增益、夜间人声动态均衡 (`dynaudnorm`)、音频/字幕延迟与无损截图 (`get_screenshot_dir`)。
+- [`PlaybackInfoModal.tsx`](src/components/player/PlaybackInfoModal.tsx)：修复 `audio-<Index>` 匹配 Emby 音轨元数据失效的问题，并实时呈现 `hwdec-current`、实时 FPS、丢帧数、缓冲量与流代理路由详情。
 
 ### 23.3 零闪烁智能弹幕与透明代理热切
-- **零闪烁渲染与防刷屏**：[`PlayerPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/PlayerPage.tsx) 拆分 `formattedComments` 精确 `useMemo` 依赖，根治调整透明度/速度/行数/区域时 Canvas 重建闪烁的问题；[`danmuClient.ts`](file:///d:/wade/code/emby-tauri-player/src/api/danmuClient.ts) 实现 3 秒窗口重复弹幕智能合并防刷屏 (`×N`) 与高能热力密度曲线 `computeDanmakuHeatmap`；[`DanmakuDrawer.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/DanmakuDrawer.tsx) 支持同剧延续绑定 (`seriesDanmakuBindings`)、整剧偏移应用、按时长差一键对齐与「弹幕列表」检索跳转。
-- **代理路由透明化与热切换**：[`NetworkProxyPopover.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/NetworkProxyPopover.tsx) 结合 `resolveMpvProxyDetailed` 展示 30 秒实时网速折线、缓冲指标、系统/手动/LAN/直连路由及 `SOCKS5` 回退直连说明，支持「跟随配置 / 强制直连 / 强制走代理」以及修改代理弹窗保存后立即保留当前进度秒数原地热重载媒体流。
+- **零闪烁渲染与防刷屏**：[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 拆分 `formattedComments` 精确 `useMemo` 依赖，根治调整透明度/速度/行数/区域时 Canvas 重建闪烁的问题；[`danmuClient.ts`](src/api/danmuClient.ts) 实现 3 秒窗口重复弹幕智能合并防刷屏 (`×N`) 与高能热力密度曲线 `computeDanmakuHeatmap`；[`DanmakuDrawer.tsx`](src/components/player/DanmakuDrawer.tsx) 支持同剧延续绑定 (`seriesDanmakuBindings`)、整剧偏移应用、按时长差一键对齐与「弹幕列表」检索跳转。
+- **代理路由透明化与热切换**：[`NetworkProxyPopover.tsx`](src/components/player/NetworkProxyPopover.tsx) 结合 `resolveMpvProxyDetailed` 展示 30 秒实时网速折线、缓冲指标、系统/手动/LAN/直连路由及 `SOCKS5` 回退直连说明，支持「跟随配置 / 强制直连 / 强制走代理」以及修改代理弹窗保存后立即保留当前进度秒数原地热重载媒体流。
 
 ---
 
 ## 24. 播放器六大架构治理与跨平台协议对齐 (2026-11-20)
 
-1. **修复 CI 打包下 `danmaku` 回退旧版 `dist/` 的隐藏故障**：[`vite.config.ts`](file:///d:/wade/code/emby-tauri-player/vite.config.ts) 对无 `../Danmaku` 同级目录的环境自动回退解析 `node_modules/danmaku/src/index.js` 并排除 pre-bundle，确保 Release 安装包完整具备弹幕区域、透明度、最大行数与底部字幕避让能力。
-2. **消除播放期间高频重渲染与同步阻塞**：[`PlayerPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/PlayerPage.tsx) 对 Zustand `updateTime` 施加 250ms 节流（`MpvDanmakuBridge`、Seek 与片尾检查保持 0 延迟），全面切换原子化 Store 选择器与重型抽屉按需挂载；[`DanmakuDrawer.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/DanmakuDrawer.tsx) 增加 `React.memo` 与 5 秒时间分桶索引；[`usePlayerStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/usePlayerStore.ts) 引入 `saveStorageDebounced`（200ms 合并 + `beforeunload` 刷盘）并在 `setPlaybackContext` 中使用 `get().playerPreferences` 防失步。
-3. **起播服务统一与领域 Hooks 拆分**：新增 [`playbackSessionService.ts`](file:///d:/wade/code/emby-tauri-player/src/player/playbackSessionService.ts) 消除 [`DetailPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/DetailPage.tsx) 与 `PlayerPage.tsx` 4 处重复装配逻辑；拆分出 `src/player/hooks/` 四个高内聚 Hook：[`useEmbyPlaybackReporter.ts`](file:///d:/wade/code/emby-tauri-player/src/player/hooks/useEmbyPlaybackReporter.ts)、[`useSkipSegmentsController.ts`](file:///d:/wade/code/emby-tauri-player/src/player/hooks/useSkipSegmentsController.ts)、[`useDanmakuSession.ts`](file:///d:/wade/code/emby-tauri-player/src/player/hooks/useDanmakuSession.ts)（含 `danmakuReqIdRef` 竞态锁）与 [`useMacOsdOverlaySync.ts`](file:///d:/wade/code/emby-tauri-player/src/player/hooks/useMacOsdOverlaySync.ts)，`switchToEpisode` 同步加入 `episodeSwitchReqIdRef` 竞态锁。
-4. **macOS 全屏浮层对齐与 Rust 零编译警告**：扩充 [`osdOverlaySync.ts`](file:///d:/wade/code/emby-tauri-player/src/player/osdOverlaySync.ts) 与 [`OsdOverlayPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/OsdOverlayPage.tsx)，补齐遥测、代理路由、章节、热力图、A-B 循环、200% 音量上限、滚轮手势与完整快捷键；[`lib.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/lib.rs) 与 [`osd_overlay.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/osd_overlay.rs) 条件编译清零非 macOS 下 2 条 `cargo check` 警告。
+1. **修复 CI 打包下 `danmaku` 回退旧版 `dist/` 的隐藏故障**：[`vite.config.ts`](vite.config.ts) 对无 `../Danmaku` 同级目录的环境自动回退解析 `node_modules/danmaku/src/index.js` 并排除 pre-bundle，确保 Release 安装包完整具备弹幕区域、透明度、最大行数与底部字幕避让能力。
+2. **消除播放期间高频重渲染与同步阻塞**：[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 对 Zustand `updateTime` 施加 250ms 节流（`MpvDanmakuBridge`、Seek 与片尾检查保持 0 延迟），全面切换原子化 Store 选择器与重型抽屉按需挂载；[`DanmakuDrawer.tsx`](src/components/player/DanmakuDrawer.tsx) 增加 `React.memo` 与 5 秒时间分桶索引；[`usePlayerStore.ts`](src/stores/usePlayerStore.ts) 引入 `saveStorageDebounced`（200ms 合并 + `beforeunload` 刷盘）并在 `setPlaybackContext` 中使用 `get().playerPreferences` 防失步。
+3. **起播服务统一与领域 Hooks 拆分**：新增 [`playbackSessionService.ts`](src/player/playbackSessionService.ts) 消除 [`DetailPage.tsx`](src/pages/DetailPage.tsx) 与 `PlayerPage.tsx` 4 处重复装配逻辑；拆分出 `src/player/hooks/` 四个高内聚 Hook：[`useEmbyPlaybackReporter.ts`](src/player/hooks/useEmbyPlaybackReporter.ts)、[`useSkipSegmentsController.ts`](src/player/hooks/useSkipSegmentsController.ts)、[`useDanmakuSession.ts`](src/player/hooks/useDanmakuSession.ts)（含 `danmakuReqIdRef` 竞态锁）与 [`useMacOsdOverlaySync.ts`](src/player/hooks/useMacOsdOverlaySync.ts)，`switchToEpisode` 同步加入 `episodeSwitchReqIdRef` 竞态锁。
+4. **macOS 全屏浮层对齐与 Rust 零编译警告**：扩充 [`osdOverlaySync.ts`](src/player/osdOverlaySync.ts) 与 [`OsdOverlayPage.tsx`](src/pages/OsdOverlayPage.tsx)，补齐遥测、代理路由、章节、热力图、A-B 循环、200% 音量上限、滚轮手势与完整快捷键；[`lib.rs`](src-tauri/src/lib.rs) 与 [`osd_overlay.rs`](src-tauri/src/osd_overlay.rs) 条件编译清零非 macOS 下 2 条 `cargo check` 警告。
 
 ## 25. macOS 窗口/全屏体验完全统一与分集卡片可读性重构 (2026-11-20)
 
 1. **解决 macOS 窗口与原生全屏悬浮 OSD 及弹幕交互不一致**：
-   - 统一弹幕交互语义：[`PlayerPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/PlayerPage.tsx) 中 `PlayerOsd` 与 `PlayerContextMenu` 的 `onToggleDanmaku` 统一绑定 `handleToggleDanmakuWithHud`（带 `MiniActionHud` 状态提示），移除全屏下仅切开关不开抽屉的割裂；[`PlayerOsd.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/PlayerOsd.tsx) 移除 `!overlayMode` 对顶部弹幕计数胶囊、底部「弹幕」抽屉、多版本片源、`VideoProPanel`、`EpisodeDrawer`、`PlaybackInfoModal` 与退出全屏还原按钮的功能裁剪，仅保留拖拽区与非全屏窗口按钮差异（`Pin` 在全屏下隐藏，[`PlayerContextMenu.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/PlayerContextMenu.tsx) 同样通过可选 `onTogglePin` 在全屏态隐藏置顶）。
-   - 双 WebView 状态双向防环同步与零延迟推送：[`usePlayerStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/usePlayerStore.ts) 新增 `applyRemoteStoreSnapshot(patch, shouldPersist)`，[`useDanmuStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/useDanmuStore.ts) 新增 `syncServersFromRemote(servers, activeServerId, shouldPersist)`；[`osdOverlaySync.ts`](file:///d:/wade/code/emby-tauri-player/src/player/osdOverlaySync.ts) 与 [`useMacOsdOverlaySync.ts`](file:///d:/wade/code/emby-tauri-player/src/player/hooks/useMacOsdOverlaySync.ts) 新增 `OSD_OVERLAY_RAW_COMMENTS_EVENT` 原始弹幕事件通道、`instantSyncKey` 零延迟触发与 19 项完整 `OsdCommand`，并配合 `storeRevisionRef` + `applyingOverlayPatchRef` / `applyingRemoteStoreRef` 防环回写锁。
-   - 全屏浮层完整性补齐：[`OsdOverlayPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/OsdOverlayPage.tsx) 全量挂载 `DanmakuDrawer`、`VideoProPanel`、`EpisodeDrawer`、`NetworkProxyPopover`、`PlaybackInfoModal`、`ShortcutsModal`、`NetworkProxyModal` 全部 7 个抽屉/弹窗与 `UpNextOverlay`、`centerIcon`、`MiniActionHud`、完整 Toast/Alert、`isAnyPanelOpen` 滚轮/自动隐藏守卫、240ms 单击防抖与 `?`/`I`/`N`/`P`/`Escape` 分层快捷键，彻底实现窗口与全屏体验 100% 对等。
+   - 统一弹幕交互语义：[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 中 `PlayerOsd` 与 `PlayerContextMenu` 的 `onToggleDanmaku` 统一绑定 `handleToggleDanmakuWithHud`（带 `MiniActionHud` 状态提示），移除全屏下仅切开关不开抽屉的割裂；[`PlayerOsd.tsx`](src/components/player/PlayerOsd.tsx) 移除 `!overlayMode` 对顶部弹幕计数胶囊、底部「弹幕」抽屉、多版本片源、`VideoProPanel`、`EpisodeDrawer`、`PlaybackInfoModal` 与退出全屏还原按钮的功能裁剪，仅保留拖拽区与非全屏窗口按钮差异（`Pin` 在全屏下隐藏，[`PlayerContextMenu.tsx`](src/components/player/PlayerContextMenu.tsx) 同样通过可选 `onTogglePin` 在全屏态隐藏置顶）。
+   - 双 WebView 状态双向防环同步与零延迟推送：[`usePlayerStore.ts`](src/stores/usePlayerStore.ts) 新增 `applyRemoteStoreSnapshot(patch, shouldPersist)`，[`useDanmuStore.ts`](src/stores/useDanmuStore.ts) 新增 `syncServersFromRemote(servers, activeServerId, shouldPersist)`；[`osdOverlaySync.ts`](src/player/osdOverlaySync.ts) 与 [`useMacOsdOverlaySync.ts`](src/player/hooks/useMacOsdOverlaySync.ts) 新增 `OSD_OVERLAY_RAW_COMMENTS_EVENT` 原始弹幕事件通道、`instantSyncKey` 零延迟触发与 19 项完整 `OsdCommand`，并配合 `storeRevisionRef` + `applyingOverlayPatchRef` / `applyingRemoteStoreRef` 防环回写锁。
+   - 全屏浮层完整性补齐：[`OsdOverlayPage.tsx`](src/pages/OsdOverlayPage.tsx) 全量挂载 `DanmakuDrawer`、`VideoProPanel`、`EpisodeDrawer`、`NetworkProxyPopover`、`PlaybackInfoModal`、`ShortcutsModal`、`NetworkProxyModal` 全部 7 个抽屉/弹窗与 `UpNextOverlay`、`centerIcon`、`MiniActionHud`、完整 Toast/Alert、`isAnyPanelOpen` 滚轮/自动隐藏守卫、240ms 单击防抖与 `?`/`I`/`N`/`P`/`Escape` 分层快捷键，彻底实现窗口与全屏体验 100% 对等。
 2. **彻底修复详情页视频介绍与分集简介不可读问题**：
-   - [`EpisodeGrid.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/media/EpisodeGrid.tsx)：将窄行横向分集卡片重构为「上方 16:9 宽屏封面 + 下方全宽标题与最多 3 行高对比度简介（`text-xs text-slate-300/95`）」的影院级竖向卡片布局（`grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5`），解决 4 列模式下标题与简介被挤压至仅剩数十像素截断成 `E188 · 慕` 的问题。
-   - [`DetailPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/DetailPage.tsx) 与 [`EpisodeDrawer.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/EpisodeDrawer.tsx)：主简介提升至 `text-slate-200/95 leading-7` 并对超过 120 字的内容提供「展开全部 / 收起简介」切换；播放器右侧分集抽屉同步展示单行 `ep.Overview` 剧情预览及完整 `title` 悬浮提示。
+   - [`EpisodeGrid.tsx`](src/components/media/EpisodeGrid.tsx)：将窄行横向分集卡片重构为「上方 16:9 宽屏封面 + 下方全宽标题与最多 3 行高对比度简介（`text-xs text-slate-300/95`）」的影院级竖向卡片布局（`grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5`），解决 4 列模式下标题与简介被挤压至仅剩数十像素截断成 `E188 · 慕` 的问题。
+   - [`DetailPage.tsx`](src/pages/DetailPage.tsx) 与 [`EpisodeDrawer.tsx`](src/components/player/EpisodeDrawer.tsx)：主简介提升至 `text-slate-200/95 leading-7` 并对超过 120 字的内容提供「展开全部 / 收起简介」切换；播放器右侧分集抽屉同步展示单行 `ep.Overview` 剧情预览及完整 `title` 悬浮提示。
 
 ## 26. 视频详情与分集体积大小展示 (2026-11-20)
 
-- [`embyClient.ts`](file:///d:/wade/code/emby-tauri-player/src/api/embyClient.ts)：为 `EmbyItem` 增补可选兜底字段 `Size?: number`，新增导出公共工具函数 `formatFileSize(bytes?: number)` 与 `getItemFileSize(item?: EmbyItem | null)`，统一兼容 `TB/GB/MB/KB` 格式化及多 `MediaSources` 回退读取，同时严格屏蔽 `.strm` 或未扫描条目（`Size <= 0` / 非有限值）的空占位输出。
-- [`DetailPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/DetailPage.tsx)：在详情页头部规格标签栏新增 `HardDrive` 体积徽标——电影/单集直接显示体积（多版本时显示「主体积 · N 版本」并在 `title` 悬浮列出各版本详情）；剧集自动统计当前季有效分集总体积（多季显示 `本季 ...`，单季显示 `共 ...`）与均集体积悬浮提示，同时在切回非剧集条目时重置残留季/集状态。
-- [`EpisodeGrid.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/media/EpisodeGrid.tsx) & [`EpisodeDrawer.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/EpisodeDrawer.tsx)：分集卡片剧照右下角合并展示 `时长 · 单集体积`，播放器分集抽屉移除本地重复的 `formatSize` 改用公共 `formatFileSize` 并在单集标题栏旁补充显示单集体积。
+- [`embyClient.ts`](src/api/embyClient.ts)：为 `EmbyItem` 增补可选兜底字段 `Size?: number`，新增导出公共工具函数 `formatFileSize(bytes?: number)` 与 `getItemFileSize(item?: EmbyItem | null)`，统一兼容 `TB/GB/MB/KB` 格式化及多 `MediaSources` 回退读取，同时严格屏蔽 `.strm` 或未扫描条目（`Size <= 0` / 非有限值）的空占位输出。
+- [`DetailPage.tsx`](src/pages/DetailPage.tsx)：在详情页头部规格标签栏新增 `HardDrive` 体积徽标——电影/单集直接显示体积（多版本时显示「主体积 · N 版本」并在 `title` 悬浮列出各版本详情）；剧集自动统计当前季有效分集总体积（多季显示 `本季 ...`，单季显示 `共 ...`）与均集体积悬浮提示，同时在切回非剧集条目时重置残留季/集状态。
+- [`EpisodeGrid.tsx`](src/components/media/EpisodeGrid.tsx) & [`EpisodeDrawer.tsx`](src/components/player/EpisodeDrawer.tsx)：分集卡片剧照右下角合并展示 `时长 · 单集体积`，播放器分集抽屉移除本地重复的 `formatSize` 改用公共 `formatFileSize` 并在单集标题栏旁补充显示单集体积。
 
 ## 27. 弹幕分集结构化解析、前缀去重与选集布局重构 (2026-11-20)
 
-- [`danmuClient.ts`](file:///d:/wade/code/emby-tauri-player/src/api/danmuClient.ts)：抽出 `DanmuEpisode` 接口，新增导出 `parseDanmuEpisodeInfo(ep, index)` 结构化解析分集标题——自动剥离 `【bilibili1】`/`[qq]` 等平台来源前缀（保护 `SP`/`OVA`/`PV`/`OP`/`ED` 等标记不被误剥），并按 7 级规则精准提取 `episodeNumber`、`shortLabel`、`badgeLabel` 与 `subTitle`。
-- [`useDanmakuSession.ts`](file:///d:/wade/code/emby-tauri-player/src/player/hooks/useDanmakuSession.ts) & [`usePlayerStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/usePlayerStore.ts)：同剧延续匹配弃用会误中 `bilibili1` 末尾 `1` 的朴素正则 `/(\d+)/`，改用 `parseDanmuEpisodeInfo` 匹配规范集数；`SeriesDanmakuBinding['episodes']` 同步对齐可选 `episodeNumber` 字段。
-- [`DanmakuDrawer.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/DanmakuDrawer.tsx)、[`PlayerPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/PlayerPage.tsx) & [`OsdOverlayPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/OsdOverlayPage.tsx)：传递当前 `episodeNumber` 并支持从标题兜底推导 `effectiveEpisodeNumber`，选定番剧加载分集后自动优先按当前集号匹配、切换对应分页并在双 `rAF` 后调用列表/分页条容器 `scrollTo` 平滑居中定位；同时拆分 `bindingEpisodeId` 与 `loadingEpisodes` + `animeLoadReqIdRef` 竞态锁，点击分集绑定不再卸载列表或丢失滚动位置；抽屉拓宽并区分「自适应高密度集号网格 / 完整副标题列表」模式，搜番结果标题同步放开至 2 行完整展示。
+- [`danmuClient.ts`](src/api/danmuClient.ts)：抽出 `DanmuEpisode` 接口，新增导出 `parseDanmuEpisodeInfo(ep, index)` 结构化解析分集标题——自动剥离 `【bilibili1】`/`[qq]` 等平台来源前缀（保护 `SP`/`OVA`/`PV`/`OP`/`ED` 等标记不被误剥），并按 7 级规则精准提取 `episodeNumber`、`shortLabel`、`badgeLabel` 与 `subTitle`。
+- [`useDanmakuSession.ts`](src/player/hooks/useDanmakuSession.ts) & [`usePlayerStore.ts`](src/stores/usePlayerStore.ts)：同剧延续匹配弃用会误中 `bilibili1` 末尾 `1` 的朴素正则 `/(\d+)/`，改用 `parseDanmuEpisodeInfo` 匹配规范集数；`SeriesDanmakuBinding['episodes']` 同步对齐可选 `episodeNumber` 字段。
+- [`DanmakuDrawer.tsx`](src/components/player/DanmakuDrawer.tsx)、[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) & [`OsdOverlayPage.tsx`](src/pages/OsdOverlayPage.tsx)：传递当前 `episodeNumber` 并支持从标题兜底推导 `effectiveEpisodeNumber`，选定番剧加载分集后自动优先按当前集号匹配、切换对应分页并在双 `rAF` 后调用列表/分页条容器 `scrollTo` 平滑居中定位；同时拆分 `bindingEpisodeId` 与 `loadingEpisodes` + `animeLoadReqIdRef` 竞态锁，点击分集绑定不再卸载列表或丢失滚动位置；抽屉拓宽并区分「自适应高密度集号网格 / 完整副标题列表」模式，搜番结果标题同步放开至 2 行完整展示。
 
 ## 28. 继续观看独立跨服列表页与「仅首页切换 Emby 服务器」约束 (2026-11-20)
 
 > **⚠️ 历史记录提示（切服限制已解除）**：「仅允许在首页切换服务器」的旧约束已废除；现行版本支持全站任意路由切服/切线，并统一经 `setCurrentServer` / `switchServerLine` 清理媒体库缓存与 SWR 页面缓存（详见 [`AGENTS.md`](AGENTS.md) §二.1）。
 
-- **跨服播放记录聚合接口（[`embyClient.ts`](file:///d:/wade/code/emby-tauri-player/src/api/embyClient.ts)）**：为 `getResumeItems` / `getRecentlyPlayedItems` 增加可选 `throwOnError` 参数以区分网络离线与空列表，并新增导出 `getFederatedPlaybackHistory` 并发汇总多台 Emby 服务器的续播断点与最近播放历史（过滤非视频、按单服折叠同剧集多集、注入 `ServerId`/`ServerName`/`ServerUrl` 并按活跃度排序）。
-- **独立「继续观看与最近播放」页面（[`ContinueWatchingPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/ContinueWatchingPage.tsx)、[`App.tsx`](file:///d:/wade/code/emby-tauri-player/src/App.tsx)、[`Sidebar.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/layout/Sidebar.tsx)）**：新增 `/continue-watching` 路由及侧边栏入口，以单列横向卡片列表形式展示各服务器播放进度、剩余时间、体积与详情，支持按服务器、进行中/已看完与关键词过滤，支持跨服点击直连起播或跳转详情。
-- **仅允许在首页切换服务器与切服重拉闭环（[`TitleBar.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/layout/TitleBar.tsx)、[`ServerSwitcherDropdown.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/layout/ServerSwitcherDropdown.tsx)、[`SettingsPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/SettingsPage.tsx)、[`EmbyServerModal.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/settings/EmbyServerModal.tsx)、[`LoginPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/LoginPage.tsx)、[`useAuthStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/useAuthStore.ts)、[`useMediaStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/useMediaStore.ts)、[`HomePage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/HomePage.tsx)）**：非首页隐藏顶栏切服下拉与弹窗切换入口、移除设置页切服按钮；修复 `setCurrentServer` 原地变异，通过 `clearMediaCache` 自增 `cacheVersion` + `HomePage` `loadReqIdRef` 竞态锁，实现切服后清除旧缓存、置顶首页并全量刷新新服媒体库。
+- **跨服播放记录聚合接口（[`embyClient.ts`](src/api/embyClient.ts)）**：为 `getResumeItems` / `getRecentlyPlayedItems` 增加可选 `throwOnError` 参数以区分网络离线与空列表，并新增导出 `getFederatedPlaybackHistory` 并发汇总多台 Emby 服务器的续播断点与最近播放历史（过滤非视频、按单服折叠同剧集多集、注入 `ServerId`/`ServerName`/`ServerUrl` 并按活跃度排序）。
+- **独立「继续观看与最近播放」页面（[`ContinueWatchingPage.tsx`](src/pages/ContinueWatchingPage.tsx)、[`App.tsx`](src/App.tsx)、[`Sidebar.tsx`](src/components/layout/Sidebar.tsx)）**：新增 `/continue-watching` 路由及侧边栏入口，以单列横向卡片列表形式展示各服务器播放进度、剩余时间、体积与详情，支持按服务器、进行中/已看完与关键词过滤，支持跨服点击直连起播或跳转详情。
+- **仅允许在首页切换服务器与切服重拉闭环（[`TitleBar.tsx`](src/components/layout/TitleBar.tsx)、[`ServerSwitcherDropdown.tsx`](src/components/layout/ServerSwitcherDropdown.tsx)、[`SettingsPage.tsx`](src/pages/SettingsPage.tsx)、[`EmbyServerModal.tsx`](src/components/settings/EmbyServerModal.tsx)、[`LoginPage.tsx`](src/pages/LoginPage.tsx)、[`useAuthStore.ts`](src/stores/useAuthStore.ts)、[`useMediaStore.ts`](src/stores/useMediaStore.ts)、[`HomePage.tsx`](src/pages/HomePage.tsx)）**：非首页隐藏顶栏切服下拉与弹窗切换入口、移除设置页切服按钮；修复 `setCurrentServer` 原地变异，通过 `clearMediaCache` 自增 `cacheVersion` + `HomePage` `loadReqIdRef` 竞态锁，实现切服后清除旧缓存、置顶首页并全量刷新新服媒体库。
 
 ## 29. WebDAV 协议自动升级 HTTPS、自签名证书兼容与自动建目录修复 (2026-11-20)
 
 - **根因诊断**：`http://192.168.1.100:5006/nocta/nocta-sync.json` 返回 `400 Bad Request` 系纯 HTTP 请求误连 HTTPS WebDAV 端口（服务端返回 `Client sent an HTTP request to an HTTPS server.`），同时目标 HTTPS 使用局域网自签名证书（`SEC_E_UNTRUSTED_ROOT`），且原 `tauri-plugin-http` 未开启 `dangerous-settings` 与 `unsafe-headers`。
-- **Rust HTTP 插件特性启用（[`src-tauri/Cargo.toml`](file:///d:/wade/code/emby-tauri-player/src-tauri/Cargo.toml)）**：开启 `dangerous-settings` 与 `unsafe-headers`。
-- **HTTP 客户端自签名 TLS 与代理旁路回退（[`http.ts`](file:///d:/wade/code/emby-tauri-player/src/api/http.ts)）**：统一注入 `danger: { acceptInvalidCerts: true, acceptInvalidHostnames: true }`；显式 `direct` 模式及代理异常兜底时使用 `noProxy: '*'` 彻底绕过代理与系统代理。
-- **WebDAV 协议自动升级与自动建目录（[`webdav.ts`](file:///d:/wade/code/emby-tauri-player/src/api/sync/webdav.ts)、[`useSyncStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/useSyncStore.ts)）**：在 Tauri 环境置空 `Origin: ''` 剥离 `tauri://localhost`；`http://` 遇到 `400` / 协议层错误自动升级为 `https://` 重试并通过 `onUrlUpgraded` 回写表单配置；`PUT` 遇 `404`/`409` 自动发送 `MKCOL` 创建父级目录并重试；同步提取服务端响应正文片段以提供明确错误诊断。
+- **Rust HTTP 插件特性启用（[`src-tauri/Cargo.toml`](src-tauri/Cargo.toml)）**：开启 `dangerous-settings` 与 `unsafe-headers`。
+- **HTTP 客户端自签名 TLS 与代理旁路回退（[`http.ts`](src/api/http.ts)）**：统一注入 `danger: { acceptInvalidCerts: true, acceptInvalidHostnames: true }`；显式 `direct` 模式及代理异常兜底时使用 `noProxy: '*'` 彻底绕过代理与系统代理。
+- **WebDAV 协议自动升级与自动建目录（[`webdav.ts`](src/api/sync/webdav.ts)、[`useSyncStore.ts`](src/stores/useSyncStore.ts)）**：在 Tauri 环境置空 `Origin: ''` 剥离 `tauri://localhost`；`http://` 遇到 `400` / 协议层错误自动升级为 `https://` 重试并通过 `onUrlUpgraded` 回写表单配置；`PUT` 遇 `404`/`409` 自动发送 `MKCOL` 创建父级目录并重试；同步提取服务端响应正文片段以提供明确错误诊断。
 
 ## 30. GitHub Actions 多端发版构建多层缓存与耗时优化 (2026-11-21)
 
-- **解决 Tag 作用域 0% 缓存命中瓶颈**：改造 [`.github/workflows/release.yml`](file:///d:/wade/code/emby-tauri-player/.github/workflows/release.yml) 为三阶段流水线（`build-frontend` → `release-tauri` → `finalize-release`），`workflow_dispatch` 留空 `tag_name` 时自动读取 `package.json` 版本在 `main` 上下文生成 Tag 与 Release 并读写全套缓存；兼容 `push: tags` 时只读继承 `main` 缓存（`save-if: github.ref == 'refs/heads/main'`）。
-- **前端单次编译与预编译 CLI**：新增 [`src-tauri/tauri.ci.conf.json`](file:///d:/wade/code/emby-tauri-player/src-tauri/tauri.ci.conf.json)（`beforeBuildCommand: ""`），由 `build-frontend` 在 `ubuntu-latest` 单次产出 `dist/`，4 端矩阵下载复用并拉取缓存官方预编译 `cargo-tauri`（`tauriScript: 'cargo tauri'`），省去 4 端 Node/pnpm 安装与重复编译。
-- **整包缓存 `src-tauri/lib/` 与冷构建加速**：4 端缓存完成 `dylibbundler` + `codesign` 后的 `src-tauri/lib/`（`mpv-bundle-v1`），macOS 命中后跳过 Homebrew 与重签名；[`scripts/setup-mpv.mjs`](file:///d:/wade/code/emby-tauri-player/scripts/setup-mpv.mjs) 优先调用原生 `7z`/`unzip`/`tar` 解压（动态回退 `7z-wasm`）并支持 `--wrapper-only`；Ubuntu 在 `release.yml` 与 [`.github/workflows/ci.yml`](file:///d:/wade/code/emby-tauri-player/.github/workflows/ci.yml) 共用 `awalsh128/cache-apt-pkgs-action` 缓存系统包。
-- **打包压缩与 Cargo 精简**：[`src-tauri/tauri.conf.json`](file:///d:/wade/code/emby-tauri-player/src-tauri/tauri.conf.json) 为 Windows NSIS 启用 `compression: "zlib"` 替代单线程 `lzma` 压缩 101MB `libmpv-2.dll`；[`src-tauri/Cargo.toml`](file:///d:/wade/code/emby-tauri-player/src-tauri/Cargo.toml) 精简为 `crate-type = ["rlib"]` 移除桌面端无用的 `staticlib`/`cdylib` 链接开销。
+- **解决 Tag 作用域 0% 缓存命中瓶颈**：改造 [`.github/workflows/release.yml`](.github/workflows/release.yml) 为三阶段流水线（`build-frontend` → `release-tauri` → `finalize-release`），`workflow_dispatch` 留空 `tag_name` 时自动读取 `package.json` 版本在 `main` 上下文生成 Tag 与 Release 并读写全套缓存；兼容 `push: tags` 时只读继承 `main` 缓存（`save-if: github.ref == 'refs/heads/main'`）。
+- **前端单次编译与预编译 CLI**：新增 [`src-tauri/tauri.ci.conf.json`](src-tauri/tauri.ci.conf.json)（`beforeBuildCommand: ""`），由 `build-frontend` 在 `ubuntu-latest` 单次产出 `dist/`，4 端矩阵下载复用并拉取缓存官方预编译 `cargo-tauri`（`tauriScript: 'cargo tauri'`），省去 4 端 Node/pnpm 安装与重复编译。
+- **整包缓存 `src-tauri/lib/` 与冷构建加速**：4 端缓存完成 `dylibbundler` + `codesign` 后的 `src-tauri/lib/`（`mpv-bundle-v1`），macOS 命中后跳过 Homebrew 与重签名；[`scripts/setup-mpv.mjs`](scripts/setup-mpv.mjs) 优先调用原生 `7z`/`unzip`/`tar` 解压（动态回退 `7z-wasm`）并支持 `--wrapper-only`；Ubuntu 在 `release.yml` 与 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 共用 `awalsh128/cache-apt-pkgs-action` 缓存系统包。
+- **打包压缩与 Cargo 精简**：[`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) 为 Windows NSIS 启用 `compression: "zlib"` 替代单线程 `lzma` 压缩 101MB `libmpv-2.dll`；[`src-tauri/Cargo.toml`](src-tauri/Cargo.toml) 精简为 `crate-type = ["rlib"]` 移除桌面端无用的 `staticlib`/`cdylib` 链接开销。
 
 ## 31. 内存时长缓冲与下一集纯内存智能预加载（跳过片头、可调触发与自动释内存）(2026-11-21)
 
 > **⚠️ 历史记录提示（模块路径已重构）**：单体 `src-tauri/src/preload.rs` 已在 Phase 2B 删除，拆分迁移至 [`src-tauri/src/stream/`](src-tauri/src/stream/) 模块群（同样适用于第 32、33 节中对 `preload.rs` 的引用，详见第 36 节及 [`AGENTS.md`](AGENTS.md) §二.2）。
 
 - **统一按时长缓冲（默认 5 分钟）与内存安全上限**：
-  - [`usePlayerStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/usePlayerStore.ts) & [`configBackupService.ts`](file:///d:/wade/code/emby-tauri-player/src/services/configBackupService.ts)：新增 `bufferDurationSeconds`（默认 `300s` = 5 分钟，`60~1800s`）、`preloadNextEnabled`（默认 `true`）、`preloadNextDurationSeconds`（默认 `300s` = 5 分钟，`60~1800s`）、`cacheMemoryCapMB`（默认 `1024 MB` = `1G`，设置档位含 `256M / 512M / 1G / 1.5G / 2G`）、`preloadTriggerMode`（`smart` / `buffer_ready` / `remaining_time` / `progress`）及对应 3 项可调阈值，纳入持久化、校验钳制及导出/导入/同步。
-  - [`types.ts`](file:///d:/wade/code/emby-tauri-player/src/player/types.ts) & [`MpvPlayerEngine.ts`](file:///d:/wade/code/emby-tauri-player/src/player/MpvPlayerEngine.ts)：新增 `setBufferConfig`，按当前媒体码率（缺失兜底 16 Mbps）结合 `bufferDurationSeconds` 与 `cacheMemoryCapMB` 动态下发 `demuxer-readahead-secs`、`demuxer-max-bytes` 与 `demuxer-max-back-bytes`，突破旧版 60s/400MB 截断并在调节后实时生效；支持透传 `upstreamUrl` 保持代理路线准确。
+  - [`usePlayerStore.ts`](src/stores/usePlayerStore.ts) & [`configBackupService.ts`](src/services/configBackupService.ts)：新增 `bufferDurationSeconds`（默认 `300s` = 5 分钟，`60~1800s`）、`preloadNextEnabled`（默认 `true`）、`preloadNextDurationSeconds`（默认 `300s` = 5 分钟，`60~1800s`）、`cacheMemoryCapMB`（默认 `1024 MB` = `1G`，设置档位含 `256M / 512M / 1G / 1.5G / 2G`）、`preloadTriggerMode`（`smart` / `buffer_ready` / `remaining_time` / `progress`）及对应 3 项可调阈值，纳入持久化、校验钳制及导出/导入/同步。
+  - [`types.ts`](src/player/types.ts) & [`MpvPlayerEngine.ts`](src/player/MpvPlayerEngine.ts)：新增 `setBufferConfig`，按当前媒体码率（缺失兜底 16 Mbps）结合 `bufferDurationSeconds` 与 `cacheMemoryCapMB` 动态下发 `demuxer-readahead-secs`、`demuxer-max-bytes` 与 `demuxer-max-back-bytes`，突破旧版 60s/400MB 截断并在调节后实时生效；支持透传 `upstreamUrl` 保持代理路线准确。
 - **Rust 纯内存 1 MiB 分块预加载与本机 HTTP/1.1 Range 代理**：
-  - [`src-tauri/Cargo.toml`](file:///d:/wade/code/emby-tauri-player/src-tauri/Cargo.toml) 复用 `Cargo.lock` 既有依赖 `tokio`、`reqwest (0.12 rustls-tls stream http2)`、`uuid`，新增 **[`src-tauri/src/preload.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/preload.rs)** 与 [`src-tauri/src/lib.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/lib.rs) 注册 6 个控制命令。
+  - [`src-tauri/Cargo.toml`](src-tauri/Cargo.toml) 复用 `Cargo.lock` 既有依赖 `tokio`、`reqwest (0.12 rustls-tls stream http2)`、`uuid`，新增 **[`src-tauri/src/preload.rs`](src-tauri/src/preload.rs)** 与 [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) 注册 6 个控制命令。
   - 纯内存 `ExtentStore` 按 `1 MiB` 块存储（零磁盘临时文件）；`plan_preload_ranges_by_duration` 感知跳过片头（优先缓存容器头 4 MiB + 索引尾 4 MiB + 片头后偏移减 12s VBR 余量的 5 分钟正片）；本机 `127.0.0.1:0` Range 服务支持内存命中微秒级返回（部分预载亦可瞬切）与未命中区间无缝回源。
 - **可调触发时机与切集后即停下载/自动释内存**：
-  - [`useNextEpisodePreloader.ts`](file:///d:/wade/code/emby-tauri-player/src/player/hooks/useNextEpisodePreloader.ts)、[`PlayerPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/PlayerPage.tsx)、[`osdOverlaySync.ts`](file:///d:/wade/code/emby-tauri-player/src/player/osdOverlaySync.ts) & [`OsdOverlayPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/OsdOverlayPage.tsx)：支持智能与单项触发、动态感知手动/章节片头变更并自动取消重拉；切集调用 `activate_preloaded_episode` 立即终止后台下载，稳定播放后通过 `release_active_preload_memory` 自动清空旧集内存块，同时保留上游透传防回拖断流。
+  - [`useNextEpisodePreloader.ts`](src/player/hooks/useNextEpisodePreloader.ts)、[`PlayerPage.tsx`](src/pages/PlayerPage.tsx)、[`osdOverlaySync.ts`](src/player/osdOverlaySync.ts) & [`OsdOverlayPage.tsx`](src/pages/OsdOverlayPage.tsx)：支持智能与单项触发、动态感知手动/章节片头变更并自动取消重拉；切集调用 `activate_preloaded_episode` 立即终止后台下载，稳定播放后通过 `release_active_preload_memory` 自动清空旧集内存块，同时保留上游透传防回拖断流。
 - **UI 设置页与播放器监控联调**：
-  - 新增共用工具 [`preloadUtils.ts`](file:///d:/wade/code/emby-tauri-player/src/player/preloadUtils.ts)，完善 [`SettingsPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/SettingsPage.tsx) 缓冲/预加载/256M~2G安全上限与触发时机设置卡、[`VideoProPanel.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/VideoProPanel.tsx) 快捷开关与实时预加载进度条、[`PlaybackInfoModal.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/PlaybackInfoModal.tsx) 前向缓冲目标与下一集预载状态展示及剪贴板导出。
+  - 新增共用工具 [`preloadUtils.ts`](src/player/preloadUtils.ts)，完善 [`SettingsPage.tsx`](src/pages/SettingsPage.tsx) 缓冲/预加载/256M~2G安全上限与触发时机设置卡、[`VideoProPanel.tsx`](src/components/player/VideoProPanel.tsx) 快捷开关与实时预加载进度条、[`PlaybackInfoModal.tsx`](src/components/player/PlaybackInfoModal.tsx) 前向缓冲目标与下一集预载状态展示及剪贴板导出。
 
 ## 32. 修复 `.strm` (`IsRemote`) 陈旧直链绕过 Emby 302/307 节点重写导致的 HTTP 530 / CF 1033 播放中断 (2026-11-22)
 
 - **根因**：对于 `.strm` (`IsRemote: true`) 条目，`PlaybackInfo` 返回的 `mediaSource.Path` 是入库时静态记录的 URL（如已下线 Cloudflare Tunnel 节点 `node.example.com` 返回 `HTTP 530 / error code: 1033`），而相对路径 `DirectStreamUrl`（`/videos/{id}/stream?...`）及标准 `/emby/Videos/{id}/stream.{ext}?static=true` 会经过 Emby 服务端 307 中间件动态重写至最新健康节点并重签。旧实现未拼接 `/` 开头的相对 `DirectStreamUrl`，且将 `mediaSource.Path` 置于标准流之前，导致直接访问已失效节点。
 - **修复**：
-  - [`embyClient.ts`](file:///d:/wade/code/emby-tauri-player/src/api/embyClient.ts)：抽离 `buildStandardEmbyStaticStreamUrl`，升级 `resolveEmbyDirectStreamCandidate` 完整兼容 `/` 开头相对路径并自动补齐 `static=true` 与 `api_key`；改造 `buildNativeDirectStreamUrl` 严格优先返回 `DirectStreamUrl` 其次标准 `/emby/Videos/{id}/stream`，不再绕过服务端直连 `.strm` 原始 `Path`；新增 `resolveEmbyFallbackStreamCandidates` 按优先级提供无转码备选直连列表。
-  - [`PlayerPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/PlayerPage.tsx)：当 `diagnose_stream_url` 发现主直连不可达时，单次自动探测备用直连链路并无缝切换重播，错误卡片操作按钮支持手动切换备用直连链路。
-  - [`preload.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/preload.rs)：抽离 `summarize_diagnostic_outcome` 并精准识别 Cloudflare `HTTP 530 (error code: 1033)` 与 `521~526` 源站异常提示，补充单元测试覆盖。
+  - [`embyClient.ts`](src/api/embyClient.ts)：抽离 `buildStandardEmbyStaticStreamUrl`，升级 `resolveEmbyDirectStreamCandidate` 完整兼容 `/` 开头相对路径并自动补齐 `static=true` 与 `api_key`；改造 `buildNativeDirectStreamUrl` 严格优先返回 `DirectStreamUrl` 其次标准 `/emby/Videos/{id}/stream`，不再绕过服务端直连 `.strm` 原始 `Path`；新增 `resolveEmbyFallbackStreamCandidates` 按优先级提供无转码备选直连列表。
+  - [`PlayerPage.tsx`](src/pages/PlayerPage.tsx)：当 `diagnose_stream_url` 发现主直连不可达时，单次自动探测备用直连链路并无缝切换重播，错误卡片操作按钮支持手动切换备用直连链路。
+  - [`preload.rs`](src-tauri/src/preload.rs)：抽离 `summarize_diagnostic_outcome` 并精准识别 Cloudflare `HTTP 530 (error code: 1033)` 与 `521~526` 源站异常提示，补充单元测试覆盖。
 
 ## 33. 全栈网络代理架构升级、SOCKS5 本地隧道桥接与 `nocta-img` 海报代理 (2026-11-23)
 
 - **统一旁路规则与前置直连优化**：
-  - [`proxy.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/proxy.rs) 扩展 `SystemProxyInfo` 采集 Windows `ProxyOverride`、macOS `scutil --proxy`（含 `SOCKS` 与 `ExceptionsList`）及 `NO_PROXY`，并提供 3 秒缓存 `detect_system_proxy_cached` 与 `should_bypass_proxy`。
-  - [`http.ts`](file:///d:/wade/code/emby-tauri-player/src/api/http.ts) 新增 `shouldBypassProxy` 与 `bypassLan` 选项，对内网/环回及系统旁路目标前置直连并置 `noProxy: '*'`；[`useAuthStore.ts`](file:///d:/wade/code/emby-tauri-player/src/stores/useAuthStore.ts) 在 `testProxyConnection` 中显式设置 `bypassLan: false`。
+  - [`proxy.rs`](src-tauri/src/proxy.rs) 扩展 `SystemProxyInfo` 采集 Windows `ProxyOverride`、macOS `scutil --proxy`（含 `SOCKS` 与 `ExceptionsList`）及 `NO_PROXY`，并提供 3 秒缓存 `detect_system_proxy_cached` 与 `should_bypass_proxy`。
+  - [`http.ts`](src/api/http.ts) 新增 `shouldBypassProxy` 与 `bypassLan` 选项，对内网/环回及系统旁路目标前置直连并置 `noProxy: '*'`；[`useAuthStore.ts`](src/stores/useAuthStore.ts) 在 `testProxyConnection` 中显式设置 `bypassLan: false`。
 - **SOCKS5 按需 L4 本地隧道桥接与直连解耦**：
-  - [`proxy.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/proxy.rs) 新增 `ensure_socks5_http_bridge`（`HTTP CONNECT` + 明文 HTTP 转 SOCKS5，兼容 RFC 1928/1929 鉴权），[`MpvPlayerEngine.ts`](file:///d:/wade/code/emby-tauri-player/src/player/MpvPlayerEngine.ts) 在 `socks*` 代理下自动启用并向 `libmpv` 下发本地桥接地址（保留 `rustProxy` 原始代理），HTTP 代理则保持零中转直传。
-  - [`types.ts`](file:///d:/wade/code/emby-tauri-player/src/player/types.ts)、[`PlayerPage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/PlayerPage.tsx)、[`useNextEpisodePreloader.ts`](file:///d:/wade/code/emby-tauri-player/src/player/hooks/useNextEpisodePreloader.ts)、[`NetworkProxyPopover.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/NetworkProxyPopover.tsx) & [`PlaybackInfoModal.tsx`](file:///d:/wade/code/emby-tauri-player/src/components/player/PlaybackInfoModal.tsx) 统一适配 `socks5_bridge` 状态展示与原始 `rustProxy` 透传。
+  - [`proxy.rs`](src-tauri/src/proxy.rs) 新增 `ensure_socks5_http_bridge`（`HTTP CONNECT` + 明文 HTTP 转 SOCKS5，兼容 RFC 1928/1929 鉴权），[`MpvPlayerEngine.ts`](src/player/MpvPlayerEngine.ts) 在 `socks*` 代理下自动启用并向 `libmpv` 下发本地桥接地址（保留 `rustProxy` 原始代理），HTTP 代理则保持零中转直传。
+  - [`types.ts`](src/player/types.ts)、[`PlayerPage.tsx`](src/pages/PlayerPage.tsx)、[`useNextEpisodePreloader.ts`](src/player/hooks/useNextEpisodePreloader.ts)、[`NetworkProxyPopover.tsx`](src/components/player/NetworkProxyPopover.tsx) & [`PlaybackInfoModal.tsx`](src/components/player/PlaybackInfoModal.tsx) 统一适配 `socks5_bridge` 状态展示与原始 `rustProxy` 透传。
 - **海报/背景图统一走 Rust `nocta-img` 协议栈**：
-  - 新增 [`image_proxy.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/image_proxy.rs) 并在 [`lib.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/lib.rs) 注册异步 URI Scheme `nocta-img`（24 并发、16 槽 `(proxy, ua)` 连接池、`20 MiB` 限制、自签证书兼容与错误 `no-store`），通过 [`proxy.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/proxy.rs) `sync_runtime_proxy_config` 同步运行态策略与各服 UA。
-  - [`embyClient.ts`](file:///d:/wade/code/emby-tauri-player/src/api/embyClient.ts) 通过 `wrapEmbyImageUrl` / `unwrapEmbyImageUrl` 与 `imageProxyRevision` 适配 Windows/macOS/Linux 不同 Scheme 映射并升级 `stripImageFormatWebp`；[`HomePage.tsx`](file:///d:/wade/code/emby-tauri-player/src/pages/HomePage.tsx) 订阅 `imageProxyRevision` 保证站内弹窗改代理后即时刷新。
+  - 新增 [`image_proxy.rs`](src-tauri/src/image_proxy.rs) 并在 [`lib.rs`](src-tauri/src/lib.rs) 注册异步 URI Scheme `nocta-img`（24 并发、16 槽 `(proxy, ua)` 连接池、`20 MiB` 限制、自签证书兼容与错误 `no-store`），通过 [`proxy.rs`](src-tauri/src/proxy.rs) `sync_runtime_proxy_config` 同步运行态策略与各服 UA。
+  - [`embyClient.ts`](src/api/embyClient.ts) 通过 `wrapEmbyImageUrl` / `unwrapEmbyImageUrl` 与 `imageProxyRevision` 适配 Windows/macOS/Linux 不同 Scheme 映射并升级 `stripImageFormatWebp`；[`HomePage.tsx`](src/pages/HomePage.tsx) 订阅 `imageProxyRevision` 保证站内弹窗改代理后即时刷新。
 - **Preload / 中转引擎增强与验证**：
-  - [`src-tauri/Cargo.toml`](file:///d:/wade/code/emby-tauri-player/src-tauri/Cargo.toml) 为 `reqwest 0.12` 启用 `"socks"`；[`preload.rs`](file:///d:/wade/code/emby-tauri-player/src-tauri/src/preload.rs) 原生支持 SOCKS5、HTTP/1.1 Keep-Alive 连接复用、90 秒 302/307 目标缓存与跨域剥头。
+  - [`src-tauri/Cargo.toml`](src-tauri/Cargo.toml) 为 `reqwest 0.12` 启用 `"socks"`；[`preload.rs`](src-tauri/src/preload.rs) 原生支持 SOCKS5、HTTP/1.1 Keep-Alive 连接复用、90 秒 302/307 目标缓存与跨域剥头。
   - 验证通过：`cargo test --manifest-path src-tauri/Cargo.toml`（20/20 passed）、`cargo check`、`pnpm build`（0 errors）与 `tsx` 单元测试。
 
 ## 34. GitHub Actions 多端构建二次提速：Linux `cargo-xwin` 交叉编译 Windows NSIS、`main` 自动发版热缓存闭环与 Release Profile 调优 (2026-11-23)
@@ -665,25 +665,25 @@ pnpm tauri build
   - `v0.1.0-alpha.11` ~ `alpha.14` 连续以 `push tag` 发版且 `release.yml` 曾移除 `save-if: github.ref == 'refs/heads/main'`，导致 `main` 作用域长期空缓存、4 端 100% 冷编译且每次结尾白传 4 份下个 Tag 读不到的“死缓存”；
   - Windows 原生 Runner 同时受 Microsoft Defender 扫描、`~/.cargo`/Temp 漏排除、NTFS 大量 `.rlib`/`.d` 文件清理阻塞、`opt-level = 3` 全量编译及 `link.exe` 串行链接拖累。
 - **核心优化落地**：
-  - **Windows NSIS 迁至 `ubuntu-24.04` + `cargo-xwin` 交叉编译（[`.github/workflows/release.yml`](file:///d:/wade/code/emby-tauri-player/.github/workflows/release.yml)）**：使用 `awalsh128/cache-apt-pkgs-action@v1` 缓存 `clang lld llvm nsis p7zip-full`（`ubuntu24-xwin-v1`），自动为带版本号的 LLVM 工具建立无版本软链至 `/usr/local/bin` 并导出 `RC=llvm-rc` 与 `XWIN_CACHE_DIR=$HOME/.cache/cargo-xwin`，通过 `taiki-e/install-action@v2` 安装 `cargo-xwin`，并单独缓存 `~/.cache/cargo-xwin` 与 `~/.cache/tauri`（仅 `matrix.use_xwin == true`）；彻底消除 Windows Defender/NTFS 损耗并将该 Job 计费倍率由 2x 降至 1x。
-  - **`main` 自动发版与缓存闭环（[`.github/workflows/release.yml`](file:///d:/wade/code/emby-tauri-player/.github/workflows/release.yml)）**：避免 `on.push` 中 `tags:` 与 `paths:` 互斥报错，采用监听 `push: branches: [main]` + `tags: ['v*']` 并在 `Resolve Release Metadata` 用 `git ls-remote --tags origin "refs/tags/${tagName}"` 检查版本 Tag 是否已存在——普通代码提交 ~5 秒跳过，仅当 `package.json` 升版推送至 `main` 时直接在 `refs/heads/main` 上下文并发发版并写入热缓存；全面恢复 `save-if: ${{ github.ref == 'refs/heads/main' }}`、`cache-on-failure: false`、宿主共享 `tauri-cli` 键及 `release-${{ matrix.cache_id }}-v2`；Linux `ubuntu-22.04` 追加 `lld` 与 `-C link-arg=-fuse-ld=lld`。
-  - **Release Profile 与 CI 同步调优**：[`src-tauri/Cargo.toml`](file:///d:/wade/code/emby-tauri-player/src-tauri/Cargo.toml) 新增 `[profile.release]`（`opt-level = 2`、`codegen-units = 16`、`lto = false`、`strip = "symbols"`）；[`.github/workflows/ci.yml`](file:///d:/wade/code/emby-tauri-player/.github/workflows/ci.yml) 为 `windows-latest` `rust-check` 补齐全量 Defender 排除并共享 `ubuntu22-tauri2-v2` APT 缓存。
+  - **Windows NSIS 迁至 `ubuntu-24.04` + `cargo-xwin` 交叉编译（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：使用 `awalsh128/cache-apt-pkgs-action@v1` 缓存 `clang lld llvm nsis p7zip-full`（`ubuntu24-xwin-v1`），自动为带版本号的 LLVM 工具建立无版本软链至 `/usr/local/bin` 并导出 `RC=llvm-rc` 与 `XWIN_CACHE_DIR=$HOME/.cache/cargo-xwin`，通过 `taiki-e/install-action@v2` 安装 `cargo-xwin`，并单独缓存 `~/.cache/cargo-xwin` 与 `~/.cache/tauri`（仅 `matrix.use_xwin == true`）；彻底消除 Windows Defender/NTFS 损耗并将该 Job 计费倍率由 2x 降至 1x。
+  - **`main` 自动发版与缓存闭环（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：避免 `on.push` 中 `tags:` 与 `paths:` 互斥报错，采用监听 `push: branches: [main]` + `tags: ['v*']` 并在 `Resolve Release Metadata` 用 `git ls-remote --tags origin "refs/tags/${tagName}"` 检查版本 Tag 是否已存在——普通代码提交 ~5 秒跳过，仅当 `package.json` 升版推送至 `main` 时直接在 `refs/heads/main` 上下文并发发版并写入热缓存；全面恢复 `save-if: ${{ github.ref == 'refs/heads/main' }}`、`cache-on-failure: false`、宿主共享 `tauri-cli` 键及 `release-${{ matrix.cache_id }}-v2`；Linux `ubuntu-22.04` 追加 `lld` 与 `-C link-arg=-fuse-ld=lld`。
+  - **Release Profile 与 CI 同步调优**：[`src-tauri/Cargo.toml`](src-tauri/Cargo.toml) 新增 `[profile.release]`（`opt-level = 2`、`codegen-units = 16`、`lto = false`、`strip = "symbols"`）；[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为 `windows-latest` `rust-check` 补齐全量 Defender 排除并共享 `ubuntu22-tauri2-v2` APT 缓存。
   - **本地验证通过**：`cargo test`（20/20 passed）、`cargo build --release`（1m 22s 冷编译产出剥离符号发行版）、`pnpm build` 及工作流静态校验通过。
 
 ## 35. macOS Intel 迁移至 Apple Silicon (`macos-15`) 交叉编译与 `v0.1.0-alpha.15` 发布 (2026-11-23)
 
-- **变更要点（[`.github/workflows/release.yml`](file:///d:/wade/code/emby-tauri-player/.github/workflows/release.yml)）**：
+- **变更要点（[`.github/workflows/release.yml`](.github/workflows/release.yml)）**：
   - 将 `Build (macOS Intel)` 的 `platform` 从老旧慢速 `macos-15-intel` 迁至 `macos-15`（ARM64），交叉编译 `--target x86_64-apple-darwin`；
   - 将 `cli_asset` 改为宿主对应的 `cargo-tauri-aarch64-apple-darwin.zip`，`cache_id` 设为 `macos-x86_64-on-arm64`（与原 Intel 宿主 `proc-macro` 缓存隔离），同时延续 `mpv-bundle-v1-macos-x86_64-*` 复用已有 `x86_64` `libmpv`/`MoltenVK` 动态库缓存；
   - 在 `verify-mpv` 与 `Bundle Self-Contained libmpv & MoltenVK for macOS` 接入 `lipo -archs` 强制架构校验；修复了原 `rm -f src-tauri/lib/libmpv*.dylib` 通配符误删 `libmpv-wrapper.dylib` 并污染 `v1` macOS 缓存的历史缺陷（改为精确删 `libmpv.dylib` 与 `libmpv.2.dylib` 并将 macOS `mpv_cache_version` 升为 `v2`）；针对 Homebrew 拒绝 Rosetta 安装 Intel 版的问题，新增按需前哨任务 `prepare-macos-x64-mpv`——仅当 `main` 上缺失 `mpv-bundle-v2-macos-x86_64-*` 时才拉起 `macos-15-intel` 预打包 `x86_64` 动态库，常规构建 0 秒跳过，全程在 `macos-15` 完成交叉编译。
-- **发版升级**：同步更新 [`package.json`](file:///d:/wade/code/emby-tauri-player/package.json) 至 `0.1.0-alpha.15`，推送 `main` 后由工作流在热缓存上下文自动触发构建与发布。
+- **发版升级**：同步更新 [`package.json`](package.json) 至 `0.1.0-alpha.15`，推送 `main` 后由工作流在热缓存上下文自动触发构建与发布。
 
 ## 36. 全项目三阶段架构重构 (PR #12 ~ Phase 3)
 
 - **Phase 1（性能、依赖、代理与权限收敛）**：
   - 移除未使用依赖 `@tanstack/react-query`、`@tauri-apps/plugin-store`、`tauri-plugin-store`；`tauri/devtools` 转为可选 feature。
   - 拆分高频播放进度至 [`usePlaybackTimeStore.ts`](src/stores/usePlaybackTimeStore.ts)，macOS OSD 浮层升级 `osd:tick` + `osd:sync` 双通道；`App.tsx` 与 `main.tsx` 按需懒加载次级路由与浮层分包。
-  - 修复 `image_proxy.rs` / `proxy.rs` / `http.ts` 的 `forceProxy` 强制代理与 `socks5h://` 规范化，抽取跨语言共享测试向量 [`scripts/http-bypass-vectors.json`](scripts/http-bypass-vectors.json)；权限清单拆分为 [`main.json`](src-tauri/capabilities/main.json) 与最小权限 [`osd-overlay.json`](src-tauri/capabilities/osd-overlay.json)。
+  - 修复 `image_proxy.rs` / `proxy.rs` / `http.ts` 的 `forceProxy` 强制代理与 `socks5h://` 规范化，抽取跨语言共享测试向量 [`scripts/http-bypass-vectors.json`](scripts/http-bypass-vectors.json)；权限清单拆分为 [`main.json`](src-tauri/capabilities/main.json) 与最小权限 `osd-overlay.json`（`osd-overlay.json` 与双窗口 OSD 浮层已于 `v0.3.35` 移除）。
 - **Phase 2A（前端大文件模块化）**：
   - [`SettingsPage.tsx`](src/pages/SettingsPage.tsx) 拆分为 [`src/pages/settings/`](src/pages/settings/) 8 个独立 Tab 组件（轻量壳 134 行）。
   - [`embyClient.ts`](src/api/embyClient.ts) 拆分为 [`src/api/emby/`](src/api/emby/) 8 个无环子模块，`embyClient.ts` 保留为纯 barrel re-export。

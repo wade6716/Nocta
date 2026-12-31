@@ -134,7 +134,7 @@
   - [`useEmbyHostsStore.ts`](src/stores/useEmbyHostsStore.ts) **严禁导入 `useAuthStore`** 防循环依赖；采集事件须保持节流去重与样本脱敏。
 - **配置同步 LWW、防复活与本地导出 ([`configMerge.ts`](src/services/configMerge.ts) / [`configSyncMeta.ts`](src/services/configSyncMeta.ts) / [`useSyncStore.ts`](src/stores/useSyncStore.ts))**：
   - 双向同步与手动合并导入统一经 `mergeConfigDataWithReport` 按语义分组/分节 LWW 时间戳、规范 ID 收敛与 90 天删除墓碑单次 `'replace'` 落盘（在 `runWithSyncApplySuppression` 内执行），**严禁二次合并、用测速/`lastActive`/脱敏空值覆盖凭据或虚高时间戳**。
-  - `configSyncMeta.ts` 必须保持零 Store 依赖且对 `?osd=1` 浮层全拦截；变更防抖自动同步（`autoSyncOnChange`）仅响应用户主动配置变更，严禁被被动测速/域名采集或同步落盘重入触发。
+  - `configSyncMeta.ts` 必须保持零 Store 依赖（单 WebView 架构下已无活跃 `?osd=1` 浮层窗口，保留的 `isOsdOverlayWindow()` 防御性只读守卫仅作零成本空操作）；变更防抖自动同步（`autoSyncOnChange`）仅响应用户主动配置变更，严禁被被动测速/域名采集或同步落盘重入触发。
   - WebDAV / S3 走 `httpClient`（Tauri 下 WebDAV 置空 `Origin: ''`，400 自动升 HTTPS，404/409 自动 `MKCOL`）；Windows SMB 走 Win32 `WNetAddConnection2W`（[`sync.rs`](src-tauri/src/sync.rs)）；Windows 打开下载目录直接 `explorer <dir>`（[`system.rs`](src-tauri/src/system.rs)，**严禁 `/select,"<Path>"`** 防回退文档目录）。
 
 ---
@@ -170,9 +170,9 @@
 
 ### 9. 模块化架构、日志治理与状态/IPC/存储护栏
 - **Tauri IPC 统一出口**：全站 Rust `#[tauri::command]` 调用统一经 [`src/bridge/tauriCommands.ts`](src/bridge/tauriCommands.ts)（按领域分组并内置 `isTauriEnv()` 守卫），严禁业务文件散落裸 `invoke(...)`。
-- **统一同步存储与浮层零写盘**：全站 `src/stores/*.ts` 统一经 [`src/utils/storageAdapter.ts`](src/utils/storageAdapter.ts) 读写（在适配器层对 `?osd=1` 浮层硬拦截一切写入/删除），[`usePlayerStore.ts`](src/stores/usePlayerStore.ts) 字典通过 `pruneRecordByTimestamp` / `pruneRecordMaxEntries` 做无墓碑容量裁剪（严禁对容量淘汰项调用 `touchConfigMapEntry`）。
+- **统一同步存储与字典裁剪**：全站 `src/stores/*.ts` 统一经 [`src/utils/storageAdapter.ts`](src/utils/storageAdapter.ts) 读写（单 WebView 架构下已无活跃 `?osd=1` 浮层窗口，适配器内保留的 `isOsdOverlayWindow()` 防御性只读守卫仅作零成本空操作），[`usePlayerStore.ts`](src/stores/usePlayerStore.ts) 字典通过 `pruneRecordByTimestamp` / `pruneRecordMaxEntries` 做无墓碑容量裁剪（严禁对容量淘汰项调用 `touchConfigMapEntry`）。
 - **高频时间与播放器状态机隔离**：250ms 播放进度隔离在 [`usePlaybackTimeStore.ts`](src/stores/usePlaybackTimeStore.ts)（[`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 根组件禁订 `currentTime`）；播放生命周期经 [`playbackMachine.ts`](src/player/playbackMachine.ts) 及领域 Hooks（`useStreamDiagnosticsAndRelay`、`useEpisodeNavigation`、`usePlayerKeyboardAndGestures`）与宿主组件（`PlayerLoadingOverlay`、`PlayerPanelsHost`）编排。
 - **诊断日志架构与本地隔离 (`v0.3.33`) ([`logger.rs`](src-tauri/src/logger.rs) / [`loggerService.ts`](src/services/loggerService.ts) / [`loggerUtils.ts`](src/utils/loggerUtils.ts) / [`useLoggingStore.ts`](src/stores/useLoggingStore.ts))**：
-  - 日志开关与级别为**纯本机排障配置**（默认关闭，关闭态热路径仅单布尔值判定、零序列化与零 IPC 开销），**严禁纳入跨端云同步或配置导出/合并**；`?osd=1` 浮层严禁调用 `installGlobalLogCapture()`。
+  - 日志开关与级别为**纯本机排障配置**（默认关闭，关闭态热路径仅单布尔值判定、零序列化与零 IPC 开销），**严禁纳入跨端云同步或配置导出/合并**（单 WebView 架构下已无活跃 `?osd=1` 浮层窗口，`isOsdOverlayWindow()` 防御性只读守卫保留在 `installGlobalLogCapture()` 入口作零成本空操作）。
   - 前后端日志管线必须执行统一隐私脱敏（URL 凭据/查询参数、`Authorization`/`X-Emby-Authorization`、`Cookie`、敏感 JSON 键值），落盘文件受按日轮转、单文件体积上限与 7 天/14 文件自动清理约束，日志上报异常必须静默以防递归风暴。
 - **设置页与 Emby API 分层**：设置页已拆分为 [`src/pages/settings/`](src/pages/settings/)（`SettingsPage.tsx` 为轻量导航壳）；Emby 客户端已拆分为 [`src/api/emby/`](src/api/emby/)（`embyClient.ts` 为纯 barrel re-export）。

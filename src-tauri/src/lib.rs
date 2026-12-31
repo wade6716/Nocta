@@ -14,6 +14,9 @@ mod mpv_embed;
 const MPV_EMBED_WINDOW_TITLE: &str = "Nocta Video Surface";
 
 #[cfg(target_os = "macos")]
+static MPV_ATTACH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
 static MACOS_FULLSCREEN_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> =
     std::sync::OnceLock::new();
 
@@ -98,12 +101,18 @@ fn is_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
 async fn attach_mpv_window(window: tauri::WebviewWindow) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
+        use std::sync::atomic::Ordering;
         use std::time::Duration;
 
+        let epoch = MPV_ATTACH_EPOCH.load(Ordering::SeqCst);
         let parent = window.ns_window().map_err(|e| e.to_string())? as usize;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         window
             .run_on_main_thread(move || {
+                if MPV_ATTACH_EPOCH.load(Ordering::SeqCst) != epoch {
+                    let _ = tx.send(Ok(false));
+                    return;
+                }
                 let attached =
                     mpv_embed::attach(parent as *mut std::ffi::c_void, MPV_EMBED_WINDOW_TITLE);
                 let _ = tx.send(attached);
@@ -128,6 +137,9 @@ async fn attach_mpv_window(window: tauri::WebviewWindow) -> Result<bool, String>
 fn detach_mpv_window(window: tauri::WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
+        use std::sync::atomic::Ordering;
+
+        MPV_ATTACH_EPOCH.fetch_add(1, Ordering::SeqCst);
         let _ = window.run_on_main_thread(mpv_embed::detach);
     }
     #[cfg(not(target_os = "macos"))]

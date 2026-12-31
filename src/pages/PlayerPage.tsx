@@ -221,7 +221,11 @@ export const PlayerPage: React.FC = () => {
   const reloadTokenRef = useRef(0);
   reloadTokenRef.current = reloadToken;
   const subtitleSelectSeqRef = useRef(0);
-  const manualSubtitleSelectionRef = useRef<{ id: string | null; at: number } | null>(null);
+  const manualSubtitleSelectionRef = useRef<{
+    id: string | null;
+    at: number;
+    streamKey: string;
+  } | null>(null);
   const externalSubTempPathCacheRef = useRef<Map<string, string>>(new Map());
   const activateSubtitleTrackRef = useRef<
     (track: MappedTrack | null, prevSelectedId?: string | null) => Promise<void>
@@ -280,8 +284,15 @@ export const PlayerPage: React.FC = () => {
     dur: 0,
   });
   const autoSwitchedItemIdRef = useRef<string | null>(null);
-  const appliedPrefAudioUrlRef = useRef<string | null>(null);
-  const appliedPrefSubUrlRef = useRef<string | null>(null);
+  const itemIdRef = useRef<string | undefined>(itemId);
+  itemIdRef.current = itemId;
+  const appliedPrefAudioSessionRef = useRef<string | null>(null);
+  const appliedPrefSubSessionRef = useRef<string | null>(null);
+  const restoredAudioStreamKeyRef = useRef<string | null>(null);
+  const restoredSubStreamKeyRef = useRef<string | null>(null);
+  const restoredSecondarySubStreamKeyRef = useRef<string | null>(null);
+  const userAudioChoiceRef = useRef<{ sessionKey: string; trackId: string } | null>(null);
+  const userSubtitleChoiceRef = useRef<{ sessionKey: string; trackId: string | null } | null>(null);
   const episodeSwitchReqIdRef = useRef(0);
   const mediaSourceSwitchReqIdRef = useRef(0);
   const networkSpeedRef = useRef(0);
@@ -892,8 +903,9 @@ export const PlayerPage: React.FC = () => {
       setAutoNextCountdown(null);
       hasInitialSeekedRef.current = false;
       autoSwitchedItemIdRef.current = null;
-      appliedPrefAudioUrlRef.current = null;
-      appliedPrefSubUrlRef.current = null;
+      restoredAudioStreamKeyRef.current = null;
+      restoredSubStreamKeyRef.current = null;
+      restoredSecondarySubStreamKeyRef.current = null;
       manualSubtitleSelectionRef.current = null;
       lastStoreTimeUpdateRef.current = { at: 0, time: 0, dur: 0 };
       resetOutroForNewStream();
@@ -907,6 +919,31 @@ export const PlayerPage: React.FC = () => {
     stopActiveRelay,
     syncBridgePlaybackState,
   ]);
+
+  // 切换条目或片源版本（sessionKey 变化）时清空会话级音轨/字幕选择锁定，
+  // 而在同会话流重载（MKV 切片、中转回退、代理热切、切备用线路）时保留用户/首帧选择。
+  const activeSessionKey = `${item?.Id || itemId || ''}|${mediaSource?.Id || 'default'}`;
+  const prevSessionKeyRef = useRef<string>(activeSessionKey);
+  useEffect(() => {
+    if (prevSessionKeyRef.current !== activeSessionKey) {
+      prevSessionKeyRef.current = activeSessionKey;
+      if (userAudioChoiceRef.current?.sessionKey !== activeSessionKey) {
+        userAudioChoiceRef.current = null;
+      }
+      if (userSubtitleChoiceRef.current?.sessionKey !== activeSessionKey) {
+        userSubtitleChoiceRef.current = null;
+      }
+      if (appliedPrefAudioSessionRef.current !== activeSessionKey) {
+        appliedPrefAudioSessionRef.current = null;
+      }
+      if (appliedPrefSubSessionRef.current !== activeSessionKey) {
+        appliedPrefSubSessionRef.current = null;
+      }
+      restoredAudioStreamKeyRef.current = null;
+      restoredSubStreamKeyRef.current = null;
+      restoredSecondarySubStreamKeyRef.current = null;
+    }
+  }, [activeSessionKey]);
 
   // 采样 30 秒实时下载速率历史曲线
   useEffect(() => {
@@ -1117,19 +1154,45 @@ export const PlayerPage: React.FC = () => {
 
     const unlistenTracks = engine.onTracksLoaded((aTracks, sTracks) => {
       if (!active) return;
+      const preState = usePlayerStore.getState();
+      const curItem = preState.item;
+      const curMs = preState.mediaSource;
+      const sessionKey = `${curItem?.Id || itemIdRef.current || ''}|${curMs?.Id || 'default'}`;
+      const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
+
       const MANUAL_SUBTITLE_SETTLE_MS = 2500;
       const manualSel = manualSubtitleSelectionRef.current;
       const hasPendingManualSelect =
-        manualSel !== null && Date.now() - manualSel.at < MANUAL_SUBTITLE_SETTLE_MS;
+        manualSel !== null &&
+        manualSel.streamKey === streamKey &&
+        Date.now() - manualSel.at < MANUAL_SUBTITLE_SETTLE_MS;
       if (manualSel && !hasPendingManualSelect) {
         manualSubtitleSelectionRef.current = null;
       }
+
+      if (userAudioChoiceRef.current && userAudioChoiceRef.current.sessionKey !== sessionKey) {
+        userAudioChoiceRef.current = null;
+      }
+      if (userSubtitleChoiceRef.current && userSubtitleChoiceRef.current.sessionKey !== sessionKey) {
+        userSubtitleChoiceRef.current = null;
+      }
+
+      const isSameSessionSubReload =
+        !hasPendingManualSelect &&
+        appliedPrefSubSessionRef.current === sessionKey &&
+        restoredSubStreamKeyRef.current !== streamKey;
+      const reloadDesiredSubId =
+        userSubtitleChoiceRef.current?.sessionKey === sessionKey
+          ? userSubtitleChoiceRef.current.trackId
+          : preState.selectedSubtitleId;
 
       updateTracks(
         aTracks,
         sTracks,
         hasPendingManualSelect
           ? { hasPendingManualSelect: true, pendingManualSelectId: manualSel!.id }
+          : isSameSessionSubReload
+          ? { hasPendingManualSelect: true, pendingManualSelectId: reloadDesiredSubId }
           : undefined
       );
 
@@ -1152,7 +1215,7 @@ export const PlayerPage: React.FC = () => {
           let confirmed = false;
           if (targetTrack) {
             if (targetTrack.isExternal) {
-              const activeItemKey = curStore.item?.Id || itemId || 'unknown';
+              const activeItemKey = curStore.item?.Id || itemIdRef.current || 'unknown';
               const activeMsKey = curStore.mediaSource?.Id || 'default';
               const cachedPath = externalSubTempPathCacheRef.current.get(
                 `${activeItemKey}|${activeMsKey}|${targetTrack.id}`
@@ -1190,15 +1253,15 @@ export const PlayerPage: React.FC = () => {
         }
       }
 
-      // 分别按音轨与字幕轨独立锁定偏好应用，避免首帧 track-list 仅含音轨时锁死后续外挂/延迟字幕的自动匹配
-      const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
+      // 分别按音轨与字幕轨独立锁定偏好应用，并在同会话流重载时恢复用户或初始选择
       const latestState = usePlayerStore.getState();
       const prefs = latestState.playerPreferences;
       const mergedAudio = latestState.audioTracks;
       const mergedSubs = latestState.subtitleTracks;
 
-      if (appliedPrefAudioUrlRef.current !== streamKey && mergedAudio.length > 0) {
-        appliedPrefAudioUrlRef.current = streamKey;
+      if (appliedPrefAudioSessionRef.current !== sessionKey && mergedAudio.length > 0) {
+        appliedPrefAudioSessionRef.current = sessionKey;
+        restoredAudioStreamKeyRef.current = streamKey;
         if (prefs.preferredAudioLang) {
           const matchAudio = mergedAudio.find((t) =>
             languagesMatch(t.language, prefs.preferredAudioLang)
@@ -1208,17 +1271,48 @@ export const PlayerPage: React.FC = () => {
             void engine.selectAudioTrack(String(matchAudio.mpvId));
           }
         }
+      } else if (
+        appliedPrefAudioSessionRef.current === sessionKey &&
+        restoredAudioStreamKeyRef.current !== streamKey &&
+        mergedAudio.length > 0
+      ) {
+        restoredAudioStreamKeyRef.current = streamKey;
+        const desiredAudioId =
+          userAudioChoiceRef.current?.sessionKey === sessionKey
+            ? userAudioChoiceRef.current.trackId
+            : preState.selectedAudioId ?? latestState.selectedAudioId;
+        if (desiredAudioId) {
+          const prevAudioTrack = preState.audioTracks.find((t) => t.id === desiredAudioId);
+          const matchAudio =
+            mergedAudio.find((t) => t.id === desiredAudioId) ||
+            (prevAudioTrack
+              ? mergedAudio.find((t) => String(t.mpvId) === String(prevAudioTrack.mpvId))
+              : undefined);
+          if (matchAudio) {
+            const alreadySelectedInMpv = aTracks.some(
+              (t) => t.isSelected && String(t.mpvId) === String(matchAudio.mpvId)
+            );
+            if (latestState.selectedAudioId !== matchAudio.id) {
+              selectAudioTrack(matchAudio.id);
+            }
+            if (!alreadySelectedInMpv) {
+              void engine.selectAudioTrack(String(matchAudio.mpvId));
+            }
+          }
+        }
       }
 
       const activeManualAfterConfirm =
         manualSubtitleSelectionRef.current !== null &&
+        manualSubtitleSelectionRef.current.streamKey === streamKey &&
         Date.now() - manualSubtitleSelectionRef.current.at < MANUAL_SUBTITLE_SETTLE_MS;
       if (
-        appliedPrefSubUrlRef.current !== streamKey &&
+        appliedPrefSubSessionRef.current !== sessionKey &&
         mergedSubs.length > 0 &&
         !activeManualAfterConfirm
       ) {
-        appliedPrefSubUrlRef.current = streamKey;
+        appliedPrefSubSessionRef.current = sessionKey;
+        restoredSubStreamKeyRef.current = streamKey;
         const matchSub = prefs.preferredSubLang
           ? mergedSubs.find((t) => languagesMatch(t.language, prefs.preferredSubLang))
           : undefined;
@@ -1229,17 +1323,66 @@ export const PlayerPage: React.FC = () => {
           const defaultSelected = mergedSubs.find(
             (t) => t.id === latestState.selectedSubtitleId
           );
-          if (defaultSelected && (defaultSelected.isExternal || !defaultSelected.isSelected)) {
+          if (defaultSelected && !defaultSelected.isSelected) {
             void activateSubtitleTrackRef.current(defaultSelected, latestState.selectedSubtitleId);
           }
         }
+      } else if (
+        appliedPrefSubSessionRef.current === sessionKey &&
+        restoredSubStreamKeyRef.current !== streamKey &&
+        mergedSubs.length > 0 &&
+        !activeManualAfterConfirm
+      ) {
+        restoredSubStreamKeyRef.current = streamKey;
+        const desiredSubId =
+          reloadDesiredSubId === null ? null : latestState.selectedSubtitleId;
+        if (reloadDesiredSubId === null) {
+          manualSubtitleSelectionRef.current = { id: null, at: Date.now(), streamKey };
+          if (latestState.selectedSubtitleId !== null) {
+            selectSubtitleTrack(null);
+          }
+          void activateSubtitleTrackRef.current(null, null);
+        } else if (desiredSubId) {
+          const targetSub = mergedSubs.find((t) => t.id === desiredSubId);
+          if (targetSub) {
+            const alreadySelectedInMpv =
+              !targetSub.isExternal &&
+              sTracks.some(
+                (t) =>
+                  !t.isExternal && t.isSelected && String(t.mpvId) === String(targetSub.mpvId)
+              );
+            if (targetSub.isExternal || !alreadySelectedInMpv) {
+              manualSubtitleSelectionRef.current = {
+                id: targetSub.id,
+                at: Date.now(),
+                streamKey,
+              };
+              void activateSubtitleTrackRef.current(targetSub, targetSub.id);
+            }
+          }
+        }
+      }
 
-        // MKV 切片寻址/中转回退/代理热重载后重置了 mpv secondary-sid='no'，恢复双语副字幕轨
-        if (latestState.selectedSecondarySubtitleId) {
+      // MKV 切片寻址/中转回退/代理热重载后重置了 mpv secondary-sid='no'，恢复双语副字幕轨（避免与主字幕冲突）
+      if (restoredSecondarySubStreamKeyRef.current !== streamKey && mergedSubs.length > 0) {
+        restoredSecondarySubStreamKeyRef.current = streamKey;
+        const postSubState = usePlayerStore.getState();
+        if (postSubState.selectedSecondarySubtitleId) {
           const secTrack = mergedSubs.find(
-            (t) => t.id === latestState.selectedSecondarySubtitleId
+            (t) => t.id === postSubState.selectedSecondarySubtitleId
           );
-          if (secTrack && !secTrack.isExternal) {
+          const primaryTrack = postSubState.selectedSubtitleId
+            ? mergedSubs.find((t) => t.id === postSubState.selectedSubtitleId)
+            : undefined;
+          const collidesWithPrimary =
+            !secTrack ||
+            secTrack.id === postSubState.selectedSubtitleId ||
+            Boolean(
+              primaryTrack &&
+                !primaryTrack.isExternal &&
+                String(secTrack.mpvId) === String(primaryTrack.mpvId)
+            );
+          if (secTrack && !secTrack.isExternal && !collidesWithPrimary) {
             void engine.selectSecondarySubtitleTrack?.(String(secTrack.mpvId));
           }
         }
@@ -1579,6 +1722,20 @@ export const PlayerPage: React.FC = () => {
           const subExts = /\.(srt|ass|ssa|vtt|sub|sup|idx)$/i;
           const subPath = event.payload.paths.find((p) => subExts.test(p));
           if (subPath && engineRef.current?.addExternalSubtitle) {
+            const curState = usePlayerStore.getState();
+            const sessionKey = `${curState.item?.Id || itemIdRef.current || ''}|${
+              curState.mediaSource?.Id || 'default'
+            }`;
+            const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
+            const prevManual = manualSubtitleSelectionRef.current;
+            const prevUserChoice = userSubtitleChoiceRef.current;
+            const prevAppliedSubSession = appliedPrefSubSessionRef.current;
+            const prevRestoredSubStream = restoredSubStreamKeyRef.current;
+
+            manualSubtitleSelectionRef.current = null;
+            userSubtitleChoiceRef.current = null;
+            appliedPrefSubSessionRef.current = sessionKey;
+            restoredSubStreamKeyRef.current = streamKey;
             try {
               await engineRef.current.addExternalSubtitle(subPath);
               const fileName = subPath.split(/[/\\]/).pop() || subPath;
@@ -1588,6 +1745,15 @@ export const PlayerPage: React.FC = () => {
                 subLabel: fileName,
               });
             } catch (e: any) {
+              if (
+                appliedPrefSubSessionRef.current === sessionKey &&
+                restoredSubStreamKeyRef.current === streamKey
+              ) {
+                manualSubtitleSelectionRef.current = prevManual;
+                userSubtitleChoiceRef.current = prevUserChoice;
+                appliedPrefSubSessionRef.current = prevAppliedSubSession;
+                restoredSubStreamKeyRef.current = prevRestoredSubStream;
+              }
               showMiniHud({
                 icon: 'info',
                 label: '加载外挂字幕失败',
@@ -1694,18 +1860,24 @@ export const PlayerPage: React.FC = () => {
                 (activeEngine?.state === 'playing' ||
                   activeEngine?.state === 'paused' ||
                   activeEngine?.state === 'buffering');
-              const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
               const latestState = usePlayerStore.getState();
+              const sessionKey = `${latestState.item?.Id || itemIdRef.current || ''}|${
+                latestState.mediaSource?.Id || 'default'
+              }`;
+              const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
               const manualSel = manualSubtitleSelectionRef.current;
               const hasActiveManual =
-                manualSel !== null && Date.now() - manualSel.at < 2500;
+                manualSel !== null &&
+                manualSel.streamKey === streamKey &&
+                Date.now() - manualSel.at < 2500;
               if (
                 engineLoaded &&
-                appliedPrefSubUrlRef.current !== streamKey &&
+                appliedPrefSubSessionRef.current !== sessionKey &&
                 latestState.subtitleTracks.length > 0 &&
                 !hasActiveManual
               ) {
-                appliedPrefSubUrlRef.current = streamKey;
+                appliedPrefSubSessionRef.current = sessionKey;
+                restoredSubStreamKeyRef.current = streamKey;
                 const prefLang = latestState.playerPreferences.preferredSubLang;
                 const matchSub = prefLang
                   ? latestState.subtitleTracks.find((t) => languagesMatch(t.language, prefLang))
@@ -1717,7 +1889,7 @@ export const PlayerPage: React.FC = () => {
                   const defaultSelected = latestState.subtitleTracks.find(
                     (t) => t.id === latestState.selectedSubtitleId
                   );
-                  if (defaultSelected && (defaultSelected.isExternal || !defaultSelected.isSelected)) {
+                  if (defaultSelected && !defaultSelected.isSelected) {
                     void activateSubtitleTrackRef.current(
                       defaultSelected,
                       latestState.selectedSubtitleId
@@ -1748,6 +1920,7 @@ export const PlayerPage: React.FC = () => {
     selectedSeasonId,
     episodes,
     episodesLoading,
+    drawerEpisodesLoading,
     isSwitchingEpisode,
     prevEpisode,
     nextEpisode,
@@ -1961,11 +2134,9 @@ export const PlayerPage: React.FC = () => {
   }, [applyPlaybackPaused]);
 
   const mediaSessionTitle = item?.Name || 'Nocta · 诺塔';
-  const mediaSessionSubtitle = item?.SeriesName
-    ? `${item.SeriesName} · 第 ${item.IndexNumber || 1} 集`
-    : item?.ProductionYear
-    ? String(item.ProductionYear)
-    : undefined;
+  const mediaSessionSubtitle =
+    (item ? formatPlayerSubtitle(item) : undefined) ||
+    (item?.ProductionYear ? String(item.ProductionYear) : undefined);
 
   useMediaSessionController({
     isTauri: isTauriEnvironment(),
@@ -2228,9 +2399,19 @@ export const PlayerPage: React.FC = () => {
   );
 
   const handleSelectAudioTrack = (trackId: string | null) => {
+    const curState = usePlayerStore.getState();
+    const sessionKey = `${curState.item?.Id || itemIdRef.current || ''}|${
+      curState.mediaSource?.Id || 'default'
+    }`;
+    const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
+    if (trackId) {
+      userAudioChoiceRef.current = { sessionKey, trackId };
+      appliedPrefAudioSessionRef.current = sessionKey;
+      restoredAudioStreamKeyRef.current = streamKey;
+    }
     selectAudioTrack(trackId);
     if (trackId && engineRef.current) {
-      const track = audioTracks.find((t) => t.id === trackId);
+      const track = curState.audioTracks.find((t) => t.id === trackId);
       if (track?.language) {
         updatePlayerPreferences({ preferredAudioLang: track.language });
       }
@@ -2249,6 +2430,13 @@ export const PlayerPage: React.FC = () => {
       const revertSelectionIfCurrent = () => {
         if (prevSelectedId !== undefined && reqId === subtitleSelectSeqRef.current) {
           manualSubtitleSelectionRef.current = null;
+          const curState = usePlayerStore.getState();
+          const curSessionKey = `${curState.item?.Id || itemIdRef.current || ''}|${
+            curState.mediaSource?.Id || 'default'
+          }`;
+          if (userSubtitleChoiceRef.current?.sessionKey === curSessionKey) {
+            userSubtitleChoiceRef.current = { sessionKey: curSessionKey, trackId: prevSelectedId };
+          }
           selectSubtitleTrack(prevSelectedId);
         }
       };
@@ -2352,6 +2540,8 @@ export const PlayerPage: React.FC = () => {
       const candidateUrls =
         track.externalUrls && track.externalUrls.length > 0
           ? track.externalUrls
+          : track.externalFilename
+          ? [track.externalFilename]
           : [String(track.mpvId)];
       const cacheKey = `${activeItemId}|${activeMediaSourceId}|${track.id}`;
       const cachedLocalPath = externalSubTempPathCacheRef.current.get(cacheKey);
@@ -2436,20 +2626,41 @@ export const PlayerPage: React.FC = () => {
   const handleSelectSubtitleTrack = (trackId: string | null, silentHud = false) => {
     const prevState = usePlayerStore.getState();
     const prevSelectedId = prevState.selectedSubtitleId;
+    const sessionKey = `${prevState.item?.Id || itemIdRef.current || ''}|${
+      prevState.mediaSource?.Id || 'default'
+    }`;
     const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
 
-    manualSubtitleSelectionRef.current = { id: trackId, at: Date.now() };
-    appliedPrefSubUrlRef.current = streamKey;
+    manualSubtitleSelectionRef.current = { id: trackId, at: Date.now(), streamKey };
+    userSubtitleChoiceRef.current = { sessionKey, trackId };
+    appliedPrefSubSessionRef.current = sessionKey;
+    restoredSubStreamKeyRef.current = streamKey;
 
-    if (trackId !== null && prevState.selectedSecondarySubtitleId === trackId) {
+    const track = trackId
+      ? prevState.subtitleTracks.find((t) => t.id === trackId) || null
+      : null;
+
+    const prevSecondaryTrack = prevState.selectedSecondarySubtitleId
+      ? prevState.subtitleTracks.find((t) => t.id === prevState.selectedSecondarySubtitleId)
+      : undefined;
+    const secondaryCollidesWithNextPrimary =
+      trackId !== null &&
+      (prevState.selectedSecondarySubtitleId === trackId ||
+        Boolean(
+          track &&
+            prevSecondaryTrack &&
+            !track.isExternal &&
+            !prevSecondaryTrack.isExternal &&
+            track.mpvId !== undefined &&
+            prevSecondaryTrack.mpvId !== undefined &&
+            String(track.mpvId) === String(prevSecondaryTrack.mpvId)
+        ));
+    if (secondaryCollidesWithNextPrimary) {
       selectSecondarySubtitleTrack(null);
       void engineRef.current?.selectSecondarySubtitleTrack?.(null);
     }
 
     selectSubtitleTrack(trackId);
-    const track = trackId
-      ? prevState.subtitleTracks.find((t) => t.id === trackId) || null
-      : null;
 
     if (!silentHud) {
       showMiniHud({
@@ -2473,6 +2684,9 @@ export const PlayerPage: React.FC = () => {
       void engineRef.current.selectSubtitleTrack(trackId).catch(() => {
         if (reqId === subtitleSelectSeqRef.current) {
           manualSubtitleSelectionRef.current = null;
+          if (userSubtitleChoiceRef.current?.sessionKey === sessionKey) {
+            userSubtitleChoiceRef.current = { sessionKey, trackId: prevSelectedId };
+          }
           selectSubtitleTrack(prevSelectedId);
         }
       });
@@ -2480,16 +2694,63 @@ export const PlayerPage: React.FC = () => {
   };
 
   const handleSelectSecondarySubtitleTrack = (trackId: string | null) => {
-    selectSecondarySubtitleTrack(trackId);
-    if (!engineRef.current?.selectSecondarySubtitleTrack) return;
+    const latestState = usePlayerStore.getState();
+    const prevSecondaryId = latestState.selectedSecondarySubtitleId;
+    const streamKey = `${currentStreamUrlRef.current || ''}|${reloadTokenRef.current}`;
+
     if (!trackId) {
-      engineRef.current.selectSecondarySubtitleTrack(null);
+      restoredSecondarySubStreamKeyRef.current = streamKey;
+      selectSecondarySubtitleTrack(null);
+      if (!engineRef.current?.selectSecondarySubtitleTrack) return;
+      void engineRef.current.selectSecondarySubtitleTrack(null).catch((err) => {
+        console.warn('[Subtitle] 关闭双语次字幕失败:', err);
+        if (usePlayerStore.getState().selectedSecondarySubtitleId === null) {
+          selectSecondarySubtitleTrack(prevSecondaryId);
+        }
+      });
       return;
     }
-    const latestSubs = usePlayerStore.getState().subtitleTracks;
+
+    const latestSubs = latestState.subtitleTracks;
     const track = latestSubs.find((t) => t.id === trackId);
+    const primaryTrack = latestState.selectedSubtitleId
+      ? latestSubs.find((t) => t.id === latestState.selectedSubtitleId)
+      : undefined;
+    const collidesWithPrimary =
+      trackId === latestState.selectedSubtitleId ||
+      Boolean(
+        track &&
+          primaryTrack &&
+          !track.isExternal &&
+          !primaryTrack.isExternal &&
+          track.mpvId !== undefined &&
+          primaryTrack.mpvId !== undefined &&
+          String(track.mpvId) === String(primaryTrack.mpvId)
+      );
+    if (collidesWithPrimary) {
+      showMiniHud({
+        icon: 'subtitle',
+        label: '主/次字幕不能选择同一轨道',
+      });
+      return;
+    }
+
+    restoredSecondarySubStreamKeyRef.current = streamKey;
+    selectSecondarySubtitleTrack(trackId);
+    if (!engineRef.current?.selectSecondarySubtitleTrack) return;
     const engineTrackId = track?.mpvId !== undefined ? String(track.mpvId) : trackId;
-    engineRef.current.selectSecondarySubtitleTrack(engineTrackId);
+    void engineRef.current.selectSecondarySubtitleTrack(engineTrackId).catch((err) => {
+      console.warn('[Subtitle] 切换双语次字幕失败:', err);
+      if (usePlayerStore.getState().selectedSecondarySubtitleId === trackId) {
+        selectSecondarySubtitleTrack(prevSecondaryId);
+      }
+      showMiniHud({
+        icon: 'subtitle',
+        label: '次字幕切换失败',
+        subLabel: track?.title,
+        progressWarn: true,
+      });
+    });
   };
 
   const handleTogglePin = async () => {
@@ -3560,7 +3821,7 @@ export const PlayerPage: React.FC = () => {
         seasons={seasons}
         selectedSeasonId={selectedSeasonId}
         episodes={episodes}
-        episodesLoading={episodesLoading}
+        episodesLoading={episodesLoading || drawerEpisodesLoading}
         nextEpisode={nextEpisode}
         prevEpisode={prevEpisode}
         availableMediaSources={availableMediaSources}

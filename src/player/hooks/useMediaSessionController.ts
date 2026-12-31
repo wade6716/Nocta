@@ -178,6 +178,7 @@ export function useMediaSessionController({
     const listenerMountedAt = Date.now();
     const handleAutoPause = (label: string, subLabel?: string) => {
       if (loadingRef.current || errorRef.current || pausedRef.current) return;
+      pausedRef.current = true;
       onPauseRef.current();
       showMiniHudRef.current(
         {

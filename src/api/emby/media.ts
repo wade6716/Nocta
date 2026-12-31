@@ -355,7 +355,7 @@ export async function getSeriesEpisodes(
 ): Promise<{ Items: EmbyItem[] }> {
   const base = normalizeServerUrl(serverUrl);
   const seasonParam = seasonId ? `SeasonId=${encodeURIComponent(seasonId)}&` : '';
-  const url = `${base}/emby/Shows/${seriesId}/Episodes?${seasonParam}UserId=${userId}&Fields=Overview,MediaSources,MediaStreams,Path,PrimaryImageAspectRatio,ParentBackdropImageTags,ImageTags,BackdropImageTags`;
+  const url = `${base}/emby/Shows/${seriesId}/Episodes?${seasonParam}UserId=${userId}&Fields=Overview,MediaSources,MediaStreams,Path,PrimaryImageAspectRatio,ParentBackdropImageTags,ImageTags,BackdropImageTags,Chapters`;
   const res = await httpClient(url, {
     method: 'GET',
     headers: buildEmbyHeaders(userId, accessToken, { serverUrl: base }),

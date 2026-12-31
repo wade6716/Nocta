@@ -1729,3 +1729,292 @@ test('配置 Schema 版本演进：v1(无 schemaVersion) 与 v2 无缝兼容、�
   });
   assert.equal(futureReport.merged.schemaVersion, 3);
 });
+
+test('M3a：skipSegments 全清墓碑与离线单字段编辑合并时按字段折叠，不复活旧字段且较新全清仍转墓碑', () => {
+  // 场景 1：设备 A 在 t=2000 全清双字段写入墓碑；离线设备 B 仅在 t=3000 修改 introEnd=95，保留旧 outroStart=1200 (t=1000)
+  const deviceAClear = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {},
+    mapEntryUpdatedAt: {
+      skipSegments: {
+        series_m3a: 2000,
+      },
+    },
+  });
+  const deviceBEditIntro = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {
+      series_m3a: {
+        itemId: 'ep-1',
+        introEnd: 95,
+        outroStart: 1200,
+        outroOffsetFromEnd: 90,
+        introUpdatedAt: 3000,
+        outroUpdatedAt: 1000,
+        canonicalKey: 'series:title:测试番剧',
+        seriesName: '测试番剧',
+        updatedAt: 3000,
+      },
+    },
+  });
+
+  const partialMerge = mergeConfigDataWithReport(deviceAClear, deviceBEditIntro, {
+    source: 'cloud_sync',
+    now: 5000,
+  });
+  const seg = partialMerge.merged.skipSegments.series_m3a;
+  assert.ok(seg);
+  assert.equal(seg.introEnd, 95);
+  assert.equal(seg.introUpdatedAt, 3000);
+  // 旧 outro (t=1000 < delTs=2000) 必须被墓碑折叠清除且保留 outroUpdatedAt=2000，绝不复活
+  assert.equal(seg.outroStart, undefined);
+  assert.equal(seg.outroOffsetFromEnd, undefined);
+  assert.equal(seg.outroUpdatedAt, 2000);
+  assert.equal(seg.updatedAt, 3000);
+  assert.equal(partialMerge.merged.mapEntryUpdatedAt?.skipSegments?.series_m3a, undefined);
+
+  // 合并结果再次与设备 A（仍携 delTs=2000）合并必须完全幂等
+  const remergeWithA = mergeConfigDataWithReport(partialMerge.merged, deviceAClear, {
+    source: 'cloud_sync',
+    now: 5500,
+  });
+  assert.equal(remergeWithA.localChanged, false);
+  assert.equal(remergeWithA.merged.skipSegments.series_m3a.introEnd, 95);
+  assert.equal(remergeWithA.merged.skipSegments.series_m3a.outroStart, undefined);
+  assert.equal(remergeWithA.merged.skipSegments.series_m3a.outroUpdatedAt, 2000);
+
+  // 场景 2：设备 A 在 t=4000 (> 3000) 全清双字段 -> 折叠后条目全空，转为全量删除墓碑 4000
+  const deviceANewerClear = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {},
+    mapEntryUpdatedAt: {
+      skipSegments: {
+        series_m3a: 4000,
+      },
+    },
+  });
+  const fullDeleteMerge = mergeConfigDataWithReport(deviceBEditIntro, deviceANewerClear, {
+    source: 'cloud_sync',
+    now: 5000,
+  });
+  assert.equal(fullDeleteMerge.merged.skipSegments.series_m3a, undefined);
+  assert.equal(fullDeleteMerge.merged.mapEntryUpdatedAt?.skipSegments?.series_m3a, 4000);
+});
+
+test('M3b & M2：跨键迁移保留旧字段时间戳（即使主键含旧清除时间戳）且 updateTracks 同步重映射次字幕轨道', async () => {
+  const storageMap = new Map<string, string>();
+  const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const mockStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+    clear: () => {
+      storageMap.clear();
+    },
+    key: (idx: number) => Array.from(storageMap.keys())[idx] ?? null,
+    get length() {
+      return storageMap.size;
+    },
+  } as Storage;
+  (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+
+  try {
+    const [{ usePlayerStore }, { resolveSkipSegmentsForItem }] = await Promise.all([
+      import('../src/stores/usePlayerStore'),
+      import('../src/player/skipSegmentsUtils'),
+    ]);
+
+    // --- M3b 场景 1：主键 directExisting 已带旧清除时间戳 outroUpdatedAt=1200，单集键携 outroStart(2000) ---
+    usePlayerStore.getState().importPlayerConfigs(
+      {
+        skipSegments: {
+          series_m3b: {
+            itemId: 'ep-1',
+            introEnd: 80,
+            introUpdatedAt: 1500,
+            outroUpdatedAt: 1200,
+            updatedAt: 1500,
+          },
+          item_ep_m3b: {
+            itemId: 'ep_m3b',
+            outroStart: 1320,
+            outroOffsetFromEnd: 90,
+            outroUpdatedAt: 2000,
+            updatedAt: 2000,
+          },
+        },
+      },
+      'replace'
+    );
+
+    const item = { Id: 'ep_m3b', Type: 'Episode', SeriesId: 'm3b', SeriesName: '迁移测试剧' };
+    const directExisting = usePlayerStore.getState().skipSegments.series_m3b;
+    const existingSegments = resolveSkipSegmentsForItem(
+      usePlayerStore.getState().skipSegments,
+      item
+    )?.segments;
+    assert.ok(existingSegments);
+
+    const migratedOutroTs =
+      existingSegments.outroUpdatedAt ??
+      (existingSegments.updatedAt && existingSegments.updatedAt > 0
+        ? existingSegments.updatedAt
+        : undefined);
+    const shouldMigrateOutro =
+      (directExisting?.outroStart === undefined && existingSegments.outroStart !== undefined) ||
+      (directExisting?.outroOffsetFromEnd === undefined &&
+        existingSegments.outroOffsetFromEnd !== undefined);
+    assert.equal(shouldMigrateOutro, true);
+
+    usePlayerStore.getState().setSkipSegment('series_m3b', {
+      itemId: item.Id,
+      introEnd: 92,
+      ...(directExisting?.outroStart === undefined && existingSegments.outroStart !== undefined
+        ? { outroStart: existingSegments.outroStart }
+        : {}),
+      ...(directExisting?.outroOffsetFromEnd === undefined &&
+      existingSegments.outroOffsetFromEnd !== undefined
+        ? { outroOffsetFromEnd: existingSegments.outroOffsetFromEnd }
+        : {}),
+      ...(shouldMigrateOutro && migratedOutroTs !== undefined
+        ? { outroUpdatedAt: Math.max(directExisting?.outroUpdatedAt ?? 0, migratedOutroTs) }
+        : {}),
+    });
+
+    const afterMigrateOutro = usePlayerStore.getState().skipSegments.series_m3b;
+    assert.equal(afterMigrateOutro.introEnd, 92);
+    assert.equal(afterMigrateOutro.outroStart, 1320);
+    assert.equal(afterMigrateOutro.outroOffsetFromEnd, 90);
+    // 关键：迁移片尾的时间戳必须保持原值 2000，绝不可虚高到 Date.now()
+    assert.equal(afterMigrateOutro.outroUpdatedAt, 2000);
+    assert.ok((afterMigrateOutro.introUpdatedAt || 0) > 2000);
+
+    // 远端设备在 t=2500 清除了片尾，合并后片尾应被清除而不被虚高时间戳复活
+    const mergedAfterRemoteOutroClear = mergeConfigDataWithReport(
+      makeConfig({
+        schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+        skipSegments: { series_m3b: afterMigrateOutro },
+      }),
+      makeConfig({
+        schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+        skipSegments: {
+          series_m3b: {
+            itemId: 'ep_m3b',
+            outroUpdatedAt: 2500,
+            updatedAt: 2500,
+          },
+        },
+      }),
+      { source: 'cloud_sync', now: Date.now() + 1000 }
+    );
+    assert.equal(mergedAfterRemoteOutroClear.merged.skipSegments.series_m3b.introEnd, 92);
+    assert.equal(mergedAfterRemoteOutroClear.merged.skipSegments.series_m3b.outroStart, undefined);
+    assert.equal(mergedAfterRemoteOutroClear.merged.skipSegments.series_m3b.outroUpdatedAt, 2500);
+
+    // --- M3b 场景 2（对称）：主键 directExisting 已带旧清除时间戳 introUpdatedAt=1200，单集键携 introEnd(2000) ---
+    usePlayerStore.getState().importPlayerConfigs(
+      {
+        skipSegments: {
+          series_m3b_sym: {
+            itemId: 'ep-2',
+            outroStart: 1300,
+            outroOffsetFromEnd: 85,
+            introUpdatedAt: 1200,
+            outroUpdatedAt: 1500,
+            updatedAt: 1500,
+          },
+          item_ep_m3b_sym: {
+            itemId: 'ep_m3b_sym',
+            introEnd: 88,
+            introUpdatedAt: 2000,
+            updatedAt: 2000,
+          },
+        },
+      },
+      'replace'
+    );
+
+    const itemSym = { Id: 'ep_m3b_sym', Type: 'Episode', SeriesId: 'm3b_sym' };
+    const directExistingSym = usePlayerStore.getState().skipSegments.series_m3b_sym;
+    const existingSym = resolveSkipSegmentsForItem(
+      usePlayerStore.getState().skipSegments,
+      itemSym
+    )?.segments;
+    assert.ok(existingSym);
+
+    const migratedIntroTs =
+      existingSym.introUpdatedAt ??
+      (existingSym.updatedAt && existingSym.updatedAt > 0 ? existingSym.updatedAt : undefined);
+    const shouldMigrateIntro =
+      directExistingSym?.introEnd === undefined && existingSym.introEnd !== undefined;
+    assert.equal(shouldMigrateIntro, true);
+
+    usePlayerStore.getState().setSkipSegment('series_m3b_sym', {
+      itemId: itemSym.Id,
+      outroStart: 1350,
+      outroOffsetFromEnd: 80,
+      ...(directExistingSym?.introEnd === undefined && existingSym.introEnd !== undefined
+        ? { introEnd: existingSym.introEnd }
+        : {}),
+      ...(shouldMigrateIntro && migratedIntroTs !== undefined
+        ? { introUpdatedAt: Math.max(directExistingSym?.introUpdatedAt ?? 0, migratedIntroTs) }
+        : {}),
+    });
+
+    const afterMigrateIntro = usePlayerStore.getState().skipSegments.series_m3b_sym;
+    assert.equal(afterMigrateIntro.introEnd, 88);
+    assert.equal(afterMigrateIntro.introUpdatedAt, 2000);
+    assert.equal(afterMigrateIntro.outroStart, 1350);
+
+    // --- M2：updateTracks 重映射 selectedSecondarySubtitleId，并避免与主字幕冲突或残留失效 ID ---
+    usePlayerStore.getState().resetPlayer();
+    usePlayerStore.getState().updateTracks(
+      [],
+      [
+        { id: 'emby-sub-1', type: 'subtitle', title: '简体中文', language: 'chi', isDefault: true, isExternal: false, mpvId: 1, originalIndex: 1 },
+        { id: 'emby-sub-2', type: 'subtitle', title: 'English', language: 'eng', isDefault: false, isExternal: false, mpvId: 2, originalIndex: 2 },
+      ]
+    );
+    usePlayerStore.getState().selectSubtitleTrack('emby-sub-1');
+    usePlayerStore.getState().selectSecondarySubtitleTrack('emby-sub-2');
+
+    // MPV 轨道刷新后 ID 变为 mpv-sub-*，应按 mpvId 精准重映射次字幕 ID
+    usePlayerStore.getState().updateTracks(
+      [],
+      [
+        { id: 'mpv-sub-1', type: 'subtitle', title: '简体中文', language: 'chi', isDefault: true, isExternal: false, mpvId: 1, originalIndex: 1 },
+        { id: 'mpv-sub-2', type: 'subtitle', title: 'English', language: 'eng', isDefault: false, isExternal: false, mpvId: 2, originalIndex: 2 },
+      ]
+    );
+    assert.equal(usePlayerStore.getState().selectedSubtitleId, 'mpv-sub-1');
+    assert.equal(usePlayerStore.getState().selectedSecondarySubtitleId, 'mpv-sub-2');
+
+    // 次字幕轨道消失或与主字幕重合时自动清空为 null
+    usePlayerStore.getState().updateTracks(
+      [],
+      [
+        { id: 'mpv-sub-1', type: 'subtitle', title: '简体中文', language: 'chi', isDefault: true, isExternal: false, mpvId: 1, originalIndex: 1 },
+      ]
+    );
+    assert.equal(usePlayerStore.getState().selectedSecondarySubtitleId, null);
+
+    usePlayerStore.getState().selectSecondarySubtitleTrack('mpv-sub-1');
+    usePlayerStore.getState().updateTracks(
+      [],
+      [
+        { id: 'mpv-sub-1', type: 'subtitle', title: '简体中文', language: 'chi', isDefault: true, isExternal: false, mpvId: 1, originalIndex: 1 },
+      ]
+    );
+    assert.equal(usePlayerStore.getState().selectedSecondarySubtitleId, null);
+  } finally {
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
+    }
+  }
+});

@@ -112,6 +112,9 @@ export function isSameEpisodeSlot(
   if (candidate.MediaSources?.some((ms) => ms.Id === currentItem.Id)) {
     return true;
   }
+  if (currentItem.MediaSources?.some((ms) => ms.Id === candidate.Id)) {
+    return true;
+  }
   if (
     currentItem.SeasonId &&
     candidate.SeasonId &&

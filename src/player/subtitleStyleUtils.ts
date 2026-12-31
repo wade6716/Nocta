@@ -116,6 +116,7 @@ const BITMAP_SUBTITLE_CODECS = new Set([
   'pgs',
   'pgssub',
   'hdmv_pgs_subtitle',
+  'sup',
   'dvdsub',
   'dvd_subtitle',
   'vobsub',
@@ -132,9 +133,13 @@ const TEXT_SUBTITLE_CODECS = new Set([
   'mov_text',
   'tx3g',
   'ttml',
+  'dfxp',
   'smi',
   'sami',
   'microdvd',
+  'subviewer',
+  'utf8',
+  'plain',
   'text',
 ]);
 

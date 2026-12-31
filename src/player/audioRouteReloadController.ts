@@ -51,8 +51,11 @@ export class AudioRouteReloadController {
 
   private currentAo: string | null = null;
   private pendingAudioReload = false;
-  private pauseIntentPending = false;
-  private resumeIntentPending = false;
+  private intentSeq = 0;
+  private activeIntent: { kind: 'none' | 'pause' | 'resume'; token: number } = {
+    kind: 'none',
+    token: 0,
+  };
   private inFlight = false;
   private retryForError = false;
   private debounceTimer: TimerHandle | null = null;
@@ -82,7 +85,15 @@ export class AudioRouteReloadController {
   }
 
   isPauseIntentPending(): boolean {
-    return this.pauseIntentPending;
+    return this.activeIntent.kind === 'pause';
+  }
+
+  isResumeTokenCurrent(token: number): boolean {
+    return (
+      !this.deps.getState().isDestroyed &&
+      this.activeIntent.kind === 'resume' &&
+      this.activeIntent.token === token
+    );
   }
 
   onCurrentAoObserved(raw: unknown): void {
@@ -98,17 +109,17 @@ export class AudioRouteReloadController {
     this.clearTimers();
     this.cancelResumeRace();
     this.seq += 1;
+    this.intentSeq += 1;
     this.pendingAudioReload = false;
-    this.pauseIntentPending = false;
-    this.resumeIntentPending = false;
+    this.activeIntent = { kind: 'none', token: 0 };
     this.inFlight = false;
     this.retryForError = false;
     this.currentAo = null;
   }
 
-  onPauseRequested(): void {
-    this.pauseIntentPending = true;
-    this.resumeIntentPending = false;
+  onPauseRequested(): number {
+    const token = ++this.intentSeq;
+    this.activeIntent = { kind: 'pause', token };
     this.cancelResumeRace();
     const hadPendingTimer = this.clearTimers();
     if (hadPendingTimer || this.inFlight) {
@@ -116,14 +127,25 @@ export class AudioRouteReloadController {
     }
     this.inFlight = false;
     this.seq += 1;
+    return token;
   }
 
-  onPauseSettled(): void {
-    this.pauseIntentPending = false;
+  onPauseSettled(token?: number): void {
+    if (
+      this.activeIntent.kind === 'pause' &&
+      (token === undefined || this.activeIntent.token === token)
+    ) {
+      this.activeIntent = { kind: 'none', token: 0 };
+    }
   }
 
-  onResumeSettled(): void {
-    this.resumeIntentPending = false;
+  onResumeSettled(token?: number): void {
+    if (
+      this.activeIntent.kind === 'resume' &&
+      (token === undefined || this.activeIntent.token === token)
+    ) {
+      this.activeIntent = { kind: 'none', token: 0 };
+    }
   }
 
   handleAudioRouteChanged(reason = 'audio_route_changed'): void {
@@ -150,6 +172,8 @@ export class AudioRouteReloadController {
     const state = this.deps.getState();
     if (
       this.pendingAudioReload &&
+      !this.inFlight &&
+      this.debounceTimer === null &&
       !state.isDestroyed &&
       state.isInitialized &&
       !this.isEffectivelyPaused(state) &&
@@ -165,16 +189,21 @@ export class AudioRouteReloadController {
    * 若需要重载 AO（暂停期间发生过路由变更或 `current-ao` 跌落至空/`null`），
    * 则以有界超时（默认 `<= 350ms`）等待重载，快速完成时无缝衔接首音节，慢速蓝牙握手时绝不阻塞画面恢复。
    */
-  async prepareResumeBeforeUnpause(): Promise<{ triggered: boolean; timedOut: boolean }> {
+  async prepareResumeBeforeUnpause(): Promise<{
+    triggered: boolean;
+    timedOut: boolean;
+    token: number;
+  }> {
     const state = this.deps.getState();
     if (!state.isInitialized || state.isDestroyed) {
-      return { triggered: false, timedOut: false };
+      return { triggered: false, timedOut: false, token: 0 };
     }
-    this.pauseIntentPending = false;
-    this.resumeIntentPending = true;
+    const token = ++this.intentSeq;
+    this.activeIntent = { kind: 'resume', token };
+    this.cancelResumeRace();
 
     if (state.isLoading || state.awaitingFileLoaded) {
-      return { triggered: false, timedOut: false };
+      return { triggered: false, timedOut: false, token };
     }
 
     const runSeq = ++this.seq;
@@ -196,7 +225,7 @@ export class AudioRouteReloadController {
         currentAo: this.currentAo,
       })
     ) {
-      return { triggered: false, timedOut: false };
+      return { triggered: false, timedOut: false, token };
     }
 
     let triggered = false;
@@ -222,7 +251,7 @@ export class AudioRouteReloadController {
     })();
 
     const timedOut = await this.raceWithTimeout(workPromise, this.resumeTimeoutMs);
-    return { triggered, timedOut };
+    return { triggered, timedOut, token };
   }
 
   /**
@@ -252,7 +281,10 @@ export class AudioRouteReloadController {
   }
 
   private isEffectivelyPaused(state: AudioRouteReloadStateSnapshot): boolean {
-    return (state.paused && !this.resumeIntentPending) || this.pauseIntentPending;
+    return (
+      (state.paused && this.activeIntent.kind !== 'resume') ||
+      this.activeIntent.kind === 'pause'
+    );
   }
 
   private isStaleOrStopped(expectedSeq: number): boolean {
@@ -271,7 +303,7 @@ export class AudioRouteReloadController {
       !state.isDestroyed &&
       !state.isLoading &&
       !state.awaitingFileLoaded &&
-      (state.paused || this.pauseIntentPending)
+      (state.paused || this.activeIntent.kind === 'pause')
     ) {
       this.pendingAudioReload = true;
     }

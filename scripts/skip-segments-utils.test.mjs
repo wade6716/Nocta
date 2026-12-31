@@ -357,3 +357,59 @@ test('seriesYear guard prevents same-title remake collisions while ignoring Epis
   assert.ok(episodeWithoutSeriesYear);
   assert.equal(episodeWithoutSeriesYear.segments.introEnd, 85);
 });
+
+test('cross-key migration preserves original field timestamps even when primary key carries an older field-clear timestamp', () => {
+  // 主键 series_mig 已记录旧的片尾清除时间戳 outroUpdatedAt=1200，而单集键在 t=2000 标记了片尾
+  const skipSegments = {
+    series_mig: {
+      itemId: 'ep-1',
+      introEnd: 80,
+      introUpdatedAt: 1500,
+      outroUpdatedAt: 1200,
+      updatedAt: 1500,
+    },
+    item_ep_mig: {
+      itemId: 'ep_mig',
+      outroStart: 1320,
+      outroOffsetFromEnd: 90,
+      outroUpdatedAt: 2000,
+      updatedAt: 2000,
+    },
+  };
+
+  const resolved = resolveSkipSegmentsForItem(skipSegments, {
+    Id: 'ep_mig',
+    Type: 'Episode',
+    SeriesId: 'mig',
+  });
+  assert.ok(resolved);
+  assert.equal(resolved.segments.outroStart, 1320);
+  assert.equal(resolved.segments.outroOffsetFromEnd, 90);
+  assert.equal(resolved.segments.outroUpdatedAt, 2000);
+
+  // 模拟 handleMarkIntroEnd 迁移逻辑：即使 directExisting.outroUpdatedAt 已存在(1200)，仍显式保留 max(1200, 2000)=2000
+  const directExisting = skipSegments.series_mig;
+  const migratedOutroTs = resolved.segments.outroUpdatedAt;
+  const migratedEntry = {
+    ...directExisting,
+    itemId: 'ep_mig',
+    introEnd: 92,
+    introUpdatedAt: 99999,
+    outroStart: resolved.segments.outroStart,
+    outroOffsetFromEnd: resolved.segments.outroOffsetFromEnd,
+    outroUpdatedAt: Math.max(directExisting.outroUpdatedAt ?? 0, migratedOutroTs),
+    updatedAt: 99999,
+  };
+  assert.equal(migratedEntry.outroUpdatedAt, 2000);
+
+  // 另一设备在 t=2500 清除了片尾 -> 合并后片尾应被清除而不因时间戳虚高复活
+  const merged = mergeSkipSegmentEntries(migratedEntry, {
+    itemId: 'ep_mig',
+    outroUpdatedAt: 2500,
+    updatedAt: 2500,
+  });
+  assert.equal(merged.introEnd, 92);
+  assert.equal(merged.outroStart, undefined);
+  assert.equal(merged.outroOffsetFromEnd, undefined);
+  assert.equal(merged.outroUpdatedAt, 2500);
+});

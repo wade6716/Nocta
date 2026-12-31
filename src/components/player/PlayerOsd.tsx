@@ -366,10 +366,20 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
     showSkipMenu ||
     showSeekStepMenu;
 
+  const closeAllDropdowns = () => {
+    setShowRateMenu(false);
+    setShowAudioMenu(false);
+    setShowSubtitleMenu(false);
+    setShowSourceMenu(false);
+    setShowSkipMenu(false);
+    setShowSeekStepMenu(false);
+  };
+
   useEffect(() => {
     if (!visible) {
       topBarHoveredRef.current = false;
       bottomBarHoveredRef.current = false;
+      closeAllDropdowns();
     }
     onOsdHoverChangeRef.current?.(
       visible && (topBarHoveredRef.current || bottomBarHoveredRef.current || isAnyDropdownOpen)
@@ -452,15 +462,6 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [hoverPosition, setHoverPosition] = useState<number>(0);
   const progressBarRef = useRef<HTMLDivElement | null>(null);
-
-  const closeAllDropdowns = () => {
-    setShowRateMenu(false);
-    setShowAudioMenu(false);
-    setShowSubtitleMenu(false);
-    setShowSourceMenu(false);
-    setShowSkipMenu(false);
-    setShowSeekStepMenu(false);
-  };
 
   useEffect(() => {
     setCustomSeekStepInput(String(seekStepSeconds));

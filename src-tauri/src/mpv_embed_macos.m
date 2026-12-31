@@ -28,6 +28,13 @@ static double g_last_mouse_x = 0.0;
 static double g_last_mouse_y = 0.0;
 static CFTimeInterval g_last_mouse_emit_at = 0.0;
 static BOOL g_last_sync_fullscreen = NO;
+static NSInteger g_last_notch_anchor_window_number = 0;
+static __weak NSWindow *g_last_masked_mpv_window = nil;
+static BOOL g_last_masked_fullscreen = NO;
+static CGFloat g_last_masked_radius = -1.0;
+static NSUInteger g_last_masked_subview_count = NSUIntegerMax;
+static NSUInteger g_last_masked_sublayer_count = NSUIntegerMax;
+static NSSize g_last_masked_size = {0.0, 0.0};
 
 // 传统无边框全屏（Legacy Borderless Fullscreen）状态与进入前窗口快照
 static BOOL g_legacy_fullscreen_active = NO;
@@ -52,7 +59,16 @@ static BOOL g_allow_app_icon_update = NO;
 
 int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen);
 static void sync_mpv_window(BOOL forceReorder);
-static void sync_notch_backdrop_window(NSWindow *parent);
+static void sync_notch_backdrop_window(NSWindow *parent, BOOL forceReorder);
+
+static void reset_mpv_corner_mask_cache(void) {
+    g_last_masked_mpv_window = nil;
+    g_last_masked_fullscreen = NO;
+    g_last_masked_radius = -1.0;
+    g_last_masked_subview_count = NSUIntegerMax;
+    g_last_masked_sublayer_count = NSUIntegerMax;
+    g_last_masked_size = NSMakeSize(0.0, 0.0);
+}
 
 @implementation NSApplication (NoctaIconGuard)
 
@@ -338,6 +354,7 @@ static NSWindow *ensure_notch_backdrop_window(void) {
 }
 
 static void hide_notch_backdrop_window(void) {
+    g_last_notch_anchor_window_number = 0;
     if (!g_notch_backdrop_window) {
         return;
     }
@@ -350,7 +367,7 @@ static void hide_notch_backdrop_window(void) {
     }
 }
 
-static void sync_notch_backdrop_window(NSWindow *parent) {
+static void sync_notch_backdrop_window(NSWindow *parent, BOOL forceReorder) {
     if (!parent || !g_legacy_fullscreen_active || parent != g_configured_main_window) {
         hide_notch_backdrop_window();
         return;
@@ -372,11 +389,16 @@ static void sync_notch_backdrop_window(NSWindow *parent) {
         topInset + 1.0
     );
 
-    [backdrop setLevel:[parent level]];
-    if (!NSEqualRects([backdrop frame], stripFrame)) {
+    BOOL levelChanged = ([backdrop level] != [parent level]);
+    if (levelChanged) {
+        [backdrop setLevel:[parent level]];
+    }
+    BOOL frameChanged = !NSEqualRects([backdrop frame], stripFrame);
+    if (frameChanged) {
         [backdrop setFrame:stripFrame display:YES];
     }
-    if ([backdrop parentWindow] != parent) {
+    BOOL parentChanged = ([backdrop parentWindow] != parent);
+    if (parentChanged) {
         NSWindow *oldParent = [backdrop parentWindow];
         if (oldParent) {
             [oldParent removeChildWindow:backdrop];
@@ -386,7 +408,14 @@ static void sync_notch_backdrop_window(NSWindow *parent) {
     NSInteger anchorNumber = (g_mpv_window && [g_mpv_window isVisible])
         ? [g_mpv_window windowNumber]
         : [parent windowNumber];
-    [backdrop orderWindow:NSWindowBelow relativeTo:anchorNumber];
+    BOOL wasHidden = ![backdrop isVisible];
+    BOOL anchorChanged = (g_last_notch_anchor_window_number != anchorNumber);
+    // 仅在首次显示、窗口几何/层级/锚点变化或显式强制重排时调用 orderWindow:relativeTo:，
+    // 严禁在定时巡检中高频触发全局 WindowServer Z 序事务拖慢外接显示器交互。
+    if (forceReorder || parentChanged || frameChanged || levelChanged || wasHidden || anchorChanged) {
+        [backdrop orderWindow:NSWindowBelow relativeTo:anchorNumber];
+        g_last_notch_anchor_window_number = anchorNumber;
+    }
 }
 
 // 恢复 Tauri Overlay 标题栏交通灯位置（与 wry::inset_traffic_lights { x: 16, y: 18 } 算法 100% 幂等对齐）
@@ -566,30 +595,54 @@ static BOOL is_parent_fullscreen_active(NSWindow *parent) {
     return (([parent styleMask] & NSWindowStyleMaskFullScreen) != 0);
 }
 
-static void apply_mpv_window_corner_mask(NSWindow *parent, NSWindow *mpv_window) {
+static void apply_mpv_window_corner_mask(NSWindow *parent, NSWindow *mpv_window, BOOL force) {
     if (!parent || !mpv_window) {
         return;
     }
 
     BOOL isFullScreen = is_parent_fullscreen_active(parent);
     CGFloat radius = isFullScreen ? 0.0 : detect_parent_corner_radius(parent);
-
-    if ([mpv_window isOpaque]) {
-        [mpv_window setOpaque:NO];
-    }
-    NSColor *clearColor = [NSColor clearColor];
-    if (![[mpv_window backgroundColor] isEqual:clearColor]) {
-        [mpv_window setBackgroundColor:clearColor];
-    }
+    // 全屏态无圆角裁剪（radius == 0），设为不透明黑底以启用 WindowServer 遮挡剔除，避免每帧混合主屏底层桌面/后台窗口；
+    // 窗口态必须保持 opaque = NO + clearColor，配合连续圆角 CALayer 杜绝窗口四角露黑直角。
+    BOOL desiredOpaque = isFullScreen;
+    NSColor *desiredBgColor = desiredOpaque ? [NSColor blackColor] : [NSColor clearColor];
 
     NSView *contentView = [mpv_window contentView];
     if (!contentView) {
         return;
     }
+    CALayer *contentLayer = [contentView layer];
+    NSUInteger subviewCount = [[contentView subviews] count];
+    NSUInteger sublayerCount = contentLayer ? [[contentLayer sublayers] count] : NSUIntegerMax;
+    NSSize contentSize = [contentView bounds].size;
+
+    BOOL cacheMatches =
+        !force &&
+        contentLayer != nil &&
+        [contentView wantsLayer] &&
+        g_last_masked_mpv_window == mpv_window &&
+        g_last_masked_fullscreen == isFullScreen &&
+        fabs(g_last_masked_radius - radius) <= 0.01 &&
+        g_last_masked_subview_count == subviewCount &&
+        g_last_masked_sublayer_count == sublayerCount &&
+        fabs(g_last_masked_size.width - contentSize.width) <= 0.5 &&
+        fabs(g_last_masked_size.height - contentSize.height) <= 0.5 &&
+        [mpv_window isOpaque] == desiredOpaque;
+    if (cacheMatches) {
+        return;
+    }
+
+    if ([mpv_window isOpaque] != desiredOpaque) {
+        [mpv_window setOpaque:desiredOpaque];
+    }
+    if (![[mpv_window backgroundColor] isEqual:desiredBgColor]) {
+        [mpv_window setBackgroundColor:desiredBgColor];
+    }
+
     if (![contentView wantsLayer]) {
         [contentView setWantsLayer:YES];
     }
-    CALayer *contentLayer = [contentView layer];
+    contentLayer = [contentView layer];
     if (!contentLayer) {
         return;
     }
@@ -618,6 +671,13 @@ static void apply_mpv_window_corner_mask(NSWindow *parent, NSWindow *mpv_window)
     }
 
     [CATransaction commit];
+
+    g_last_masked_mpv_window = mpv_window;
+    g_last_masked_fullscreen = isFullScreen;
+    g_last_masked_radius = radius;
+    g_last_masked_subview_count = [[contentView subviews] count];
+    g_last_masked_sublayer_count = [[contentLayer sublayers] count];
+    g_last_masked_size = contentSize;
 }
 
 static void reorder_mpv_window_below(void) {
@@ -712,6 +772,7 @@ static void start_monitoring_player_mouse_move(void) {
 }
 
 static void sync_mpv_window(BOOL forceReorder) {
+    BOOL shouldReorderNotch = forceReorder;
     if (g_parent_window && g_mpv_window) {
         NSRect targetFrame = [g_parent_window frame];
         BOOL frameChanged = !NSEqualRects([g_mpv_window frame], targetFrame);
@@ -724,13 +785,15 @@ static void sync_mpv_window(BOOL forceReorder) {
         BOOL fsChanged = (currentFs != g_last_sync_fullscreen);
         g_last_sync_fullscreen = currentFs;
 
-        apply_mpv_window_corner_mask(g_parent_window, g_mpv_window);
+        BOOL forceMask = forceReorder || frameChanged || parentChanged || fsChanged;
+        apply_mpv_window_corner_mask(g_parent_window, g_mpv_window, forceMask);
         sync_window_shadows();
         if (forceReorder || parentChanged || frameChanged || levelChanged || fsChanged) {
             reorder_mpv_window_below();
+            shouldReorderNotch = YES;
         }
     }
-    sync_notch_backdrop_window(g_configured_main_window);
+    sync_notch_backdrop_window(g_configured_main_window, shouldReorderNotch);
 }
 
 static NSWindow *find_mpv_window(NSWindow *parent, NSString *title) {
@@ -846,18 +909,22 @@ int nocta_attach_mpv_window(void *parent_ptr, const char *title_ptr) {
     g_mpv_window = mpv_window;
     [parent setAcceptsMouseMovedEvents:YES];
     observe_parent_window(parent);
-    start_monitoring_player_mouse_move();
+    // 仅在应用处于前台激活态时挂载全局鼠标移动监听；失焦切至外接屏其他应用时自动暂停避免高频 Mach IPC 唤醒
+    if ([NSApp isActive]) {
+        start_monitoring_player_mouse_move();
+    } else {
+        stop_monitoring_player_mouse_move();
+    }
     sync_mpv_window(YES);
 
-    reorder_mpv_window_below();
-    sync_notch_backdrop_window(parent);
     if ([NSApp isActive]) {
         [parent makeKeyAndOrderFront:nil];
     }
     ensure_webview_first_responder(parent);
 
+    // 实时同步已由 NSWindow/NSApplication 通知即时驱动；低频 1Hz 兜底巡检且内部严格脏检查，稳态下零 WindowServer 事务
     if (!g_sync_timer) {
-        g_sync_timer = [NSTimer scheduledTimerWithTimeInterval:0.2
+        g_sync_timer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                                        repeats:YES
                                                          block:^(__unused NSTimer *timer) {
             sync_mpv_window(NO);
@@ -872,6 +939,7 @@ void nocta_detach_mpv_window(void) {
     g_sync_timer = nil;
     stop_observing_parent_window();
     stop_monitoring_player_mouse_move();
+    reset_mpv_corner_mask_cache();
 
     if (g_mpv_window) {
         [g_mpv_window setHasShadow:NO];
@@ -891,7 +959,7 @@ void nocta_detach_mpv_window(void) {
 
     g_parent_window = nil;
     g_mpv_window = nil;
-    sync_notch_backdrop_window(g_configured_main_window);
+    sync_notch_backdrop_window(g_configured_main_window, YES);
 }
 
 void nocta_register_fullscreen_callback(NoctaFullscreenCallback cb) {
@@ -992,6 +1060,10 @@ int nocta_set_legacy_fullscreen(void *window_ptr, int fullscreen) {
 
         hide_notch_backdrop_window();
         apply_fullscreen_presentation_options(NO);
+        // 退回窗口态前立即恢复透明背景与圆角遮罩，避免缩放首帧露出黑色直角
+        if (g_mpv_window) {
+            apply_mpv_window_corner_mask(window, g_mpv_window, YES);
+        }
 
         NSView *contentView = [window contentView];
         NSWindowStyleMask restoreMask = g_legacy_fs_saved_style_mask != 0
@@ -1111,12 +1183,14 @@ void nocta_configure_main_window(void *window_ptr) {
                              queue:queue
                         usingBlock:restoreFocusBlock];
 
-    // Cmd+Tab 切走时自动恢复系统默认菜单栏与 Dock；切回 Nocta 时重新恢复全屏沉浸态
+    // Cmd+Tab 或点击外接屏其他应用时，暂停全局鼠标移动监听并恢复系统默认菜单栏与 Dock；
+    // 切回 Nocta 时重新恢复鼠标唤醒与全屏沉浸态。
     g_app_resign_active_observer =
         [center addObserverForName:NSApplicationDidResignActiveNotification
                             object:NSApp
                              queue:queue
                         usingBlock:^(__unused NSNotification *note) {
+        stop_monitoring_player_mouse_move();
         if (g_legacy_fullscreen_active) {
             apply_fullscreen_presentation_options(NO);
         }
@@ -1127,6 +1201,9 @@ void nocta_configure_main_window(void *window_ptr) {
                             object:NSApp
                              queue:queue
                         usingBlock:^(NSNotification *note) {
+        if (g_parent_window && g_mpv_window) {
+            start_monitoring_player_mouse_move();
+        }
         if (g_legacy_fullscreen_active) {
             apply_fullscreen_presentation_options(YES);
             sync_mpv_window(YES);

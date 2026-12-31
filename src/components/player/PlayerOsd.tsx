@@ -751,7 +751,11 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
           >
             {danmakuCount !== undefined && danmakuCount > 0 ? (
               <>
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <span
+                  className={`w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0 ${
+                    visible ? 'animate-pulse' : ''
+                  }`}
+                />
                 <span className="tabular-nums font-medium text-emerald-300">
                   {danmakuCount.toLocaleString()} 弹幕
                 </span>
@@ -1036,7 +1040,9 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                     }
                   >
                     {isNextEpisodeBusy ? (
-                      <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                      <Loader2
+                        className={`w-4 h-4 shrink-0 ${visible ? 'animate-spin' : ''}`}
+                      />
                     ) : (
                       <SkipForward className="w-4 h-4 shrink-0" />
                     )}
@@ -1249,7 +1255,9 @@ const PlayerOsdComponent: React.FC<PlayerOsdProps> = ({
                 }`}
                 title="网络与代理"
               >
-                <ArrowDown className="w-3 h-3 shrink-0 animate-pulse text-white/85" />
+                <ArrowDown
+                  className={`w-3 h-3 shrink-0 text-white/85 ${visible ? 'animate-pulse' : ''}`}
+                />
                 <span className="tabular-nums">
                   {(!networkSpeed || networkSpeed <= 0) && Boolean(telemetry?.isSeeking)
                     ? '定位中'

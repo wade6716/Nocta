@@ -19,6 +19,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
   private _volume = 100;
   private _playbackRate = 1.0;
   private _paused = true;
+  private _isSeeking = false;
+  private _lastTelemetry: PlayerTelemetry = { hwdecCurrent: 'browser', isSeeking: false };
 
   private timeUpdateListeners: Set<(currentTime: number, duration: number) => void> = new Set();
   private stateChangeListeners: Set<(state: PlayerState) => void> = new Set();
@@ -97,6 +99,10 @@ export class Html5PlayerEngine implements IPlayerEngine {
 
     this.video.onplaying = () => {
       this._paused = false;
+      if (this._isSeeking && (!this.video || !this.video.seeking)) {
+        this._isSeeking = false;
+        this.emitTelemetry({ isSeeking: false });
+      }
       this.setState('playing');
     };
 
@@ -119,10 +125,18 @@ export class Html5PlayerEngine implements IPlayerEngine {
       if (this.seekGuard && !this.seekGuard.sawSeeking) {
         this.seekGuard = { ...this.seekGuard, sawSeeking: true };
       }
+      if (!this._isSeeking) {
+        this._isSeeking = true;
+        this.emitTelemetry({ isSeeking: true });
+      }
     };
 
     this.video.onseeked = () => {
       if (!this.video || this.video.seeking) return;
+      if (this._isSeeking) {
+        this._isSeeking = false;
+        this.emitTelemetry({ isSeeking: false });
+      }
       this.seekGuard = null;
       const cur = this.video.currentTime;
       this._currentTime = cur;
@@ -188,6 +202,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
     this._currentTime = 0;
     this._lastConfirmedTime = null;
     this.seekGuard = null;
+    this._isSeeking = false;
+    this._lastTelemetry = { hwdecCurrent: 'browser', isSeeking: false };
     this._duration = 0;
     this.clearSubtitleTrackElement();
     this.startSpeedPolling();
@@ -257,6 +273,10 @@ export class Html5PlayerEngine implements IPlayerEngine {
     const confirmedTime = this._lastConfirmedTime ?? this._currentTime;
     const originSec = this.seekGuard ? this.seekGuard.originSec : confirmedTime;
     this.seekGuard = createSeekTimePosGuard(originSec, targetSeconds, Date.now());
+    if (!this._isSeeking) {
+      this._isSeeking = true;
+      this.emitTelemetry({ isSeeking: true });
+    }
     this.video.currentTime = targetSeconds;
     this._currentTime = targetSeconds;
   }
@@ -364,16 +384,23 @@ export class Html5PlayerEngine implements IPlayerEngine {
           speed = (deltaSec * (this.mediaBitrateBps / 8)) / dt;
         }
         const cacheDur = Math.max(0, maxBufferedEnd - (this.video.currentTime || 0));
-        this.telemetryListeners.forEach((cb) =>
-          cb({
-            hwdecCurrent: 'browser',
-            bufferedEnd: maxBufferedEnd,
-            cacheDuration: cacheDur,
-          })
-        );
+        this.emitTelemetry({
+          hwdecCurrent: 'browser',
+          bufferedEnd: maxBufferedEnd,
+          cacheDuration: cacheDur,
+        });
       }
       this.networkSpeedListeners.forEach((cb) => cb(speed));
     }, 1000);
+  }
+
+  private emitTelemetry(patch: Partial<PlayerTelemetry>) {
+    this._lastTelemetry = {
+      ...this._lastTelemetry,
+      ...patch,
+      isSeeking: this._isSeeking,
+    };
+    this.telemetryListeners.forEach((cb) => cb({ ...this._lastTelemetry }));
   }
 
   private stopSpeedPolling() {
@@ -389,6 +416,8 @@ export class Html5PlayerEngine implements IPlayerEngine {
     this.stopSpeedPolling();
     this.clearSubtitleTrackElement();
     this.seekGuard = null;
+    this._isSeeking = false;
+    this._lastTelemetry = { hwdecCurrent: 'browser', isSeeking: false };
     this._lastConfirmedTime = null;
     if (this.video) {
       this.video.pause();

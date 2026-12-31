@@ -663,3 +663,123 @@ export function shouldReloadAudioOnResume(params: {
   const normalized = params.currentAo.trim().toLowerCase();
   return normalized === '' || normalized === 'null';
 }
+
+export interface BufferStallGuardParams {
+  now: number;
+  isBuffering: boolean;
+  hasFirstFrame: boolean;
+  paused: boolean;
+  isLoadingVideo: boolean;
+  hasError: boolean;
+  isSeeking: boolean;
+  hasQueuedDeltaSeek: boolean;
+  hasPendingSeek: boolean;
+  fastForwardActive: boolean;
+  lastSeekIssuedAt: number;
+  lastSeekCompletedAt: number;
+  lastFastForwardEndedAt?: number;
+  seekIssueGraceMs?: number;
+  seekSettleGraceMs?: number;
+  fastForwardGraceMs?: number;
+}
+
+export interface EvaluateBufferStallEpisodeParams extends BufferStallGuardParams {
+  prevStallTimestamps: readonly number[];
+  windowMs?: number;
+  minStallIntervalMs?: number;
+  congestedThreshold?: number;
+}
+
+export interface EvaluateBufferStallEpisodeResult {
+  ignoreForLineSwitch: boolean;
+  nextStallTimestamps: number[];
+  shouldPromptImmediateCongestion: boolean;
+  shouldScheduleLongStallTimer: boolean;
+}
+
+/**
+ * 判断当前 `isBuffering` 是否由用户主动快进/快退/拖拽进度条/临时长按倍速及其落地后的短暂重填缓冲引起：
+ * - 处于底层 `seeking`、方向键步进防抖未落盘、`pendingSeek` 寻址监控或长按临时倍速期间一律视为用户跳转操作；
+ * - 距最近一次发起 Seek `<= 4.5s` 或距底层 `seeking` 刚结束 `<= 2.5s`（新 Range 解复用器首轮填队列期）同样豁免，
+ *   防止多次快进跳出已缓存区间时误判为“线路连续缓冲拥堵”。
+ */
+export function isSeekOrFastForwardBuffering(params: BufferStallGuardParams): boolean {
+  const seekIssueGraceMs = params.seekIssueGraceMs ?? 4500;
+  const seekSettleGraceMs = params.seekSettleGraceMs ?? 2500;
+  const fastForwardGraceMs = params.fastForwardGraceMs ?? 1500;
+
+  if (
+    params.isSeeking ||
+    params.hasQueuedDeltaSeek ||
+    params.hasPendingSeek ||
+    params.fastForwardActive
+  ) {
+    return true;
+  }
+  if (params.lastSeekIssuedAt > 0 && params.now - params.lastSeekIssuedAt <= seekIssueGraceMs) {
+    return true;
+  }
+  if (
+    params.lastSeekCompletedAt > 0 &&
+    params.now - params.lastSeekCompletedAt <= seekSettleGraceMs
+  ) {
+    return true;
+  }
+  const ffEndedAt = params.lastFastForwardEndedAt ?? 0;
+  if (ffEndedAt > 0 && params.now - ffEndedAt <= fastForwardGraceMs) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 评估播放途中自然网络缓冲卡顿（用于多备用线路择优切换提醒）：
+ * - 严格过滤所有 Seek / 快进 / 临时倍速引起的正常分段重拉流缓冲，绝不写入卡顿计数或启动慢缓冲计时器；
+ * - 对同一卡顿事件内的亚秒级状态抖动按 `minStallIntervalMs`（默认 1.5s）去重；
+ * - 仅当正常连续观影途中在 `windowMs`（默认 35s）内发生 `>= 3` 次独立断流卡顿时提示“连续缓冲拥堵”，
+ *   否则交由外层 `6.5s` 单次长卡顿定时器兜底并在触发前二次复核非 Seek 状态。
+ */
+export function evaluateBufferStallEpisode(
+  params: EvaluateBufferStallEpisodeParams
+): EvaluateBufferStallEpisodeResult {
+  const windowMs = params.windowMs ?? 35_000;
+  const minStallIntervalMs = params.minStallIntervalMs ?? 1500;
+  const congestedThreshold = params.congestedThreshold ?? 3;
+  const pruned = params.prevStallTimestamps.filter((t) => params.now - t <= windowMs);
+
+  if (
+    !params.isBuffering ||
+    !params.hasFirstFrame ||
+    params.paused ||
+    params.isLoadingVideo ||
+    params.hasError ||
+    isSeekOrFastForwardBuffering(params)
+  ) {
+    return {
+      ignoreForLineSwitch: true,
+      nextStallTimestamps: pruned,
+      shouldPromptImmediateCongestion: false,
+      shouldScheduleLongStallTimer: false,
+    };
+  }
+
+  const lastStallAt = pruned.length > 0 ? pruned[pruned.length - 1] : 0;
+  const isDistinctEpisode = lastStallAt <= 0 || params.now - lastStallAt >= minStallIntervalMs;
+  const nextStallTimestamps = isDistinctEpisode ? [...pruned, params.now] : pruned;
+
+  if (nextStallTimestamps.length >= congestedThreshold) {
+    return {
+      ignoreForLineSwitch: false,
+      nextStallTimestamps,
+      shouldPromptImmediateCongestion: true,
+      shouldScheduleLongStallTimer: false,
+    };
+  }
+
+  return {
+    ignoreForLineSwitch: false,
+    nextStallTimestamps,
+    shouldPromptImmediateCongestion: false,
+    shouldScheduleLongStallTimer: true,
+  };
+}

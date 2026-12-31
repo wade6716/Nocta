@@ -26,12 +26,30 @@ export const DanmakuLayer: React.FC<DanmakuLayerProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const danmakuInstanceRef = useRef<Danmaku | null>(null);
+  const latestPropsRef = useRef({
+    visible,
+    speed,
+    opacity,
+    area,
+    maxLines,
+    bottomMargin,
+  });
+  latestPropsRef.current = {
+    visible,
+    speed,
+    opacity,
+    area,
+    maxLines,
+    bottomMargin,
+  };
 
-  // 初始化或当 comments/bridge 引用变动时重建弹幕实例
+  // 初始化或当 comments/bridge 引用变动时重建弹幕实例；
+  // 无弹幕时不创建全屏 Retina Canvas 与 120Hz rAF clearRect 空转循环，降低透明 WebView 合成开销
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container || comments.length === 0) return;
 
+    const current = latestPropsRef.current;
     let resizeObserver: ResizeObserver | null = null;
     try {
       const instance = new Danmaku({
@@ -39,14 +57,14 @@ export const DanmakuLayer: React.FC<DanmakuLayerProps> = ({
         media: bridge,
         comments: comments as any,
         engine: 'canvas',
-        speed,
-        area,
-        opacity,
-        maxLines,
-        bottomMargin,
+        speed: current.speed,
+        area: current.area,
+        opacity: current.opacity,
+        maxLines: current.maxLines,
+        bottomMargin: current.bottomMargin,
       });
 
-      if (!visible) {
+      if (!current.visible) {
         instance.hide();
       }
 

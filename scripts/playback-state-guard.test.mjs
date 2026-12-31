@@ -9,9 +9,11 @@ import {
   decideAudioRouteReloadAction,
   decideMidSeekRecoveryAction,
   decideStallRecoveryAction,
+  evaluateBufferStallEpisode,
   evaluateSeekTimePosGuard,
   hasSeekPositionConverged,
   isLikelyPostSeekPosition,
+  isSeekOrFastForwardBuffering,
   resolveMpvSeekMode,
   shouldDanmakuRun,
   shouldExitInitialLoading,
@@ -1527,4 +1529,143 @@ test('AudioRouteReloadController: onResumeUnpaused(false) triggers resume-post-u
 
   assert.equal(reloadCalls, 1);
   assert.deepEqual(errorReasons, ['resume-post-unpause']);
+});
+
+test('evaluateBufferStallEpisode ignores repeated fast-forwards, post-seek refills, and temporary 2.5x fast-forward', () => {
+  let stallTimes = [];
+
+  // 连续 5 次按快进/拖拽进度条触发新 Range 缓冲：每次都不应计入卡顿次数，也不应启动慢缓冲切线计时器
+  for (let i = 0; i < 5; i++) {
+    const seekAt = 10_000 + i * 3000;
+    const res = evaluateBufferStallEpisode({
+      now: seekAt + 350,
+      isBuffering: true,
+      hasFirstFrame: true,
+      paused: false,
+      isLoadingVideo: false,
+      hasError: false,
+      isSeeking: i % 2 === 0,
+      hasQueuedDeltaSeek: false,
+      hasPendingSeek: false,
+      fastForwardActive: false,
+      lastSeekIssuedAt: seekAt,
+      lastSeekCompletedAt: 0,
+      prevStallTimestamps: stallTimes,
+    });
+    stallTimes = res.nextStallTimestamps;
+    assert.equal(res.ignoreForLineSwitch, true);
+    assert.equal(res.shouldPromptImmediateCongestion, false);
+    assert.equal(res.shouldScheduleLongStallTimer, false);
+  }
+  assert.equal(stallTimes.length, 0);
+
+  // 底层 seeking 刚结束 1.2s 内发生解复用器首轮重填（paused-for-cache 闪动）同样豁免
+  const postSeekRes = evaluateBufferStallEpisode({
+    now: 40_000,
+    isBuffering: true,
+    hasFirstFrame: true,
+    paused: false,
+    isLoadingVideo: false,
+    hasError: false,
+    isSeeking: false,
+    hasQueuedDeltaSeek: false,
+    hasPendingSeek: false,
+    fastForwardActive: false,
+    lastSeekIssuedAt: 32_000,
+    lastSeekCompletedAt: 38_800,
+    prevStallTimestamps: stallTimes,
+  });
+  assert.equal(postSeekRes.ignoreForLineSwitch, true);
+  assert.equal(postSeekRes.nextStallTimestamps.length, 0);
+
+  // 长按右方向键 2.5x 倍速及松手后 1.5s 宽限期内豁免
+  assert.equal(
+    isSeekOrFastForwardBuffering({
+      now: 50_000,
+      isBuffering: true,
+      hasFirstFrame: true,
+      paused: false,
+      isLoadingVideo: false,
+      hasError: false,
+      isSeeking: false,
+      hasQueuedDeltaSeek: false,
+      hasPendingSeek: false,
+      fastForwardActive: false,
+      lastSeekIssuedAt: 0,
+      lastSeekCompletedAt: 0,
+      lastFastForwardEndedAt: 49_000,
+    }),
+    true
+  );
+});
+
+test('evaluateBufferStallEpisode deduplicates sub-second flickers and prompts after 3 genuine mid-playback stalls', () => {
+  const baseParams = {
+    isBuffering: true,
+    hasFirstFrame: true,
+    paused: false,
+    isLoadingVideo: false,
+    hasError: false,
+    isSeeking: false,
+    hasQueuedDeltaSeek: false,
+    hasPendingSeek: false,
+    fastForwardActive: false,
+    lastSeekIssuedAt: 10_000,
+    lastSeekCompletedAt: 11_000,
+  };
+
+  // 正常播放至 25s（早已过上次 Seek 宽限期）发生第 1 次真实断流卡顿 -> 记 1 次并启动 6.5s 长缓冲计时器
+  const s1 = evaluateBufferStallEpisode({
+    ...baseParams,
+    now: 25_000,
+    prevStallTimestamps: [],
+  });
+  assert.equal(s1.ignoreForLineSwitch, false);
+  assert.equal(s1.nextStallTimestamps.length, 1);
+  assert.equal(s1.shouldPromptImmediateCongestion, false);
+  assert.equal(s1.shouldScheduleLongStallTimer, true);
+
+  // 500ms 内同一卡顿微抖动 -> 去重不重复累加
+  const s1Flicker = evaluateBufferStallEpisode({
+    ...baseParams,
+    now: 25_500,
+    prevStallTimestamps: s1.nextStallTimestamps,
+  });
+  assert.equal(s1Flicker.nextStallTimestamps.length, 1);
+  assert.equal(s1Flicker.shouldPromptImmediateCongestion, false);
+
+  // 第 2 次真实卡顿（t=34s）-> 记 2 次，仍不立即弹拥堵
+  const s2 = evaluateBufferStallEpisode({
+    ...baseParams,
+    now: 34_000,
+    prevStallTimestamps: s1Flicker.nextStallTimestamps,
+  });
+  assert.equal(s2.nextStallTimestamps.length, 2);
+  assert.equal(s2.shouldPromptImmediateCongestion, false);
+  assert.equal(s2.shouldScheduleLongStallTimer, true);
+
+  // 中途用户按了一次快进（t=40s）引起缓冲 -> 既不清空前两次真实记录，也绝不把这次快进凑成第 3 次！
+  const seekMidway = evaluateBufferStallEpisode({
+    ...baseParams,
+    now: 40_300,
+    lastSeekIssuedAt: 40_000,
+    isSeeking: true,
+    prevStallTimestamps: s2.nextStallTimestamps,
+  });
+  assert.equal(seekMidway.ignoreForLineSwitch, true);
+  assert.equal(seekMidway.nextStallTimestamps.length, 2);
+  assert.equal(seekMidway.shouldPromptImmediateCongestion, false);
+
+  // 快进落地恢复正常播放后，在 t=52s（35s 窗口内）发生第 3 次真实断流卡顿 -> 准确触发连续拥堵切线提醒
+  const s3 = evaluateBufferStallEpisode({
+    ...baseParams,
+    now: 52_000,
+    lastSeekIssuedAt: 40_000,
+    lastSeekCompletedAt: 41_000,
+    prevStallTimestamps: seekMidway.nextStallTimestamps,
+  });
+  assert.equal(s3.ignoreForLineSwitch, false);
+  assert.equal(s3.nextStallTimestamps.length, 3);
+  assert.equal(s3.shouldPromptImmediateCongestion, true);
+  assert.equal(s3.shouldScheduleLongStallTimer, false);
 });

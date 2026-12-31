@@ -37,6 +37,8 @@ import {
   computeNextDeltaSeekState,
   createInitialDeltaSeekState,
   DeltaSeekSessionState,
+  evaluateBufferStallEpisode,
+  isSeekOrFastForwardBuffering,
   MkvCuesStatus,
   shouldDanmakuRun,
   shouldProactivelySliceOnSeek,
@@ -238,6 +240,7 @@ export const PlayerPage: React.FC = () => {
   const [videoDimensions, setVideoDimensions] = useState<{ width: number; height: number } | null>(null);
   const [networkSpeed, setNetworkSpeed] = useState<number>(0);
   const [speedHistory, setSpeedHistory] = useState<number[]>([]);
+  const speedHistoryRef = useRef<number[]>([]);
   const [telemetry, setTelemetry] = useState<PlayerTelemetry>({});
   const [proxyOverride, setProxyOverride] = useState<StreamProxyOverride>('follow');
   const [proxyInfo, setProxyInfo] = useState<ResolvedStreamProxyInfo | null>(null);
@@ -363,6 +366,8 @@ export const PlayerPage: React.FC = () => {
 
   // 互斥面板 & 弹窗状态
   const [activePanel, setActivePanel] = useState<ActivePanelType>('none');
+  const activePanelRef = useRef<ActivePanelType>('none');
+  activePanelRef.current = activePanel;
   const [isProxyModalOpen, setIsProxyModalOpen] = useState(false);
   const [isDanmuServerModalOpen, setIsDanmuServerModalOpen] = useState(false);
   const [isServerUaModalOpen, setIsServerUaModalOpen] = useState(false);
@@ -381,6 +386,14 @@ export const PlayerPage: React.FC = () => {
   const deltaSeekSessionRef = useRef<DeltaSeekSessionState>(createInitialDeltaSeekState());
   const deltaSeekTimerRef = useRef<number | null>(null);
   const deltaSeekOriginTimeRef = useRef<number | null>(null);
+  // 用户主动 Seek / 临时长按倍速活动追踪（用于排除快进/快退引起的正常拉流缓冲，避免误弹切线提醒）
+  const lastSeekIssuedAtRef = useRef(0);
+  const lastSeekCompletedAtRef = useRef(0);
+  const wasEngineSeekingRef = useRef(false);
+  const fastForwardActiveRef = useRef(false);
+  const lastFastForwardEndedAtRef = useRef(0);
+  const longStallTimerRef = useRef<number | null>(null);
+  const wasBufferingForStallCheckRef = useRef(false);
   // OSD and Window interaction
   const [isOsdVisible, setIsOsdVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -395,6 +408,28 @@ export const PlayerPage: React.FC = () => {
     isServerUaModalOpen ||
     pendingUaSwitch !== null ||
     contextMenu.visible;
+
+  const clearLongStallTimer = useCallback(() => {
+    if (longStallTimerRef.current !== null) {
+      window.clearTimeout(longStallTimerRef.current);
+      longStallTimerRef.current = null;
+    }
+  }, []);
+
+  const markUserSeekActivity = useCallback(() => {
+    lastSeekIssuedAtRef.current = Date.now();
+    clearLongStallTimer();
+  }, [clearLongStallTimer]);
+
+  useEffect(() => {
+    if (fastForwardRate !== null) {
+      fastForwardActiveRef.current = true;
+      clearLongStallTimer();
+    } else if (fastForwardActiveRef.current) {
+      fastForwardActiveRef.current = false;
+      lastFastForwardEndedAtRef.current = Date.now();
+    }
+  }, [fastForwardRate, clearLongStallTimer]);
 
   const resetDeltaSeekSession = useCallback(() => {
     if (deltaSeekTimerRef.current !== null) {
@@ -433,6 +468,10 @@ export const PlayerPage: React.FC = () => {
       if (deltaSeekTimerRef.current !== null) {
         window.clearTimeout(deltaSeekTimerRef.current);
         deltaSeekTimerRef.current = null;
+      }
+      if (longStallTimerRef.current !== null) {
+        window.clearTimeout(longStallTimerRef.current);
+        longStallTimerRef.current = null;
       }
       if (isTauriEnvironment()) {
         streamCommands.stopStreamRelay(null).catch(() => {});
@@ -945,13 +984,23 @@ export const PlayerPage: React.FC = () => {
     }
   }, [activeSessionKey]);
 
-  // 采样 30 秒实时下载速率历史曲线
+  // 采样 30 秒实时下载速率历史曲线：后台仅写 Ref，仅当网络浮窗打开时同步 state，避免稳态观影每秒重渲染整页
   useEffect(() => {
     const timer = window.setInterval(() => {
-      setSpeedHistory((prev) => [...prev.slice(-29), networkSpeedRef.current]);
+      const next = [...speedHistoryRef.current.slice(-29), networkSpeedRef.current];
+      speedHistoryRef.current = next;
+      if (activePanelRef.current === 'network') {
+        setSpeedHistory(next);
+      }
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (activePanel === 'network') {
+      setSpeedHistory([...speedHistoryRef.current]);
+    }
+  }, [activePanel]);
 
   // 应用持久化 Pro 偏好到底层播放引擎的辅助函数
   const applyAllPreferencesToEngine = useCallback(
@@ -1405,6 +1454,15 @@ export const PlayerPage: React.FC = () => {
 
     const unlistenTelemetry = engine.onTelemetry?.((t) => {
       if (!active) return;
+      const nextIsSeeking = Boolean(t.isSeeking);
+      if (nextIsSeeking) {
+        wasEngineSeekingRef.current = true;
+        lastSeekIssuedAtRef.current = Date.now();
+        clearLongStallTimer();
+      } else if (wasEngineSeekingRef.current) {
+        wasEngineSeekingRef.current = false;
+        lastSeekCompletedAtRef.current = Date.now();
+      }
       telemetryRef.current = t;
       setTelemetry(t);
     });
@@ -2194,6 +2252,7 @@ export const PlayerPage: React.FC = () => {
     targetSeconds: number,
     opts?: { fromDeltaFlush?: boolean; prevSecondsOverride?: number }
   ) => {
+    markUserSeekActivity();
     if (!opts?.fromDeltaFlush) {
       resetDeltaSeekSession();
     }
@@ -2303,6 +2362,7 @@ export const PlayerPage: React.FC = () => {
       ) {
         return;
       }
+      markUserSeekActivity();
       const liveTime = lastValidTimeRef.current ?? usePlaybackTimeStore.getState().currentTime;
       if (deltaSeekOriginTimeRef.current === null) {
         deltaSeekOriginTimeRef.current = liveTime;
@@ -2359,7 +2419,7 @@ export const PlayerPage: React.FC = () => {
         }
       }, 140);
     },
-    [effectiveDuration, showMiniHud, updateTime, bridge]
+    [effectiveDuration, showMiniHud, updateTime, bridge, markUserSeekActivity]
   );
   seekDeltaRef.current = handleSeekDelta;
 
@@ -2842,6 +2902,7 @@ export const PlayerPage: React.FC = () => {
   const handleFrameStep = useCallback(
     (direction: 'forward' | 'backward') => {
       if (isLoadingVideo || engineType !== 'mpv') return;
+      markUserSeekActivity();
       resetDeltaSeekSession();
       engineRef.current?.frameStep?.(direction);
       showMiniHud({
@@ -2849,7 +2910,7 @@ export const PlayerPage: React.FC = () => {
         label: direction === 'forward' ? '下一帧' : '上一帧',
       });
     },
-    [isLoadingVideo, engineType, resetDeltaSeekSession, showMiniHud]
+    [isLoadingVideo, engineType, markUserSeekActivity, resetDeltaSeekSession, showMiniHud]
   );
 
   const handleToggleDanmakuWithHud = useCallback(() => {
@@ -2997,27 +3058,75 @@ export const PlayerPage: React.FC = () => {
 
   useEffect(() => {
     bufferStallTimesRef.current = [];
+    wasBufferingForStallCheckRef.current = false;
+    lastSeekIssuedAtRef.current = 0;
+    lastSeekCompletedAtRef.current = 0;
+    wasEngineSeekingRef.current = false;
+    clearLongStallTimer();
     setStallSwitchHint(null);
-  }, [item?.Id, currentServer?.id, currentServer?.activeLineId]);
+  }, [
+    item?.Id,
+    currentServer?.id,
+    currentServer?.activeLineId,
+    currentStreamUrl,
+    reloadToken,
+    clearLongStallTimer,
+  ]);
 
   useEffect(() => {
     if (!currentServer || !hasBackupLines(currentServer)) {
+      wasBufferingForStallCheckRef.current = false;
+      clearLongStallTimer();
       setStallSwitchHint(null);
       return;
     }
     const dismissKey = `${item?.Id || ''}::${currentServer.id}::${
       currentServer.activeLineId || 'primary'
     }`;
-    if (stallHintDismissedKeyRef.current === dismissKey) return;
-    if (!hasFirstFrame || paused || isLoadingVideo || videoError) return;
-    if (!isBuffering) return;
+    if (stallHintDismissedKeyRef.current === dismissKey) {
+      clearLongStallTimer();
+      return;
+    }
+    const isActiveMidPlaybackBuffering = Boolean(
+      isBuffering && hasFirstFrame && !paused && !isLoadingVideo && !videoError
+    );
+    if (!isActiveMidPlaybackBuffering) {
+      wasBufferingForStallCheckRef.current = false;
+      clearLongStallTimer();
+      return;
+    }
 
-    const now = Date.now();
-    const recent = bufferStallTimesRef.current.filter((t) => now - t <= 35_000);
-    recent.push(now);
-    bufferStallTimesRef.current = recent;
+    const risingEdge = !wasBufferingForStallCheckRef.current;
+    wasBufferingForStallCheckRef.current = true;
+    if (!risingEdge) {
+      return;
+    }
 
-    if (recent.length >= 3) {
+    const evaluation = evaluateBufferStallEpisode({
+      now: Date.now(),
+      isBuffering: true,
+      hasFirstFrame,
+      paused,
+      isLoadingVideo,
+      hasError: Boolean(videoError),
+      isSeeking: Boolean(telemetryRef.current.isSeeking),
+      hasQueuedDeltaSeek: deltaSeekSessionRef.current.queuedTarget !== null,
+      hasPendingSeek: pendingSeekRef.current !== null,
+      fastForwardActive: fastForwardActiveRef.current,
+      lastSeekIssuedAt: lastSeekIssuedAtRef.current,
+      lastSeekCompletedAt: lastSeekCompletedAtRef.current,
+      lastFastForwardEndedAt: lastFastForwardEndedAtRef.current,
+      prevStallTimestamps: bufferStallTimesRef.current,
+    });
+    bufferStallTimesRef.current = evaluation.nextStallTimestamps;
+
+    if (evaluation.ignoreForLineSwitch) {
+      clearLongStallTimer();
+      return;
+    }
+
+    if (evaluation.shouldPromptImmediateCongestion) {
+      clearLongStallTimer();
       setStallSwitchHint({
         visible: true,
         reason: '当前线路连续缓冲拥堵，可测速择优热切备用线路（保留播放进度）',
@@ -3025,16 +3134,39 @@ export const PlayerPage: React.FC = () => {
       return;
     }
 
-    const longStallTimer = window.setTimeout(() => {
-      if (isBufferingRef.current && !pausedRef.current && hasFirstFrameRef.current) {
-        setStallSwitchHint({
-          visible: true,
-          reason: '当前线路缓冲缓慢，可测速择优热切备用线路（保留播放进度）',
-        });
-      }
-    }, 6500);
-
-    return () => window.clearTimeout(longStallTimer);
+    if (evaluation.shouldScheduleLongStallTimer) {
+      clearLongStallTimer();
+      longStallTimerRef.current = window.setTimeout(() => {
+        longStallTimerRef.current = null;
+        if (
+          isBufferingRef.current &&
+          !pausedRef.current &&
+          hasFirstFrameRef.current &&
+          !isLoadingVideoRef.current &&
+          !videoErrorRef.current &&
+          !isSeekOrFastForwardBuffering({
+            now: Date.now(),
+            isBuffering: isBufferingRef.current,
+            hasFirstFrame: hasFirstFrameRef.current,
+            paused: pausedRef.current,
+            isLoadingVideo: isLoadingVideoRef.current,
+            hasError: Boolean(videoErrorRef.current),
+            isSeeking: Boolean(telemetryRef.current.isSeeking),
+            hasQueuedDeltaSeek: deltaSeekSessionRef.current.queuedTarget !== null,
+            hasPendingSeek: pendingSeekRef.current !== null,
+            fastForwardActive: fastForwardActiveRef.current,
+            lastSeekIssuedAt: lastSeekIssuedAtRef.current,
+            lastSeekCompletedAt: lastSeekCompletedAtRef.current,
+            lastFastForwardEndedAt: lastFastForwardEndedAtRef.current,
+          })
+        ) {
+          setStallSwitchHint({
+            visible: true,
+            reason: '当前线路缓冲缓慢，可测速择优热切备用线路（保留播放进度）',
+          });
+        }
+      }, 6500);
+    }
   }, [
     isBuffering,
     hasFirstFrame,
@@ -3044,6 +3176,7 @@ export const PlayerPage: React.FC = () => {
     item?.Id,
     currentServer?.id,
     currentServer?.activeLineId,
+    clearLongStallTimer,
   ]);
 
   const handleDismissStallHint = useCallback(() => {

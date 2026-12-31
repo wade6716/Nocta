@@ -103,7 +103,7 @@
   - 首页与详情页滚动进度已剥离至独立 `rAF` 节流 Store [`useShellScrollStore.ts`](src/stores/useShellScrollStore.ts)（量化 `heroScrollProgress`，仅顶栏订阅），**严禁把滚动进度放回 `App` 根组件 state** 引发整树重渲染；`DetailPage` Hero 背景须在容器内用 `absolute inset-0`（**禁 `fixed -z-10`**）；无服务器冷启动须保留直达 `/settings?tab=sync` 的配置恢复入口。
 - **macOS 原生交通灯、嵌入、圆角裁剪、Dock 图标与焦点恢复**：
   - 禁 CSS 模拟交通灯，由 [`tauri.macos.conf.json`](src-tauri/tauri.macos.conf.json) 配置 Overlay 交通灯；[`mpv_embed_macos.m`](src-tauri/src/mpv_embed_macos.m) 在主线程以 `addChildWindow` 嵌入 mpv 窗口（选项为 `input-cursor-passthrough`，AppKit 须经 `run_on_main_thread`）。
-  - 嵌入的 `g_mpv_window` 必须保持 `opaque = NO` 与 `clearColor` 背景，并通过连续圆角 `CALayer`（`kCACornerCurveContinuous` + `masksToBounds`）同步主窗口圆角半径（全屏态置 `0`），**严禁设为实色不透明黑底**导致窗口四角露黑直角；[`build.rs`](src-tauri/build.rs) 须链接 `QuartzCore` 与 `CoreGraphics`。
+  - 嵌入的 `g_mpv_window` 在窗口态必须保持 `opaque = NO` 与 `clearColor` 背景，并通过连续圆角 `CALayer`（`kCACornerCurveContinuous` + `masksToBounds`）同步主窗口圆角半径，**窗口态严禁设为实色不透明黑底**导致四角露黑直角；仅在全屏态（`radius == 0`，无圆角裁剪）切为 `opaque = YES` + `blackColor` 以启用 WindowServer 遮挡剔除（退全屏缩放前必须立即恢复 `opaque = NO` + `clearColor`）；[`build.rs`](src-tauri/build.rs) 须链接 `QuartzCore` 与 `CoreGraphics`。
   - 启动时须经 `mpv_embed::protect_app_icon` 防止 `libmpv` 覆盖 macOS Dock 图标；主窗口激活与退全屏后经 `nocta_configure_main_window` 自动恢复 `WKWebView` `firstResponder` 焦点，`KeyF` 防 `e.repeat` 连发。
 - **macOS 传统无边框全屏（Legacy Fullscreen，单 WebView 架构）([`mpv_embed_macos.m`](src-tauri/src/mpv_embed_macos.m) / [`mpv_embed.rs`](src-tauri/src/mpv_embed.rs) / [`lib.rs`](src-tauri/src/lib.rs))**：
   - macOS 全屏统一采用**同桌面无边框全屏**（不调用系统原生 Space `toggleFullScreen:`，已彻底移除 `osd-overlay` 双窗口子系统），保持主 `WKWebView` 窗口始终压于 `g_mpv_window`（`vo=gpu-next`）之上，窗口态与全屏态共用单一 [`PlayerPage.tsx`](src/pages/PlayerPage.tsx) 与弹幕 Canvas。

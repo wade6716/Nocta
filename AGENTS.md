@@ -22,8 +22,8 @@
 
 ### 3. 构建与测试验证
 - **纯文档修改**：核对内容、链接有效性与 `git diff` 即可，免跑 `pnpm build`。
-- **前端代码变更**：提交前必须运行 `pnpm build`（`tsc && vite build`）、`pnpm exec tsc --noEmit -p tsconfig.test.json`、`node scripts/verify-version-sync.mjs` 与 `pnpm test`（统一经 `pnpm exec tsx --test scripts/test-*.ts scripts/*.test.mjs` 运行全套配置同步、WebDAV、Emby 直链/线路、日志、弹幕、播放器状态与亮色桥接等自动化单测）确保零错误。
-- **Rust 后端变更**：本地/环境可用时运行 `cargo check --manifest-path src-tauri/Cargo.toml` 及相关 `cargo test`。
+- **前端代码变更**：提交前必须运行 `pnpm build`（`tsc && vite build`）、`pnpm exec tsc --noEmit -p tsconfig.test.json`、`node scripts/verify-version-sync.mjs` 与 `pnpm test`（统一经 `node:test + tsx` 运行 L0 架构红线守卫、L1 核心契约单测与 L2 `happy-dom` Hook/组件测试）；涉及核心路由、登录、播放器 UI、双空间或配置导入导出交互变更时，同步运行 `pnpm run test:e2e`（Playwright Mock Emby + Danmu E2E 冒烟套件）确保零错误。
+- **Rust 后端变更**：本地/环境可用时运行 `cargo check --manifest-path src-tauri/Cargo.toml` 及 `cargo test --manifest-path src-tauri/Cargo.toml`（含 `stream` 本地环回套接字集成测试）。
 
 ### 4. 按风险分级交付工作流与 Git 纪律
 - **通用纪律**：

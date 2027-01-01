@@ -4,5 +4,11 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["src/vite-env.d.ts", "scripts/*.ts"]
+  "include": [
+    "src/vite-env.d.ts",
+    "scripts/*.ts",
+    "scripts/*.tsx",
+    "scripts/helpers/*.ts",
+    "e2e/**/*.ts"
+  ]
 }

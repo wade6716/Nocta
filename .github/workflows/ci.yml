@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   frontend-check:
-    name: Frontend Check
+    name: Frontend Build & L0-L2 Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -37,17 +37,88 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck & Frontend Build
+      - name: Typecheck & Production Frontend Build
         run: pnpm build
 
-      - name: Typecheck Test Scripts
+      - name: Typecheck Test Scripts & E2E Suite
         run: pnpm exec tsc --noEmit -p tsconfig.test.json
 
-      - name: Frontend Unit Tests
-        run: pnpm test
+      - name: Run L0 Architecture Redlines, L1 Contracts & L2 DOM Tests ( with V8 Coverage )
+        shell: bash
+        run: |
+          pnpm run test:coverage | tee coverage-output.txt
+          echo "### Frontend Automated Test & Coverage Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 60 coverage-output.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Frontend Dist for E2E Smoke Job
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist/
+          retention-days: 1
+
+  e2e-smoke:
+    name: L3 Playwright Mock E2E Smoke
+    needs: frontend-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download Built Frontend Dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist/
+
+      - name: Get Playwright Version
+        id: playwright-version
+        run: echo "version=$(node -p "require('./node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium Binaries
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium & OS Deps
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            pnpm exec playwright install --with-deps chromium
+          else
+            pnpm exec playwright install-deps chromium
+          fi
+
+      - name: Run L3 Playwright Mock Emby + Danmu E2E Suite
+        run: pnpm run test:e2e
+
+      - name: Upload Playwright Failure Report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
 
   rust-check:
-    name: Rust Check (${{ matrix.platform }})
+    name: Rust Check & Loopback Stream Tests (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
@@ -99,5 +170,5 @@ jobs:
         if: matrix.platform == 'macos-latest'
         run: cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-apple-darwin
 
-      - name: Cargo Test
+      - name: Cargo Unit & Loopback Stream Integration Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml

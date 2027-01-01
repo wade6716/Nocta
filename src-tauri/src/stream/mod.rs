@@ -5,6 +5,8 @@ pub(crate) mod http_client;
 pub(crate) mod local_server;
 pub(crate) mod manager;
 pub(crate) mod mkv_ebml;
+#[cfg(test)]
+mod integration_tests;
 
 pub use diagnostics::*;
 pub use manager::*;
@@ -629,6 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stop_stream_relay_targeted_token_does_not_bump_generation() {
+        let _guard = super::integration_tests::loopback_test_lock().lock().await;
         let gen_before = manager::current_relay_generation();
         stop_stream_relay(Some("stale-old-token".to_string()))
             .await

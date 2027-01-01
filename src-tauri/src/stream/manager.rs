@@ -134,6 +134,35 @@ pub(super) struct PreloadSession {
 }
 
 impl PreloadSession {
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        token: &str,
+        upstream_url: String,
+        client: reqwest::Client,
+        headers: HeaderMap,
+        runtime: SessionRuntime,
+    ) -> Self {
+        Self {
+            token: token.to_string(),
+            item_id: "test-item".to_string(),
+            item_name: "Test Episode".to_string(),
+            episode_number: Some(1),
+            upstream_url,
+            client,
+            headers,
+            resolved_target: RwLock::new(None),
+            start_seconds: 0.0,
+            duration_seconds: 120.0,
+            target_duration_seconds: 120.0,
+            max_memory_bytes: 64 * 1024 * 1024,
+            fallback_bitrate_bps: None,
+            cancelled: AtomicBool::new(false),
+            abort_handle: std::sync::Mutex::new(None),
+            runtime: RwLock::new(runtime),
+            transfer: StreamTransferTracker::default(),
+        }
+    }
+
     pub(super) fn cancel_download(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.abort_handle.lock() {
@@ -237,7 +266,7 @@ static RELAY_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[derive(Default)]
 pub(super) struct ManagerInner {
     pending: Option<Arc<PreloadSession>>,
-    active: Option<Arc<PreloadSession>>,
+    pub(super) active: Option<Arc<PreloadSession>>,
     relays: VecDeque<Arc<RelaySession>>,
     audio_relays: VecDeque<Arc<RelaySession>>,
     pub(super) server_port: Option<u16>,

@@ -30,3 +30,7 @@ src-tauri/lib/*.dylib
 # Local config backup exports
 nocta-backup*.json
 nocta-sync*.json
+
+# Playwright E2E artifacts
+playwright-report/
+test-results/

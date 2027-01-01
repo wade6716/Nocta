@@ -11,6 +11,7 @@ import {
   WebDavConfig,
   WebDavSyncDriver,
   SyncDriverTestResult,
+  SyncRemoteConflictError,
   SyncRemoteFileNotFoundError,
 } from '../api/sync/webdav';
 import { S3Config, S3SyncDriver } from '../api/sync/s3';
@@ -507,28 +508,221 @@ export const useSyncStore = create<SyncState>((set, get) => {
           return { success: true, message: msg };
         }
 
-        // smart_merge (双向智能合并)
-        let remoteRaw: string | null = null;
-        try {
-          remoteRaw = await driver.download();
-        } catch (e: unknown) {
-          // 仅在目标配置文件明确 404 / NoSuchKey / SMB ERROR_FILE_NOT_FOUND 时视作远端尚未初始化，严禁宽泛子串匹配误覆写
-          if (
-            e instanceof SyncRemoteFileNotFoundError ||
-            (state.provider === 'smb' && isSmbTargetFileNotFoundError(e))
-          ) {
-            remoteRaw = null;
-          } else {
-            throw e;
+        // smart_merge (双向智能合并 + ETag 乐观并发控制与 412/409 冲突自动重拉取重合并)
+        const MAX_CAS_CONFLICTS = 3;
+        const MAX_LOCAL_FOLLOW_UPS = 1;
+        let casConflicts = 0;
+        let localFollowUps = 0;
+        let anyLocalChanged = false;
+        let anyRemoteChanged = false;
+        let uploadedExportedAt = 0;
+        let latestObservedRemoteExportedAt = 0;
+        let latestDiffSummaryText = '无变更';
+        let initializedEmptyRemote = false;
+        let finalStats = {
+          serverCount: 0,
+          danmuServerCount: 0,
+          bindingCount: 0,
+          skipSegmentCount: 0,
+          layoutCount: 0,
+          blockedWordCount: 0,
+        };
+
+        while (true) {
+          let remoteRaw: string | null = null;
+          let remoteEtag: string | undefined;
+          try {
+            const dl = await driver.downloadWithMeta();
+            remoteRaw = dl.content;
+            remoteEtag = dl.etag;
+          } catch (e: unknown) {
+            // 仅在目标配置文件明确 404 / NoSuchKey / SMB ERROR_FILE_NOT_FOUND 时视作远端尚未初始化，严禁宽泛子串匹配误覆写
+            if (
+              e instanceof SyncRemoteFileNotFoundError ||
+              (state.provider === 'smb' && isSmbTargetFileNotFoundError(e))
+            ) {
+              remoteRaw = null;
+              remoteEtag = undefined;
+            } else {
+              throw e;
+            }
           }
+
+          if (!remoteRaw) {
+            // 远端文件尚未生成，使用 If-None-Match: * 执行并发安全的初始化推送；
+            // 若另一台设备刚好抢先创建远端文件返回 412，自动转入下一轮拉取该远端文件并执行双向合并
+            const seqAtInit = getLocalConfigMutationSeq();
+            const payload = await exportLocalConfig({ includeSecrets: true, passphrase });
+            try {
+              await driver.upload(JSON.stringify(payload, null, 2), undefined, {
+                requireAbsent: true,
+              });
+            } catch (uploadErr: unknown) {
+              if (uploadErr instanceof SyncRemoteConflictError) {
+                casConflicts += 1;
+                if (casConflicts >= MAX_CAS_CONFLICTS) {
+                  throw new Error('多台设备正在高频同时写入远端配置，请稍后重试');
+                }
+                continue;
+              }
+              throw uploadErr;
+            }
+
+            initializedEmptyRemote = true;
+            anyRemoteChanged = true;
+            uploadedExportedAt = payload.exportedAt;
+            latestDiffSummaryText = '首次初始化上传';
+            lastHandledMutationSeq = seqAtInit;
+            if (
+              getLocalConfigMutationSeq() !== seqAtInit &&
+              localFollowUps < MAX_LOCAL_FOLLOW_UPS
+            ) {
+              localFollowUps += 1;
+              initializedEmptyRemote = false;
+              continue;
+            }
+            break;
+          }
+
+          // 远端存在配置文件，执行解析并基于细粒度语义时间戳的智能双向合并
+          const { payload: remotePayload, data: remoteData } = await parseBackupPayload(
+            remoteRaw,
+            passphrase
+          );
+          latestObservedRemoteExportedAt = Math.max(
+            latestObservedRemoteExportedAt,
+            remotePayload.exportedAt || 0
+          );
+
+          let currentRemoteData = remoteData;
+          let currentRemoteExportedAt = remotePayload.exportedAt;
+          let currentRemoteEtag = remoteEtag;
+          const hadGetEtag = Boolean(remoteEtag);
+          let currentLastSyncTime = Math.max(state.lastSyncTime || 0, uploadedExportedAt);
+          let needOuterReload = false;
+
+          // 最多执行两轮合并：若在异步加密或上传期间发生新的本地修改（如刚修改 Emby 密码），
+          // 立刻基于最新快照补跑一轮合并回写，绝不把并发改密码前的旧快照留在远端。
+          for (let pass = 0; pass < 2; pass++) {
+            let seqAtSnapshot = getLocalConfigMutationSeq();
+            let localData = getLocalConfigSnapshot({ includeSecrets: true });
+            let report = mergeConfigDataWithReport(localData, currentRemoteData, {
+              remoteExportedAt: currentRemoteExportedAt,
+              lastSyncTime: currentLastSyncTime,
+              source: 'cloud_sync',
+            });
+            latestDiffSummaryText = report.diffSummary.summaryText;
+
+            // 仅在本地确有变化时以 replace 模式单次落盘，避免二次合并复活已删条目
+            const stats = report.localChanged
+              ? applyConfigToStores(report.merged, 'replace', {
+                  skipMediaCacheClear: !report.serversOrProxyChanged,
+                })
+              : {
+                  serverCount: report.merged.servers.length,
+                  danmuServerCount: report.merged.danmuServers.length,
+                  bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
+                  skipSegmentCount: Object.keys(report.merged.skipSegments || {}).length,
+                  layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
+                  blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
+                };
+            finalStats = stats;
+            if (report.localChanged) anyLocalChanged = true;
+
+            // 仅在合并结果与远端存在差异时回写远端（无论明文还是加密均写入同一份权威合并快照）
+            if (report.remoteChanged) {
+              let mergedPayload = await exportLocalConfig({
+                includeSecrets: true,
+                passphrase,
+                snapshotOverride: report.merged,
+              });
+
+              // 若在异步 PBKDF2 加密期间本地又发生了新改动，上传前先重算合并，避免推送过期密码
+              if (getLocalConfigMutationSeq() !== seqAtSnapshot) {
+                seqAtSnapshot = getLocalConfigMutationSeq();
+                localData = getLocalConfigSnapshot({ includeSecrets: true });
+                report = mergeConfigDataWithReport(localData, currentRemoteData, {
+                  remoteExportedAt: currentRemoteExportedAt,
+                  lastSyncTime: currentLastSyncTime,
+                  source: 'cloud_sync',
+                });
+                latestDiffSummaryText = report.diffSummary.summaryText;
+                if (report.localChanged) {
+                  finalStats = applyConfigToStores(report.merged, 'replace', {
+                    skipMediaCacheClear: !report.serversOrProxyChanged,
+                  });
+                  anyLocalChanged = true;
+                } else {
+                  finalStats = {
+                    serverCount: report.merged.servers.length,
+                    danmuServerCount: report.merged.danmuServers.length,
+                    bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
+                    skipSegmentCount: Object.keys(report.merged.skipSegments || {}).length,
+                    layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
+                    blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
+                  };
+                }
+                if (report.remoteChanged) {
+                  mergedPayload = await exportLocalConfig({
+                    includeSecrets: true,
+                    passphrase,
+                    snapshotOverride: report.merged,
+                  });
+                }
+              }
+
+              if (report.remoteChanged) {
+                try {
+                  const uploadRes = await driver.upload(
+                    JSON.stringify(mergedPayload, null, 2),
+                    undefined,
+                    currentRemoteEtag ? { expectedEtag: currentRemoteEtag } : undefined
+                  );
+                  currentRemoteEtag = uploadRes?.etag;
+                } catch (uploadErr: unknown) {
+                  if (uploadErr instanceof SyncRemoteConflictError) {
+                    casConflicts += 1;
+                    if (casConflicts >= MAX_CAS_CONFLICTS) {
+                      throw new Error('多台设备正在高频同时写入远端配置，请稍后重试');
+                    }
+                    needOuterReload = true;
+                    break;
+                  }
+                  throw uploadErr;
+                }
+
+                uploadedExportedAt = mergedPayload.exportedAt;
+                anyRemoteChanged = true;
+                currentRemoteData = report.merged;
+                currentRemoteExportedAt = uploadedExportedAt;
+                currentLastSyncTime = Math.max(currentLastSyncTime || 0, uploadedExportedAt);
+              }
+            }
+
+            // 若整个合并+上传期间没有新的并发本地改动，直接结束；否则补跑第 2 轮把并发新改动同步上去
+            lastHandledMutationSeq = seqAtSnapshot;
+            if (getLocalConfigMutationSeq() === seqAtSnapshot) {
+              break;
+            }
+            if (
+              pass === 0 &&
+              hadGetEtag &&
+              !currentRemoteEtag &&
+              localFollowUps < MAX_LOCAL_FOLLOW_UPS
+            ) {
+              localFollowUps += 1;
+              needOuterReload = true;
+              break;
+            }
+          }
+
+          if (needOuterReload) {
+            continue;
+          }
+          break;
         }
 
-        if (!remoteRaw) {
-          // 远端文件尚未生成，初始化推送
-          lastHandledMutationSeq = getLocalConfigMutationSeq();
-          const payload = await exportLocalConfig({ includeSecrets: true, passphrase });
-          await driver.upload(JSON.stringify(payload, null, 2));
-
+        if (initializedEmptyRemote) {
           const msg = '远端尚无配置文件，已自动完成首次全量上传';
           const diffSummary = '首次初始化上传';
           const now = Date.now();
@@ -542,7 +736,9 @@ export const useSyncStore = create<SyncState>((set, get) => {
             lastSyncStatus: 'success',
             lastSyncMessage: msg,
             lastSyncDiffSummary: diffSummary,
-            ...(clearDirty ? { pendingLocalDirtyAt: null } : { pendingLocalDirtyAt: prev.pendingLocalDirtyAt }),
+            ...(clearDirty
+              ? { pendingLocalDirtyAt: null }
+              : { pendingLocalDirtyAt: prev.pendingLocalDirtyAt }),
           }));
           persistSyncState({
             ...get(),
@@ -555,115 +751,6 @@ export const useSyncStore = create<SyncState>((set, get) => {
           return { success: true, message: msg };
         }
 
-        // 远端存在配置文件，执行解析并基于语义时间戳的智能双向合并
-        const { payload: initialRemotePayload, data: initialRemoteData } = await parseBackupPayload(
-          remoteRaw,
-          passphrase
-        );
-
-        let currentRemoteData = initialRemoteData;
-        let currentRemoteExportedAt = initialRemotePayload.exportedAt;
-        let currentLastSyncTime = state.lastSyncTime;
-        let anyLocalChanged = false;
-        let anyRemoteChanged = false;
-        let uploadedExportedAt = 0;
-        let latestDiffSummaryText = '无变更';
-        let finalStats = {
-          serverCount: 0,
-          danmuServerCount: 0,
-          bindingCount: 0,
-          skipSegmentCount: 0,
-          layoutCount: 0,
-          blockedWordCount: 0,
-        };
-
-        // 最多执行两轮合并：若在异步加密或上传期间发生新的本地修改（如刚修改 Emby 密码），
-        // 立刻基于最新快照补跑一轮合并回写，绝不把并发改密码前的旧快照留在远端。
-        for (let pass = 0; pass < 2; pass++) {
-          let seqAtSnapshot = getLocalConfigMutationSeq();
-          let localData = getLocalConfigSnapshot({ includeSecrets: true });
-          let report = mergeConfigDataWithReport(localData, currentRemoteData, {
-            remoteExportedAt: currentRemoteExportedAt,
-            lastSyncTime: currentLastSyncTime,
-            source: 'cloud_sync',
-          });
-          latestDiffSummaryText = report.diffSummary.summaryText;
-
-          // 仅在本地确有变化时以 replace 模式单次落盘，避免二次合并复活已删条目
-          const stats = report.localChanged
-            ? applyConfigToStores(report.merged, 'replace', {
-                skipMediaCacheClear: !report.serversOrProxyChanged,
-              })
-            : {
-                serverCount: report.merged.servers.length,
-                danmuServerCount: report.merged.danmuServers.length,
-                bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
-                skipSegmentCount: Object.keys(report.merged.skipSegments || {}).length,
-                layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
-                blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
-              };
-          finalStats = stats;
-          if (report.localChanged) anyLocalChanged = true;
-
-          // 仅在合并结果与远端存在差异时回写远端（无论明文还是加密均写入同一份权威合并快照）
-          if (report.remoteChanged) {
-            let mergedPayload = await exportLocalConfig({
-              includeSecrets: true,
-              passphrase,
-              snapshotOverride: report.merged,
-            });
-
-            // 若在异步 PBKDF2 加密期间本地又发生了新改动，上传前先重算合并，避免推送过期密码
-            if (getLocalConfigMutationSeq() !== seqAtSnapshot) {
-              seqAtSnapshot = getLocalConfigMutationSeq();
-              localData = getLocalConfigSnapshot({ includeSecrets: true });
-              report = mergeConfigDataWithReport(localData, currentRemoteData, {
-                remoteExportedAt: currentRemoteExportedAt,
-                lastSyncTime: currentLastSyncTime,
-                source: 'cloud_sync',
-              });
-              latestDiffSummaryText = report.diffSummary.summaryText;
-              if (report.localChanged) {
-                finalStats = applyConfigToStores(report.merged, 'replace', {
-                  skipMediaCacheClear: !report.serversOrProxyChanged,
-                });
-                anyLocalChanged = true;
-              } else {
-                finalStats = {
-                  serverCount: report.merged.servers.length,
-                  danmuServerCount: report.merged.danmuServers.length,
-                  bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
-                  skipSegmentCount: Object.keys(report.merged.skipSegments || {}).length,
-                  layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
-                  blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
-                };
-              }
-              if (report.remoteChanged) {
-                mergedPayload = await exportLocalConfig({
-                  includeSecrets: true,
-                  passphrase,
-                  snapshotOverride: report.merged,
-                });
-              }
-            }
-
-            if (report.remoteChanged) {
-              await driver.upload(JSON.stringify(mergedPayload, null, 2));
-              uploadedExportedAt = mergedPayload.exportedAt;
-              anyRemoteChanged = true;
-              currentRemoteData = report.merged;
-              currentRemoteExportedAt = uploadedExportedAt;
-              currentLastSyncTime = Math.max(currentLastSyncTime || 0, uploadedExportedAt);
-            }
-          }
-
-          // 若整个合并+上传期间没有新的并发本地改动，直接结束；否则补跑第 2 轮把并发新改动同步上去
-          lastHandledMutationSeq = seqAtSnapshot;
-          if (getLocalConfigMutationSeq() === seqAtSnapshot) {
-            break;
-          }
-        }
-
         const summary = `(${finalStats.serverCount} 个服务器, ${finalStats.danmuServerCount} 个弹幕节点, ${finalStats.bindingCount} 个弹幕绑定, ${finalStats.skipSegmentCount} 条片头片尾)`;
         const msg = !anyLocalChanged && !anyRemoteChanged
           ? `双端配置已是最新，无需更新 ${summary}`
@@ -673,7 +760,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
           ? `已从远端同步最新配置到本地 ${summary}`
           : `智能同步完成：已双向合并并写回远端 ${summary}`;
 
-        const now = clampSyncTimestamp(initialRemotePayload.exportedAt, uploadedExportedAt);
+        const now = clampSyncTimestamp(latestObservedRemoteExportedAt, uploadedExportedAt);
         const clearDirty =
           lastHandledMutationSeq >= 0 && getLocalConfigMutationSeq() === lastHandledMutationSeq;
         if (clearDirty) {

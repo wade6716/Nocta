@@ -9,6 +9,8 @@ import { create } from 'zustand';
 import { EmbyItem, EmbyMediaSource, MappedTrack } from '../api/embyClient';
 import { mergeMediaSources } from '../player/playbackSessionService';
 import {
+  collectSkipTombstoneCheckKeys,
+  collectSkipTombstoneWriteKeys,
   getSkipStorageKey,
   hasActiveSkipSegments,
   mergeSkipSegmentEntries,
@@ -34,6 +36,8 @@ import {
   getMapEntryTimestampsSnapshot,
   isOsdOverlayWindow,
   notifyLocalConfigMutated,
+  recordBlockedWordsDiff,
+  touchConfigFields,
   touchConfigMapEntry,
   touchConfigSection,
 } from '../services/configSyncMeta';
@@ -1064,12 +1068,48 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   selectSecondarySubtitleTrack: (id) => set({ selectedSecondarySubtitleId: id }),
 
   updateDanmakuSettings: (newSettings) => {
-    set((state) => {
-      const updated = { ...state.danmakuSettings, ...newSettings };
-      saveStorageDebounced(SETTINGS_KEY, updated);
-      return { danmakuSettings: updated };
-    });
-    touchConfigSection('danmakuSettings');
+    const prev = get().danmakuSettings;
+    const updated = { ...prev, ...newSettings };
+    const scalarKeys: Array<Exclude<keyof DanmakuSettings, 'blockedWords'>> = [
+      'visible',
+      'opacity',
+      'area',
+      'maxLines',
+      'speed',
+      'fontSize',
+      'fontWeight',
+      'strokeWidth',
+      'bottomMargin',
+      'colorMode',
+      'blockScroll',
+      'blockTop',
+      'blockBottom',
+      'blockColor',
+      'mergeDuplicates',
+      'showHeatmap',
+    ];
+    const changedFields: string[] = [];
+    for (const k of scalarKeys) {
+      if (!Object.is(prev[k], updated[k])) {
+        changedFields.push(k);
+      }
+    }
+    const prevWords = prev.blockedWords || [];
+    const nextWords = updated.blockedWords || [];
+    const wordsChanged =
+      prevWords.length !== nextWords.length ||
+      prevWords.some((w, idx) => w !== nextWords[idx]);
+    if (wordsChanged) {
+      changedFields.push('blockedWords');
+    }
+    if (changedFields.length === 0) return;
+
+    saveStorageDebounced(SETTINGS_KEY, updated);
+    set({ danmakuSettings: updated });
+    if (wordsChanged) {
+      recordBlockedWordsDiff(prevWords, nextWords);
+    }
+    touchConfigFields('danmakuSettings', changedFields);
     notifyLocalConfigMutated('danmaku_settings');
   },
 
@@ -1209,35 +1249,112 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   updatePlayerPreferences: (prefs) => {
-    set((state) => {
-      const updated = normalizePlayerPreferences(prefs, state.playerPreferences);
-      saveStorageDebounced(PREFERENCES_KEY, updated);
-      return { playerPreferences: updated };
-    });
-    touchConfigSection('playerPreferences');
+    const prev = get().playerPreferences;
+    const updated = normalizePlayerPreferences(prefs, prev);
+    const scalarPrefKeys: Array<Exclude<keyof PlayerPreferences, 'colorAdjust'>> = [
+      'hwdecMode',
+      'toneMapping',
+      'deband',
+      'videoAspect',
+      'audioDelay',
+      'nightMode',
+      'subDelay',
+      'subScale',
+      'subPos',
+      'subOpacity',
+      'subColor',
+      'subBorderSize',
+      'subBackOpacity',
+      'subBold',
+      'subOverrideAssStyle',
+      'subAvoidOsd',
+      'autoPlayNext',
+      'pauseOnHeadphoneDisconnect',
+      'defaultBottomAlign',
+      'longPressSpeed',
+      'seekStepSeconds',
+      'skipIntroSeconds',
+      'showRemainingTime',
+      'preferredAudioLang',
+      'preferredSubLang',
+      'bufferDurationSeconds',
+      'preloadNextEnabled',
+      'preloadNextDurationSeconds',
+      'cacheMemoryCapMB',
+      'preloadTriggerMode',
+      'preloadTriggerBufferSeconds',
+      'preloadTriggerRemainingSeconds',
+      'preloadTriggerProgressPercent',
+    ];
+    const changedPaths: string[] = [];
+    for (const k of scalarPrefKeys) {
+      if (!Object.is(prev[k], updated[k])) {
+        changedPaths.push(k);
+      }
+    }
+    const colorKeys: Array<keyof ColorAdjustConfig> = [
+      'brightness',
+      'contrast',
+      'saturation',
+      'gamma',
+    ];
+    for (const ck of colorKeys) {
+      if (!Object.is(prev.colorAdjust[ck], updated.colorAdjust[ck])) {
+        changedPaths.push(`colorAdjust.${ck}`);
+      }
+    }
+    if (changedPaths.length === 0) return;
+
+    saveStorageDebounced(PREFERENCES_KEY, updated);
+    set({ playerPreferences: updated });
+    touchConfigFields('playerPreferences', changedPaths);
     notifyLocalConfigMutated('player_preferences');
   },
 
   resetVideoEnhancements: () => {
-    set((state) => {
-      const updated: PlayerPreferences = {
-        ...state.playerPreferences,
-        toneMapping: 'auto',
-        deband: false,
-        videoAspect: 'auto',
-        colorAdjust: { ...DEFAULT_COLOR_ADJUST },
-      };
-      saveStorageDebounced(PREFERENCES_KEY, updated);
-      return { playerPreferences: updated };
-    });
-    touchConfigSection('playerPreferences');
+    const prev = get().playerPreferences;
+    const updated: PlayerPreferences = {
+      ...prev,
+      toneMapping: 'auto',
+      deband: false,
+      videoAspect: 'auto',
+      colorAdjust: { ...DEFAULT_COLOR_ADJUST },
+    };
+    const changedPaths: string[] = [];
+    if (prev.toneMapping !== updated.toneMapping) changedPaths.push('toneMapping');
+    if (prev.deband !== updated.deband) changedPaths.push('deband');
+    if (prev.videoAspect !== updated.videoAspect) changedPaths.push('videoAspect');
+    const colorKeys: Array<keyof ColorAdjustConfig> = [
+      'brightness',
+      'contrast',
+      'saturation',
+      'gamma',
+    ];
+    for (const ck of colorKeys) {
+      if (!Object.is(prev.colorAdjust[ck], updated.colorAdjust[ck])) {
+        changedPaths.push(`colorAdjust.${ck}`);
+      }
+    }
+    if (changedPaths.length === 0) return;
+
+    saveStorageDebounced(PREFERENCES_KEY, updated);
+    set({ playerPreferences: updated });
+    touchConfigFields('playerPreferences', changedPaths);
     notifyLocalConfigMutated('player_preferences');
   },
 
   setSkipSegment: (key, patch) => {
-    const tombstoneTs = getMapEntryTimestampsSnapshot().skipSegments?.[key] || 0;
+    const skipTsMap = getMapEntryTimestampsSnapshot().skipSegments || {};
+    let writtenEntry: SkipSegments | null = null;
     set((state) => {
       const prev = state.skipSegments[key];
+      const candidateMeta = { ...(prev || { itemId: patch.itemId || '', updatedAt: 0 }), ...patch };
+      let tombstoneTs = skipTsMap[key] || 0;
+      for (const ck of collectSkipTombstoneCheckKeys(key, candidateMeta)) {
+        if ((skipTsMap[ck] || 0) > tombstoneTs) {
+          tombstoneTs = skipTsMap[ck];
+        }
+      }
       const nextUpdatedAt = Math.max(
         Date.now(),
         (prev?.updatedAt || 0) + 1,
@@ -1269,6 +1386,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         ...(resolvedOutroUpdatedAt !== undefined ? { outroUpdatedAt: resolvedOutroUpdatedAt } : {}),
         updatedAt: nextUpdatedAt,
       };
+      writtenEntry = next;
       const updated = pruneRecordByTimestamp(
         { ...state.skipSegments, [key]: next },
         PLAYER_DICTIONARY_CAPS.skipSegments,
@@ -1278,12 +1396,21 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       return { skipSegments: updated };
     });
     clearConfigMapEntry('skipSegments', key);
+    if (writtenEntry) {
+      for (const ck of collectSkipTombstoneWriteKeys(key, writtenEntry)) {
+        clearConfigMapEntry('skipSegments', ck);
+      }
+      for (const ck of collectSkipTombstoneCheckKeys(key, writtenEntry)) {
+        clearConfigMapEntry('skipSegments', ck);
+      }
+    }
     notifyLocalConfigMutated('skip_segment');
   },
 
   clearSkipSegment: (key, field) => {
     let entryRemoved = false;
     let prevUpdatedAt = 0;
+    let removedEntrySnapshot: SkipSegments | null = null;
     set((state) => {
       const prev = state.skipSegments[key];
       if (!prev) return state;
@@ -1322,6 +1449,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       ) {
         delete updated[key];
         entryRemoved = true;
+        removedEntrySnapshot = prev;
       } else {
         updated[key] = next;
       }
@@ -1330,23 +1458,30 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       return { skipSegments: updated };
     });
     if (entryRemoved) {
-      touchConfigMapEntry(
-        'skipSegments',
-        key,
-        Date.now(),
-        prevUpdatedAt > 0 ? prevUpdatedAt + 1 : undefined
-      );
+      const now = Date.now();
+      const minFloor = prevUpdatedAt > 0 ? prevUpdatedAt + 1 : undefined;
+      touchConfigMapEntry('skipSegments', key, now, minFloor);
+      if (removedEntrySnapshot) {
+        for (const ck of collectSkipTombstoneWriteKeys(key, removedEntrySnapshot)) {
+          touchConfigMapEntry('skipSegments', ck, now, minFloor);
+        }
+      }
     }
     notifyLocalConfigMutated('skip_segment_clear');
   },
 
   updateSkipSettings: (settings) => {
-    set((state) => {
-      const updated = { ...state.skipSettings, ...settings };
-      saveStorageImmediate(SKIP_SETTINGS_KEY, updated);
-      return { skipSettings: updated };
-    });
-    touchConfigSection('skipSettings');
+    const prev = get().skipSettings;
+    const updated = { ...prev, ...settings };
+    const changedKeys: string[] = [];
+    if (prev.skipIntroEnabled !== updated.skipIntroEnabled) changedKeys.push('skipIntroEnabled');
+    if (prev.skipOutroEnabled !== updated.skipOutroEnabled) changedKeys.push('skipOutroEnabled');
+    if (prev.skipOutroAction !== updated.skipOutroAction) changedKeys.push('skipOutroAction');
+    if (changedKeys.length === 0) return;
+
+    saveStorageImmediate(SKIP_SETTINGS_KEY, updated);
+    set({ skipSettings: updated });
+    touchConfigFields('skipSettings', changedKeys);
     notifyLocalConfigMutated('skip_settings');
   },
 

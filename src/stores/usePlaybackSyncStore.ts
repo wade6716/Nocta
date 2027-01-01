@@ -18,10 +18,11 @@ import {
 } from '../services/watchHistoryLedger';
 import {
   clearConfigMapEntry,
+  getMapEntryTimestampsSnapshot,
   isOsdOverlayWindow,
   notifyLocalConfigMutated,
+  touchConfigFields,
   touchConfigMapEntry,
-  touchConfigSection,
 } from '../services/configSyncMeta';
 
 interface PlaybackSyncStoreState {
@@ -119,37 +120,65 @@ export const usePlaybackSyncStore = create<PlaybackSyncStoreState>((set, get) =>
   setEnabled: (enabled) => {
     const prev = get().settings;
     const next = normalizePlaybackSyncSettings({ ...prev, enabled });
-    if (JSON.stringify(prev) === JSON.stringify(next)) return;
+    if (prev.enabled === next.enabled) return;
     set({ settings: next });
     persistSettings(next);
-    touchConfigSection('playbackSyncSettings');
+    touchConfigFields('playbackSyncSettings', ['enabled']);
     notifyLocalConfigMutated('playback_sync_settings');
   },
 
   updateSettings: (partial) => {
     const prev = get().settings;
     const next = normalizePlaybackSyncSettings({ ...prev, ...partial });
-    if (JSON.stringify(prev) === JSON.stringify(next)) return;
+    const changedKeys: string[] = [];
+    if (prev.enabled !== next.enabled) changedKeys.push('enabled');
+    if (prev.syncViaCloud !== next.syncViaCloud) changedKeys.push('syncViaCloud');
+    if (prev.promptMode !== next.promptMode) changedKeys.push('promptMode');
+    if (prev.syncEpisodes !== next.syncEpisodes) changedKeys.push('syncEpisodes');
+    if (prev.syncMovies !== next.syncMovies) changedKeys.push('syncMovies');
+    if (changedKeys.length === 0) return;
+
     set({ settings: next });
     persistSettings(next);
-    touchConfigSection('playbackSyncSettings');
+    touchConfigFields('playbackSyncSettings', changedKeys);
     notifyLocalConfigMutated('playback_sync_settings');
   },
 
   replaceSettings: (settings) => {
+    const prev = get().settings;
     const next = normalizePlaybackSyncSettings(settings);
+    const changedKeys: string[] = [];
+    if (prev.enabled !== next.enabled) changedKeys.push('enabled');
+    if (prev.syncViaCloud !== next.syncViaCloud) changedKeys.push('syncViaCloud');
+    if (prev.promptMode !== next.promptMode) changedKeys.push('promptMode');
+    if (prev.syncEpisodes !== next.syncEpisodes) changedKeys.push('syncEpisodes');
+    if (prev.syncMovies !== next.syncMovies) changedKeys.push('syncMovies');
+
     set({ settings: next });
     persistSettings(next);
-    touchConfigSection('playbackSyncSettings');
+    if (changedKeys.length > 0) {
+      touchConfigFields('playbackSyncSettings', changedKeys);
+    }
     notifyLocalConfigMutated('playback_sync_settings');
   },
 
   upsertRecord: (record, options) => {
     if (isOsdOverlayWindow()) return;
     const state = get();
+    const watchTombs = getMapEntryTimestampsSnapshot().watchHistory || {};
+    let maxTombTs = watchTombs[(record.key || '').trim().toLowerCase()] || 0;
+    for (const ck of collectCanonicalTombstoneCheckKeys(record)) {
+      if ((watchTombs[ck] || 0) > maxTombTs) {
+        maxTombTs = watchTombs[ck];
+      }
+    }
+    const causalRecord: CanonicalWatchRecord =
+      maxTombTs > 0 && record.updatedAt <= maxTombTs
+        ? { ...record, updatedAt: maxTombTs + 1 }
+        : record;
     const { next, finalKey, replacedKey } = upsertWatchRecordInLedger(
       state.records,
-      record,
+      causalRecord,
       MAX_WATCH_LEDGER_RECORDS
     );
     set({ records: next });

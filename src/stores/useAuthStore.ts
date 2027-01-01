@@ -31,17 +31,20 @@ import {
   getServerPrimaryUrl,
   normalizeStreamSpeedTestConfig,
   reconcileServerLines,
+  reconcileUpdatedBackupLines,
   resolveLineProxyPolicy,
   resolveServerPlaybackProxyOptions,
   sanitizeBackupLines,
 } from '../utils/serverLines';
 import {
   clearDeletedTombstone,
+  getMaxMatchingTombstoneTimestamp,
   isApplyingSyncedConfig,
   isOsdOverlayWindow,
   notifyLocalConfigMutated,
   recordDeletedTombstone,
-  touchConfigSection,
+  touchConfigFields,
+  type DeletedItemTombstone,
 } from '../services/configSyncMeta';
 import { getEmbyServerSemanticKey, mergeEmbyServerLists } from '../services/configMerge';
 
@@ -60,6 +63,20 @@ export {
   hasBackupLines,
   normalizeStreamSpeedTestConfig,
 } from '../utils/serverLines';
+
+export type SavedServerConfigFieldKey =
+  | 'name'
+  | 'primaryUrl'
+  | 'primaryLineName'
+  | 'primaryProxyMode'
+  | 'userAgent'
+  | 'proxyConfig'
+  | 'directLibrary'
+  | 'directPlayback';
+
+export type SavedServerConfigFieldTimestamps = Partial<
+  Record<SavedServerConfigFieldKey | '__base', number>
+>;
 
 export interface SavedServer {
   id: string;
@@ -122,8 +139,12 @@ export interface SavedServer {
   credentialsUpdatedAt?: number;
   /** 基础配置（名称 / 主线路 / UA / 代理 / 直连策略）最后修改时间戳（ms） */
   configUpdatedAt?: number;
+  /** 基础配置逐字段最后修改时间戳（ms），防止并发修改不同属性（如名称 vs UA）互相覆盖 */
+  configFieldUpdatedAt?: SavedServerConfigFieldTimestamps;
   /** 备用线路列表（增删改）最后修改时间戳（ms） */
   linesUpdatedAt?: number;
+  /** 单服已删除备用线路墓碑（90 天 TTL），支持多端并发新增不同线路且删线不复活 */
+  deletedBackupLines?: DeletedItemTombstone[];
   /** 当前激活线路切换时间戳（ms） */
   activeLineUpdatedAt?: number;
   lastActive: number;
@@ -403,6 +424,61 @@ function proxyConfigEqual(a?: ProxyConfig, b?: ProxyConfig): boolean {
   );
 }
 
+const ALL_SERVER_CONFIG_FIELDS: SavedServerConfigFieldKey[] = [
+  'name',
+  'primaryUrl',
+  'primaryLineName',
+  'primaryProxyMode',
+  'userAgent',
+  'proxyConfig',
+  'directLibrary',
+  'directPlayback',
+];
+
+function computeChangedServerConfigFields(
+  prev: SavedServer | undefined,
+  next: SavedServer
+): SavedServerConfigFieldKey[] {
+  if (!prev) {
+    return [...ALL_SERVER_CONFIG_FIELDS];
+  }
+  const changed: SavedServerConfigFieldKey[] = [];
+  if (prev.name !== next.name) changed.push('name');
+  if (getServerPrimaryUrl(prev) !== getServerPrimaryUrl(next)) changed.push('primaryUrl');
+  if (prev.primaryLineName !== next.primaryLineName) changed.push('primaryLineName');
+  if ((prev.primaryProxyMode || 'follow') !== (next.primaryProxyMode || 'follow')) {
+    changed.push('primaryProxyMode');
+  }
+  if ((prev.userAgent || '') !== (next.userAgent || '')) changed.push('userAgent');
+  if (!proxyConfigEqual(prev.proxyConfig, next.proxyConfig)) changed.push('proxyConfig');
+  if (Boolean(prev.directLibrary) !== Boolean(next.directLibrary)) changed.push('directLibrary');
+  if (Boolean(prev.directPlayback) !== Boolean(next.directPlayback)) changed.push('directPlayback');
+  return changed;
+}
+
+function advanceServerConfigFieldTimestamps(
+  prev: SavedServer | undefined,
+  changedFields: SavedServerConfigFieldKey[],
+  nextTs: number,
+  explicitIncoming?: SavedServerConfigFieldTimestamps
+): SavedServerConfigFieldTimestamps | undefined {
+  if (explicitIncoming && Object.keys(explicitIncoming).length > 0) {
+    return { ...explicitIncoming };
+  }
+  if (changedFields.length === 0) {
+    return prev?.configFieldUpdatedAt;
+  }
+  const nextMap: SavedServerConfigFieldTimestamps = prev?.configFieldUpdatedAt
+    ? { ...prev.configFieldUpdatedAt }
+    : prev?.configUpdatedAt && prev.configUpdatedAt > 0
+    ? { __base: prev.configUpdatedAt }
+    : {};
+  for (const field of changedFields) {
+    nextMap[field] = Math.max(nextTs, (nextMap[field] || 0) + 1);
+  }
+  return nextMap;
+}
+
 export const useAuthStore = create<AuthState>((set, get) => {
   const initialServers = loadInitialServers();
   const initialGlobalProxy = loadInitialGlobalProxy();
@@ -472,22 +548,27 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
         let reconciled = baseReconciled;
         if (!isApplyingSyncedConfig()) {
+          const tombFloor = Math.max(
+            getMaxMatchingTombstoneTimestamp('servers', {
+              id: baseReconciled.id,
+              key: getEmbyServerSemanticKey(baseReconciled),
+            }),
+            prev
+              ? getMaxMatchingTombstoneTimestamp('servers', {
+                  id: prev.id,
+                  key: getEmbyServerSemanticKey(prev),
+                })
+              : 0
+          );
+          const causalNow = Math.max(now, tombFloor + 1);
           const credChanged =
             !prev ||
             prev.username !== baseReconciled.username ||
             prev.password !== baseReconciled.password ||
             prev.accessToken !== baseReconciled.accessToken ||
             prev.userId !== baseReconciled.userId;
-          const cfgChanged =
-            !prev ||
-            prev.name !== baseReconciled.name ||
-            getServerPrimaryUrl(prev) !== getServerPrimaryUrl(baseReconciled) ||
-            prev.primaryLineName !== baseReconciled.primaryLineName ||
-            prev.primaryProxyMode !== baseReconciled.primaryProxyMode ||
-            prev.userAgent !== baseReconciled.userAgent ||
-            !proxyConfigEqual(prev.proxyConfig, baseReconciled.proxyConfig) ||
-            Boolean(prev.directLibrary) !== Boolean(baseReconciled.directLibrary) ||
-            Boolean(prev.directPlayback) !== Boolean(baseReconciled.directPlayback);
+          const changedCfgFields = computeChangedServerConfigFields(prev, baseReconciled);
+          const cfgChanged = !prev || changedCfgFields.length > 0;
           const linesChanged =
             !prev || !backupLinesStructurallyEqual(prev.backupLines, baseReconciled.backupLines);
           const activeLineChanged =
@@ -495,23 +576,54 @@ export const useAuthStore = create<AuthState>((set, get) => {
             (prev.activeLineId || PRIMARY_LINE_ID) !==
               (baseReconciled.activeLineId || PRIMARY_LINE_ID);
 
-          reconciled = {
+          const resolvedCfgTs =
+            serverData.configUpdatedAt ??
+            (cfgChanged ? bumpMonotonicTs(prev?.configUpdatedAt, causalNow) : prev?.configUpdatedAt);
+          const nextFieldTs = advanceServerConfigFieldTimestamps(
+            prev,
+            changedCfgFields,
+            resolvedCfgTs || causalNow,
+            serverData.configFieldUpdatedAt
+          );
+          const lineReconciled =
+            linesChanged || (!prev && (baseReconciled.backupLines?.length || 0) > 0)
+              ? reconcileUpdatedBackupLines({
+                  prevLines: prev?.backupLines,
+                  nextLines: baseReconciled.backupLines,
+                  prevTombstones: serverData.deletedBackupLines ?? prev?.deletedBackupLines,
+                  prevLinesUpdatedAt: prev?.linesUpdatedAt,
+                  now: causalNow,
+                })
+              : null;
+
+          reconciled = reconcileServerLines<SavedServer>({
             ...baseReconciled,
+            ...(lineReconciled
+              ? {
+                  backupLines: lineReconciled.backupLines,
+                  ...(lineReconciled.deletedBackupLines.length > 0
+                    ? { deletedBackupLines: lineReconciled.deletedBackupLines }
+                    : { deletedBackupLines: undefined }),
+                }
+              : {}),
             credentialsUpdatedAt:
               serverData.credentialsUpdatedAt ??
-              (credChanged ? bumpMonotonicTs(prev?.credentialsUpdatedAt, now) : prev?.credentialsUpdatedAt),
-            configUpdatedAt:
-              serverData.configUpdatedAt ??
-              (cfgChanged ? bumpMonotonicTs(prev?.configUpdatedAt, now) : prev?.configUpdatedAt),
+              (credChanged
+                ? bumpMonotonicTs(prev?.credentialsUpdatedAt, causalNow)
+                : prev?.credentialsUpdatedAt),
+            configUpdatedAt: resolvedCfgTs,
+            ...(nextFieldTs ? { configFieldUpdatedAt: nextFieldTs } : {}),
             linesUpdatedAt:
               serverData.linesUpdatedAt ??
-              (linesChanged ? bumpMonotonicTs(prev?.linesUpdatedAt, now) : prev?.linesUpdatedAt),
+              (linesChanged
+                ? bumpMonotonicTs(prev?.linesUpdatedAt, causalNow)
+                : prev?.linesUpdatedAt),
             activeLineUpdatedAt:
               serverData.activeLineUpdatedAt ??
               (activeLineChanged
-                ? bumpMonotonicTs(prev?.activeLineUpdatedAt, now)
+                ? bumpMonotonicTs(prev?.activeLineUpdatedAt, causalNow)
                 : prev?.activeLineUpdatedAt),
-          };
+          });
         }
 
         savedSnapshot = reconciled;
@@ -593,23 +705,24 @@ export const useAuthStore = create<AuthState>((set, get) => {
           });
 
           if (!isApplyingSyncedConfig() && !isSilentUpdate) {
+            const tombFloor = Math.max(
+              getMaxMatchingTombstoneTimestamp('servers', {
+                id: s.id,
+                key: getEmbyServerSemanticKey(merged),
+              }),
+              getMaxMatchingTombstoneTimestamp('servers', {
+                id: s.id,
+                key: getEmbyServerSemanticKey(s),
+              })
+            );
+            const causalNow = Math.max(now, tombFloor + 1);
             const credChanged =
               (updates.username !== undefined && updates.username !== s.username) ||
               (updates.password !== undefined && updates.password !== s.password) ||
               (updates.accessToken !== undefined && updates.accessToken !== s.accessToken) ||
               (updates.userId !== undefined && updates.userId !== s.userId);
-            const cfgChanged =
-              (updates.name !== undefined && updates.name !== s.name) ||
-              getServerPrimaryUrl(merged) !== getServerPrimaryUrl(s) ||
-              ('primaryLineName' in updates && updates.primaryLineName !== s.primaryLineName) ||
-              (updates.primaryProxyMode !== undefined &&
-                merged.primaryProxyMode !== s.primaryProxyMode) ||
-              ('userAgent' in updates && updates.userAgent !== s.userAgent) ||
-              ('proxyConfig' in updates && !proxyConfigEqual(updates.proxyConfig, s.proxyConfig)) ||
-              (updates.directLibrary !== undefined &&
-                Boolean(updates.directLibrary) !== Boolean(s.directLibrary)) ||
-              (updates.directPlayback !== undefined &&
-                Boolean(updates.directPlayback) !== Boolean(s.directPlayback));
+            const changedCfgFields = computeChangedServerConfigFields(s, merged);
+            const cfgChanged = changedCfgFields.length > 0;
             const linesChanged =
               updates.backupLines !== undefined &&
               !backupLinesStructurallyEqual(s.backupLines, merged.backupLines);
@@ -619,25 +732,51 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
             if (credChanged || cfgChanged || linesChanged || activeLineChanged) {
               syncRelevantChanged = true;
-              merged = {
+              const resolvedCfgTs =
+                updates.configUpdatedAt ??
+                (cfgChanged ? bumpMonotonicTs(s.configUpdatedAt, causalNow) : s.configUpdatedAt);
+              const nextFieldTs = advanceServerConfigFieldTimestamps(
+                s,
+                changedCfgFields,
+                resolvedCfgTs || causalNow,
+                updates.configFieldUpdatedAt
+              );
+              const lineReconciled = linesChanged
+                ? reconcileUpdatedBackupLines({
+                    prevLines: s.backupLines,
+                    nextLines: merged.backupLines,
+                    prevTombstones: updates.deletedBackupLines ?? s.deletedBackupLines,
+                    prevLinesUpdatedAt: s.linesUpdatedAt,
+                    now: causalNow,
+                  })
+                : null;
+
+              merged = reconcileServerLines<SavedServer>({
                 ...merged,
+                ...(lineReconciled
+                  ? {
+                      backupLines: lineReconciled.backupLines,
+                      ...(lineReconciled.deletedBackupLines.length > 0
+                        ? { deletedBackupLines: lineReconciled.deletedBackupLines }
+                        : { deletedBackupLines: undefined }),
+                    }
+                  : {}),
                 credentialsUpdatedAt:
                   updates.credentialsUpdatedAt ??
                   (credChanged
-                    ? bumpMonotonicTs(s.credentialsUpdatedAt, now)
+                    ? bumpMonotonicTs(s.credentialsUpdatedAt, causalNow)
                     : s.credentialsUpdatedAt),
-                configUpdatedAt:
-                  updates.configUpdatedAt ??
-                  (cfgChanged ? bumpMonotonicTs(s.configUpdatedAt, now) : s.configUpdatedAt),
+                configUpdatedAt: resolvedCfgTs,
+                ...(nextFieldTs ? { configFieldUpdatedAt: nextFieldTs } : {}),
                 linesUpdatedAt:
                   updates.linesUpdatedAt ??
-                  (linesChanged ? bumpMonotonicTs(s.linesUpdatedAt, now) : s.linesUpdatedAt),
+                  (linesChanged ? bumpMonotonicTs(s.linesUpdatedAt, causalNow) : s.linesUpdatedAt),
                 activeLineUpdatedAt:
                   updates.activeLineUpdatedAt ??
                   (activeLineChanged
-                    ? bumpMonotonicTs(s.activeLineUpdatedAt, now)
+                    ? bumpMonotonicTs(s.activeLineUpdatedAt, causalNow)
                     : s.activeLineUpdatedAt),
-              };
+              });
             }
           }
 
@@ -898,34 +1037,55 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     updateStreamSpeedTestConfig: (config) => {
-      set((state) => {
-        const next = normalizeStreamSpeedTestConfig({
-          ...state.streamSpeedTestConfig,
-          ...config,
-        });
-        try {
-          writeStorageRaw(SPEED_TEST_CONFIG_KEY, JSON.stringify(next));
-        } catch (e) {
-          console.error(e);
-        }
-        return { streamSpeedTestConfig: next };
+      const prev = get().streamSpeedTestConfig;
+      const next = normalizeStreamSpeedTestConfig({
+        ...prev,
+        ...config,
       });
-      touchConfigSection('streamSpeedTestConfig');
+      const changedFields: string[] = [];
+      if (prev.durationSec !== next.durationSec) changedFields.push('durationSec');
+      if (prev.maxTrafficMB !== next.maxTrafficMB) changedFields.push('maxTrafficMB');
+      if (changedFields.length === 0) return;
+
+      set({ streamSpeedTestConfig: next });
+      try {
+        writeStorageRaw(SPEED_TEST_CONFIG_KEY, JSON.stringify(next));
+      } catch (e) {
+        console.error(e);
+      }
+      touchConfigFields('streamSpeedTestConfig', changedFields);
       notifyLocalConfigMutated('stream_speed_test_config');
     },
 
     updateGlobalProxyConfig: (config) => {
-      if (proxyConfigEqual(get().globalProxyConfig, config)) {
+      const prev = get().globalProxyConfig;
+      const semanticallySame = proxyConfigEqual(prev, config);
+      if (semanticallySame && !isApplyingSyncedConfig()) {
         return;
       }
+      const changedFields: string[] = [];
+      if (!semanticallySame) {
+        if ((prev.type || 'system') !== (config.type || 'system')) changedFields.push('type');
+        if ((prev.serverUrl || '') !== (config.serverUrl || '')) changedFields.push('serverUrl');
+        if ((prev.server || '') !== (config.server || '')) changedFields.push('server');
+        if ((prev.port ?? null) !== (config.port ?? null)) changedFields.push('port');
+        if ((prev.username || '') !== (config.username || '')) changedFields.push('username');
+        if ((prev.password || '') !== (config.password || '')) changedFields.push('password');
+      }
+
       set({ globalProxyConfig: config });
       try {
         writeStorageRaw(GLOBAL_PROXY_KEY, JSON.stringify(config));
       } catch (e) {
         console.error(e);
       }
-      touchConfigSection('globalProxyConfig');
-      notifyLocalConfigMutated('global_proxy_config');
+      if (!semanticallySame) {
+        touchConfigFields(
+          'globalProxyConfig',
+          changedFields.length > 0 ? changedFields : ['type']
+        );
+        notifyLocalConfigMutated('global_proxy_config');
+      }
       syncWithOptionalRevision(true);
     },
 

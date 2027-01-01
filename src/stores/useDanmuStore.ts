@@ -9,6 +9,7 @@ import {
 import { recordServerFailure, recordServerSuccess } from '../api/danmuServerHealth';
 import {
   clearDeletedTombstone,
+  getMaxMatchingTombstoneTimestamp,
   isApplyingSyncedConfig,
   notifyLocalConfigMutated,
   recordDeletedTombstone,
@@ -141,11 +142,18 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
     addServer: (data) => {
       const now = Date.now();
       const newId = `danmu-${now}-${Math.random().toString(36).substring(2, 7)}`;
+      const tombFloor = isApplyingSyncedConfig()
+        ? 0
+        : getMaxMatchingTombstoneTimestamp('danmuServers', {
+            key: normalizeDanmuKey(data.baseUrl),
+          });
       const newEntry: DanmuServerEntry = {
         ...data,
         id: newId,
         status: 'idle',
-        updatedAt: isApplyingSyncedConfig() ? data.updatedAt : data.updatedAt ?? now,
+        updatedAt: isApplyingSyncedConfig()
+          ? data.updatedAt
+          : data.updatedAt ?? Math.max(now, tombFloor + 1),
       };
       set((state) => {
         const next = [...state.servers, newEntry];
@@ -180,11 +188,23 @@ export const useDanmuStore = create<DanmuState>((set, get) => {
             previousBaseUrl = s.baseUrl;
             updatedBaseUrl = updates.baseUrl ?? s.baseUrl;
           }
+          const tombFloor = isConfigMutation
+            ? Math.max(
+                getMaxMatchingTombstoneTimestamp('danmuServers', {
+                  id,
+                  key: normalizeDanmuKey(updatedBaseUrl),
+                }),
+                getMaxMatchingTombstoneTimestamp('danmuServers', {
+                  id,
+                  key: normalizeDanmuKey(s.baseUrl),
+                })
+              )
+            : 0;
           return {
             ...s,
             ...updates,
             updatedAt: isConfigMutation
-              ? Math.max(now, (s.updatedAt || 0) + 1)
+              ? Math.max(now, (s.updatedAt || 0) + 1, tombFloor + 1)
               : updates.updatedAt ?? s.updatedAt,
           };
         });

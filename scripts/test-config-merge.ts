@@ -1720,14 +1720,14 @@ test('配置 Schema 版本演进：v1(无 schemaVersion) 与 v2 无缝兼容、�
   assert.equal(pullReport.localChanged, true);
   assert.equal(pullReport.remoteChanged, false);
 
-  // 4. 未来更高版本号（如 v3）在规范化与合并中保持向上兼容不降级
-  const futureV3 = makeConfig({ schemaVersion: 3 });
-  assert.equal(normalizeIncomingConfigSchema(futureV3).schemaVersion, 3);
-  const futureReport = mergeConfigDataWithReport(identicalV2Local, futureV3, {
+  // 4. 未来更高版本号（如 v4）在规范化与合并中保持向上兼容不降级
+  const futureV4 = makeConfig({ schemaVersion: 4 });
+  assert.equal(normalizeIncomingConfigSchema(futureV4).schemaVersion, 4);
+  const futureReport = mergeConfigDataWithReport(identicalV2Local, futureV4, {
     source: 'cloud_sync',
     now: 11_000,
   });
-  assert.equal(futureReport.merged.schemaVersion, 3);
+  assert.equal(futureReport.merged.schemaVersion, 4);
 });
 
 test('M3a：skipSegments 全清墓碑与离线单字段编辑合并时按字段折叠，不复活旧字段且较新全清仍转墓碑', () => {
@@ -2017,4 +2017,714 @@ test('M3b & M2：跨键迁移保留旧字段时间戳（即使主键含旧清除
       (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
     }
   }
+});
+
+test('Schema v3：复合配置分节逐字段 LWW（含 colorAdjust.* 子路径与 v2→v3 __base 基线兼容）', () => {
+  const deviceA = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    playerPreferences: {
+      ...DEFAULT_PLAYER_PREFERENCES,
+      subScale: 1.35,
+      preferredAudioLang: 'jpn',
+    },
+    skipSettings: {
+      ...DEFAULT_SKIP_SETTINGS,
+      skipIntroEnabled: false,
+    },
+    sectionUpdatedAt: {
+      playerPreferences: 2000,
+      skipSettings: 2100,
+    },
+    fieldUpdatedAt: {
+      playerPreferences: {
+        __base: 1000,
+        subScale: 2000,
+        preferredAudioLang: 2000,
+      },
+      skipSettings: {
+        __base: 1000,
+        skipIntroEnabled: 2100,
+      },
+    },
+  });
+
+  const deviceB = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    playerPreferences: {
+      ...DEFAULT_PLAYER_PREFERENCES,
+      bufferDurationSeconds: 180,
+      showRemainingTime: true,
+      colorAdjust: {
+        ...DEFAULT_PLAYER_PREFERENCES.colorAdjust,
+        contrast: 14,
+      },
+    },
+    skipSettings: {
+      ...DEFAULT_SKIP_SETTINGS,
+      skipOutroAction: 'ask',
+    },
+    sectionUpdatedAt: {
+      playerPreferences: 2500,
+      skipSettings: 2600,
+    },
+    fieldUpdatedAt: {
+      playerPreferences: {
+        __base: 1000,
+        bufferDurationSeconds: 2500,
+        showRemainingTime: 2500,
+        'colorAdjust.contrast': 2500,
+      },
+      skipSettings: {
+        __base: 1000,
+        skipOutroAction: 2600,
+      },
+    },
+  });
+
+  const ab = mergeConfigDataWithReport(deviceA, deviceB, {
+    source: 'cloud_sync',
+    now: 3000,
+  });
+  const ba = mergeConfigDataWithReport(deviceB, deviceA, {
+    source: 'cloud_sync',
+    now: 3000,
+  });
+
+  // 交换律：A⊕B 与 B⊕A 完全收敛，且双端各自修改的不同字段全部保留
+  assert.deepEqual(ab.merged.playerPreferences, ba.merged.playerPreferences);
+  assert.deepEqual(ab.merged.skipSettings, ba.merged.skipSettings);
+  assert.equal(ab.merged.playerPreferences?.subScale, 1.35);
+  assert.equal(ab.merged.playerPreferences?.preferredAudioLang, 'jpn');
+  assert.equal(ab.merged.playerPreferences?.bufferDurationSeconds, 180);
+  assert.equal(ab.merged.playerPreferences?.showRemainingTime, true);
+  assert.equal(ab.merged.playerPreferences?.colorAdjust?.contrast, 14);
+  assert.equal(ab.merged.skipSettings.skipIntroEnabled, false);
+  assert.equal(ab.merged.skipSettings.skipOutroAction, 'ask');
+  assert.equal(ab.localChanged, true);
+  assert.equal(ab.remoteChanged, true);
+
+  // 混合版本兼容：旧 v2 快照（整节时间戳 1500，改了 subBold=true）与 v3 快照（__base=1000，仅改 bufferDurationSeconds=240@2000）
+  const legacyV2 = makeConfig({
+    schemaVersion: 2,
+    playerPreferences: {
+      ...DEFAULT_PLAYER_PREFERENCES,
+      subBold: true,
+    },
+    sectionUpdatedAt: {
+      playerPreferences: 1500,
+    },
+  });
+  const upgradedV3 = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    playerPreferences: {
+      ...DEFAULT_PLAYER_PREFERENCES,
+      bufferDurationSeconds: 240,
+    },
+    sectionUpdatedAt: {
+      playerPreferences: 2000,
+    },
+    fieldUpdatedAt: {
+      playerPreferences: {
+        __base: 1000,
+        bufferDurationSeconds: 2000,
+      },
+    },
+  });
+  const mixed = mergeConfigDataWithReport(upgradedV3, legacyV2, {
+    source: 'cloud_sync',
+    now: 3000,
+  });
+  assert.equal(mixed.merged.playerPreferences?.subBold, true);
+  assert.equal(mixed.merged.playerPreferences?.bufferDurationSeconds, 240);
+
+  const idempotent = mergeConfigDataWithReport(mixed.merged, mixed.merged, {
+    source: 'cloud_sync',
+    now: 3500,
+  });
+  assert.equal(idempotent.localChanged, false);
+  assert.equal(idempotent.remoteChanged, false);
+});
+
+test('Schema v3：弹幕设置逐字段合并 + blockedWords 因果 OR-Set（按 D 键切开关绝不覆盖或复活屏蔽词）', () => {
+  const now = 10_000;
+  // 设备 A：在 t=2000 新增 "刷屏"，在 t=2100 删除存量词 "打卡"
+  const deviceA = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    danmakuSettings: {
+      ...BASE_DANMAKU_SETTINGS,
+      visible: true,
+      opacity: 0.7,
+      blockedWords: ['剧透', '刷屏'],
+    },
+    sectionUpdatedAt: { danmakuSettings: 2100 },
+    fieldUpdatedAt: {
+      danmakuSettings: {
+        __base: 1000,
+        opacity: 1900,
+        blockedWords: 2100,
+      },
+    },
+    blockedWordUpdatedAt: {
+      剧透: { state: 'added', updatedAt: 1000 },
+      打卡: { state: 'removed', updatedAt: 2100 },
+      刷屏: { state: 'added', updatedAt: 2000 },
+    },
+  });
+
+  // 设备 B：在 t=2200 新增 "前方高能"，随后在 t=3000 按 D 键关闭弹幕开关（此时 B 的屏蔽词列表仍含旧词 "打卡"@1000）
+  const deviceB = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    danmakuSettings: {
+      ...BASE_DANMAKU_SETTINGS,
+      visible: false,
+      fontSize: 30,
+      blockedWords: ['剧透', '打卡', '前方高能'],
+    },
+    sectionUpdatedAt: { danmakuSettings: 3000 },
+    fieldUpdatedAt: {
+      danmakuSettings: {
+        __base: 1000,
+        fontSize: 2300,
+        blockedWords: 2200,
+        visible: 3000,
+      },
+    },
+    blockedWordUpdatedAt: {
+      剧透: { state: 'added', updatedAt: 1000 },
+      打卡: { state: 'added', updatedAt: 1000 },
+      前方高能: { state: 'added', updatedAt: 2200 },
+    },
+  });
+
+  const report = mergeConfigDataWithReport(deviceA, deviceB, {
+    source: 'cloud_sync',
+    now,
+  });
+
+  assert.equal(report.merged.danmakuSettings.visible, false);
+  assert.equal(report.merged.danmakuSettings.opacity, 0.7);
+  assert.equal(report.merged.danmakuSettings.fontSize, 30);
+  // 并发新增的 "刷屏" 与 "前方高能" 求并集保留（按更新的 listTs=2200 侧顺序收敛）；已被 A 在 t=2100 删除的 "打卡" 绝不被 B 的 t=3000 开关动作复活
+  assert.deepEqual(report.merged.danmakuSettings.blockedWords, [
+    '剧透',
+    '前方高能',
+    '刷屏',
+  ]);
+  assert.equal(report.merged.blockedWordUpdatedAt?.['打卡']?.state, 'removed');
+
+  // 严格对称性：B 合并已上传的 report.merged 时同样无乒乓回写
+  const remergeFromB = mergeConfigDataWithReport(deviceB, report.merged, {
+    source: 'cloud_sync',
+    now: now + 500,
+  });
+  assert.equal(remergeFromB.remoteChanged, false);
+  assert.deepEqual(
+    remergeFromB.merged.danmakuSettings.blockedWords,
+    report.merged.danmakuSettings.blockedWords
+  );
+});
+
+test('Schema v3：Emby 服务器配置逐字段合并、备用线路逐实体 LWW/墓碑与同时间戳静默续期 Token 保活', () => {
+  const now = 20_000;
+  // 设备 A：改了 userAgent@2000，新增备用线路 cdn3@2050，删除旧线路 cdn1@2100，且在 401 时静默换取了新 Token（credentialsUpdatedAt 保持 1000）
+  const serverA = makeServer({
+    name: '旧名称',
+    userAgent: 'SenPlayer/5.8.2',
+    directLibrary: false,
+    accessToken: 'tok-fresh-refreshed',
+    credentialsUpdatedAt: 1000,
+    configUpdatedAt: 2000,
+    configFieldUpdatedAt: {
+      __base: 1000,
+      userAgent: 2000,
+    },
+    linesUpdatedAt: 2100,
+    backupLines: [
+      { id: 'line-2', name: '线路二', url: 'https://cdn2.example.com', proxyMode: 'follow', updatedAt: 1000 },
+      { id: 'line-3', name: '线路三', url: 'https://cdn3.example.com', proxyMode: 'proxy', updatedAt: 2050 },
+    ],
+    deletedBackupLines: [
+      { id: 'line-1', key: 'https://cdn1.example.com', deletedAt: 2100 },
+    ],
+  });
+
+  // 设备 B：改了 name@2500 与 directLibrary@2500，新增备用线路 cdn4@2600（仍残留旧 cdn1@1000 与旧 tok-old@1000）
+  const serverB = makeServer({
+    name: '主力家庭影院',
+    userAgent: '',
+    directLibrary: true,
+    accessToken: 'tok-old-expired',
+    credentialsUpdatedAt: 1000,
+    configUpdatedAt: 2500,
+    configFieldUpdatedAt: {
+      __base: 1000,
+      name: 2500,
+      directLibrary: 2500,
+    },
+    linesUpdatedAt: 2600,
+    backupLines: [
+      { id: 'line-1', name: '线路一', url: 'https://cdn1.example.com', proxyMode: 'follow', updatedAt: 1000 },
+      { id: 'line-2', name: '线路二', url: 'https://cdn2.example.com', proxyMode: 'follow', updatedAt: 1000 },
+      { id: 'line-4', name: '线路四', url: 'https://cdn4.example.com', proxyMode: 'direct', updatedAt: 2600 },
+    ],
+  });
+
+  const report = mergeConfigDataWithReport(
+    makeConfig({ schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION, servers: [serverA] }),
+    makeConfig({ schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION, servers: [serverB] }),
+    {
+      source: 'cloud_sync',
+      remoteExportedAt: 5000,
+      lastSyncTime: 1000,
+      now,
+    }
+  );
+
+  const mergedSrv = report.merged.servers[0];
+  assert.equal(mergedSrv.name, '主力家庭影院');
+  assert.equal(mergedSrv.directLibrary, true);
+  assert.equal(mergedSrv.userAgent, 'SenPlayer/5.8.2');
+  // 尽管远端 exportedAt(5000) > lastSyncTime(1000)，同 credentialsUpdatedAt 下本机刚静默续期的有效 Token 绝不被旧 Token 降级
+  assert.equal(mergedSrv.accessToken, 'tok-fresh-refreshed');
+  assert.deepEqual(
+    (mergedSrv.backupLines || []).map((l) => l.url),
+    [
+      'https://cdn2.example.com',
+      'https://cdn4.example.com',
+      'https://cdn3.example.com',
+    ]
+  );
+
+  // 严格对称性：B 侧拉取合并后的快照绝不因数组顺序差异产生乒乓回写
+  const remergeFromServerB = mergeConfigDataWithReport(
+    makeConfig({ schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION, servers: [serverB] }),
+    report.merged,
+    {
+      source: 'cloud_sync',
+      now: now + 50,
+    }
+  );
+  assert.equal(remergeFromServerB.remoteChanged, false);
+
+  const idempotent = mergeConfigDataWithReport(report.merged, report.merged, {
+    source: 'cloud_sync',
+    now: now + 100,
+  });
+  assert.equal(idempotent.localChanged, false);
+  assert.equal(idempotent.remoteChanged, false);
+});
+
+test('Schema v3：skipSegments 跨服规范化清除墓碑穿透 (canon::*) 与同服旧键 series_<id> → series_<id>::S1 自动收敛', () => {
+  const now = 30_000;
+  // 1. 跨服规范化墓碑：服 1 存有 TMDB=95479 的 S1(t=1500) 与 S2(t=1500)；服 2 在 t=2500 清除了同一剧 S1 片头片尾
+  const server1Local = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {
+      'series_srv1::S1': {
+        itemId: 'ep-s1',
+        introEnd: 88,
+        introUpdatedAt: 1500,
+        seasonNumber: 1,
+        seriesName: '跨服测试剧',
+        seriesProviderIds: { tmdb: '95479' },
+        canonicalKey: 'series:ext:tmdb:95479::s1',
+        updatedAt: 1500,
+      },
+      'series_srv1::S2': {
+        itemId: 'ep-s2',
+        introEnd: 95,
+        introUpdatedAt: 1500,
+        seasonNumber: 2,
+        seriesName: '跨服测试剧',
+        seriesProviderIds: { tmdb: '95479' },
+        canonicalKey: 'series:ext:tmdb:95479::s2',
+        updatedAt: 1500,
+      },
+      // 同服残留的旧无季号键 series_legacy (t=1000)，而新键 series_legacy::S1 (t=2200) 已升级
+      series_legacy: {
+        itemId: 'ep-leg-1',
+        introEnd: 70,
+        introUpdatedAt: 1000,
+        updatedAt: 1000,
+      },
+    },
+  });
+
+  const server2Remote = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {
+      'series_legacy::S1': {
+        itemId: 'ep-leg-1',
+        introEnd: 92,
+        introUpdatedAt: 2200,
+        seasonNumber: 1,
+        updatedAt: 2200,
+      },
+    },
+    mapEntryUpdatedAt: {
+      skipSegments: {
+        'series_srv2::S1': 2500,
+        'canon::series:ext:tmdb:95479::s1': 2500,
+      },
+    },
+  });
+
+  const merged = mergeConfigDataWithReport(server1Local, server2Remote, {
+    source: 'cloud_sync',
+    now,
+  });
+
+  // S1 被跨服规范墓碑清除，不留孤儿旧条目；S2 完全不受影响
+  assert.equal(merged.merged.skipSegments['series_srv1::S1'], undefined);
+  assert.equal(merged.merged.skipSegments['series_srv1::S2']?.introEnd, 95);
+  // 旧无季号键 series_legacy 已收敛折入 series_legacy::S1，不再污染 S2 回退链
+  assert.equal(merged.merged.skipSegments.series_legacy, undefined);
+  assert.equal(merged.merged.skipSegments['series_legacy::S1']?.introEnd, 92);
+
+  const idempotent = mergeConfigDataWithReport(merged.merged, merged.merged, {
+    source: 'cloud_sync',
+    now: now + 100,
+  });
+  assert.equal(idempotent.localChanged, false);
+  assert.equal(idempotent.remoteChanged, false);
+});
+
+test('Schema v3：因果单调时钟防快钟墓碑误杀重添条目，且超容量上限字典与 Store 往返零乒乓收敛', async () => {
+  const storageMap = new Map<string, string>();
+  const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const mockStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+    clear: () => {
+      storageMap.clear();
+    },
+    key: (idx: number) => Array.from(storageMap.keys())[idx] ?? null,
+    get length() {
+      return storageMap.size;
+    },
+  } as Storage;
+  (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+
+  try {
+    const [
+      { useAuthStore },
+      { useDanmuStore },
+      { usePlaybackSyncStore },
+      { getLocalConfigSnapshot, applyConfigToStores },
+      { PLAYER_DICTIONARY_CAPS },
+    ] = await Promise.all([
+      import('../src/stores/useAuthStore'),
+      import('../src/stores/useDanmuStore'),
+      import('../src/stores/usePlaybackSyncStore'),
+      import('../src/services/configBackupService'),
+      import('../src/utils/storageAdapter'),
+    ]);
+
+    const fastFutureTombTs = Date.now() + 60_000;
+    const cap = PLAYER_DICTIONARY_CAPS.seriesOffsets;
+    const overflowCount = cap + 15;
+    const manySeriesOffsets: Record<string, number> = {};
+    const manySeriesOffsetsTs: Record<string, number> = {};
+    for (let i = 1; i <= overflowCount; i++) {
+      manySeriesOffsets[`series_${i}`] = (i % 10) + 0.5;
+      manySeriesOffsetsTs[`series_${i}`] = 1000 + i;
+    }
+
+    // 远端快钟设备 (+60s) 曾删除过一个 Emby 服、一个弹幕节点与一条观看记录，并携带超出上限的 seriesOffsets
+    const remoteWithFastTombstones = makeConfig({
+      schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+      seriesOffsets: manySeriesOffsets,
+      playbackSyncSettings: {
+        enabled: true,
+        syncViaCloud: true,
+        promptMode: 'prompt',
+        syncEpisodes: true,
+        syncMovies: true,
+      },
+      watchHistoryLedger: {},
+      mapEntryUpdatedAt: {
+        seriesOffsets: manySeriesOffsetsTs,
+        watchHistory: {
+          'movie:tmdb:8888': fastFutureTombTs,
+        },
+      },
+      tombstones: {
+        servers: [
+          { id: 'srv-fast-old', key: 'https://fast.example.com___demo-user', deletedAt: fastFutureTombTs },
+        ],
+        danmuServers: [
+          { id: 'danmu-fast-old', key: 'https://danmu-fast.example.com/tok', deletedAt: fastFutureTombTs },
+        ],
+      },
+    });
+
+    // 先将远端快照应用到本地 Store（模拟已拉取到快钟墓碑）
+    const firstMerge = mergeConfigDataWithReport(
+      makeConfig({ schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION }),
+      remoteWithFastTombstones,
+      { source: 'cloud_sync' }
+    );
+    assert.equal(Object.keys(firstMerge.merged.seriesOffsets || {}).length, cap);
+    // 最旧的 15 条记录被确定性淘汰，最新的记录保留
+    assert.equal(firstMerge.merged.seriesOffsets?.series_1, undefined);
+    assert.ok(firstMerge.merged.seriesOffsets?.[`series_${overflowCount}`] !== undefined);
+    applyConfigToStores(firstMerge.merged, 'replace');
+
+    // 验证字典裁剪后 Store 快照再次与合并快照比较时零乒乓（不会因裁剪差反复触发上传）
+    const snapAfterCap = getLocalConfigSnapshot({ includeSecrets: true });
+    const capConverge = mergeConfigDataWithReport(snapAfterCap, firstMerge.merged, {
+      source: 'cloud_sync',
+    });
+    assert.equal(capConverge.localChanged, false);
+    assert.equal(capConverge.remoteChanged, false);
+
+    // 用户在本机（时钟比远端慢 60s）重新添加刚才被删除的 Emby 服务器、弹幕节点与观看进度
+    useAuthStore.getState().addOrUpdateServer({
+      id: 'srv-fast-reborn',
+      name: '重添影院',
+      url: 'https://fast.example.com',
+      userId: 'u-fast',
+      username: 'demo-user',
+      accessToken: 'tok-reborn',
+    });
+    useDanmuStore.getState().addServer({
+      name: '重添弹幕源',
+      baseUrl: 'https://danmu-fast.example.com/tok',
+      preferredPlatform: '',
+    });
+    usePlaybackSyncStore.getState().upsertRecord({
+      key: 'movie:tmdb:8888',
+      mediaKind: 'Movie',
+      title: '重播测试电影',
+      providerIds: { tmdb: '8888' },
+      positionSeconds: 600,
+      durationSeconds: 3600,
+      played: false,
+      sourceServerName: 'Home Emby',
+      sourceServerKey: 'https://emby.example.com___demo-user',
+      sourceItemId: 'ep-fast',
+      updatedAt: Date.now(),
+    });
+
+    const localReaddedSnap = getLocalConfigSnapshot({ includeSecrets: true });
+    const syncAgainstFastRemote = mergeConfigDataWithReport(
+      localReaddedSnap,
+      remoteWithFastTombstones,
+      { source: 'cloud_sync' }
+    );
+
+    assert.equal(
+      syncAgainstFastRemote.merged.servers.some(
+        (s) => getEmbyServerSemanticKey(s) === 'https://fast.example.com___demo-user'
+      ),
+      true
+    );
+    assert.equal(
+      syncAgainstFastRemote.merged.danmuServers.some(
+        (d) => getDanmuServerSemanticKey(d) === 'https://danmu-fast.example.com/tok'
+      ),
+      true
+    );
+    assert.ok(syncAgainstFastRemote.merged.watchHistoryLedger?.['movie:tmdb:8888']);
+  } finally {
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
+    }
+  }
+});
+
+test('Code Review 回归：双端独立 401 静默续期 Token 零乒乓、脱敏全局代理保留密码、未追踪基线词/线路删后不复活、同名翻拍剧年份墓碑隔离', () => {
+  const now = 50_000;
+
+  // 1. Blocker 1：双端在相同 credentialsUpdatedAt=1000 下各自静默刷新出不同 accessToken，互相同步绝不乒乓上传
+  const devATokenOnly = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    servers: [makeServer({ accessToken: 'tok-device-a', credentialsUpdatedAt: 1000 })],
+  });
+  const devBTokenOnly = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    servers: [makeServer({ accessToken: 'tok-device-b', credentialsUpdatedAt: 1000 })],
+  });
+  const aWithB = mergeConfigDataWithReport(devATokenOnly, devBTokenOnly, {
+    source: 'cloud_sync',
+    now,
+  });
+  assert.equal(aWithB.merged.servers[0].accessToken, 'tok-device-a');
+  assert.equal(aWithB.localChanged, false);
+  assert.equal(aWithB.remoteChanged, false);
+
+  const bWithA = mergeConfigDataWithReport(devBTokenOnly, devATokenOnly, {
+    source: 'cloud_sync',
+    now,
+  });
+  assert.equal(bWithA.merged.servers[0].accessToken, 'tok-device-b');
+  assert.equal(bWithA.localChanged, false);
+  assert.equal(bWithA.remoteChanged, false);
+
+  // 若远端 accessToken 为空串，仍应触发 remoteChanged=true 修复远端
+  const emptyRemoteToken = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    servers: [makeServer({ accessToken: '', credentialsUpdatedAt: 1000 })],
+  });
+  const healRemote = mergeConfigDataWithReport(devATokenOnly, emptyRemoteToken, {
+    source: 'cloud_sync',
+    now,
+  });
+  assert.equal(healRemote.remoteChanged, true);
+
+  // 2. Major 3：本地含完整全局代理密码（且在 t=2000 改过 username），合并较新/导入的脱敏配置时绝不清空密码也不虚高密码时间戳
+  const unredactedLocalProxy = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    globalProxyConfig: {
+      type: 'http',
+      server: 'proxy.example.com',
+      port: 8080,
+      username: 'proxy-user-new',
+      password: 'real-proxy-secret',
+      serverUrl: 'http://proxy-user:real-proxy-secret@proxy.example.com:8080',
+    },
+    sectionUpdatedAt: { globalProxyConfig: 2000 },
+    fieldUpdatedAt: {
+      globalProxyConfig: {
+        __base: 1000,
+        username: 2000,
+      },
+    },
+  });
+  const redactedImportProxy = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    secretsRedacted: true,
+    globalProxyConfig: {
+      type: 'socks5',
+      server: 'proxy.example.com',
+      port: 8080,
+      username: 'proxy-user-old',
+      password: '',
+      serverUrl: 'http://proxy.example.com:8080',
+    },
+    sectionUpdatedAt: { globalProxyConfig: 1500 },
+    fieldUpdatedAt: {
+      globalProxyConfig: {
+        __base: 1500,
+        type: 1500,
+        password: 1500,
+        serverUrl: 1500,
+      },
+    },
+  });
+  const proxyMerge = mergeConfigDataWithReport(unredactedLocalProxy, redactedImportProxy, {
+    source: 'file_import',
+    now,
+  });
+  assert.equal(proxyMerge.merged.globalProxyConfig.type, 'socks5');
+  assert.equal(proxyMerge.merged.globalProxyConfig.username, 'proxy-user-new');
+  assert.equal(proxyMerge.merged.globalProxyConfig.password, 'real-proxy-secret');
+  assert.equal(
+    proxyMerge.merged.globalProxyConfig.serverUrl,
+    'http://proxy-user:real-proxy-secret@proxy.example.com:8080'
+  );
+  // 密码字段时间戳必须精确钉在未脱敏侧的真实基线 1000，绝不继承脱敏侧的 __base=1500 造成虚高
+  assert.equal(proxyMerge.merged.fieldUpdatedAt?.globalProxyConfig?.password, 1000);
+
+  // 3. Major 4A & 4B：未显式写入元数据的存量基线屏蔽词与存量备用线路，在对端已删除、本端离线新增无关项时绝不虚高复活
+  const devAOfflineAddOther = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    danmakuSettings: {
+      ...BASE_DANMAKU_SETTINGS,
+      blockedWords: ['剧透', '新词A'],
+    },
+    sectionUpdatedAt: { danmakuSettings: 2500 },
+    fieldUpdatedAt: {
+      danmakuSettings: {
+        __base: 1000,
+        blockedWords: 2500,
+      },
+    },
+    blockedWordUpdatedAt: {
+      新词A: { state: 'added', updatedAt: 2500 },
+    },
+    servers: [
+      makeServer({
+        linesUpdatedAt: 5000,
+        backupLines: [
+          { id: 'legacy-1', name: '旧线1', url: 'https://legacy1.example.com', proxyMode: 'follow' },
+          { id: 'new-2', name: '新线2', url: 'https://new2.example.com', proxyMode: 'direct', updatedAt: 5000 },
+        ],
+      }),
+    ],
+  });
+  const devBDeletedBaseline = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    danmakuSettings: {
+      ...BASE_DANMAKU_SETTINGS,
+      blockedWords: [],
+    },
+    sectionUpdatedAt: { danmakuSettings: 2000 },
+    fieldUpdatedAt: {
+      danmakuSettings: {
+        __base: 1000,
+        blockedWords: 2000,
+      },
+    },
+    blockedWordUpdatedAt: {
+      剧透: { state: 'removed', updatedAt: 2000 },
+    },
+    servers: [
+      makeServer({
+        linesUpdatedAt: 3000,
+        backupLines: [],
+        deletedBackupLines: [
+          { id: 'legacy-1', key: 'https://legacy1.example.com', deletedAt: 3000 },
+        ],
+      }),
+    ],
+  });
+  const noResurrectMerge = mergeConfigDataWithReport(devAOfflineAddOther, devBDeletedBaseline, {
+    source: 'cloud_sync',
+    now,
+  });
+  assert.deepEqual(noResurrectMerge.merged.danmakuSettings.blockedWords, ['新词A']);
+  assert.deepEqual(
+    (noResurrectMerge.merged.servers[0].backupLines || []).map((l) => l.url),
+    ['https://new2.example.com']
+  );
+
+  // 4. Minor 5A：清空已刮削剧或旧版年份剧的片头片尾，绝不跨年份误杀未刮削同名翻拍剧
+  const unscraped2019Remake = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {
+      'series_remake2019::S1': {
+        itemId: 'ep-2019',
+        introEnd: 89,
+        introUpdatedAt: 1500,
+        seasonNumber: 1,
+        seriesName: '白色巨塔',
+        seriesYear: 2019,
+        canonicalKey: 'series:title:白色巨塔::s1',
+        updatedAt: 1500,
+      },
+    },
+  });
+  const cleared2003Original = makeConfig({
+    schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
+    skipSegments: {},
+    mapEntryUpdatedAt: {
+      skipSegments: {
+        'canon::series:title:白色巨塔:2003::s1': 2500,
+        'canon::series:tmdb:12345::s1': 2500,
+      },
+    },
+  });
+  const remakeSafeMerge = mergeConfigDataWithReport(unscraped2019Remake, cleared2003Original, {
+    source: 'cloud_sync',
+    now,
+  });
+  assert.equal(remakeSafeMerge.merged.skipSegments['series_remake2019::S1']?.introEnd, 89);
 });

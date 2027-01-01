@@ -2,7 +2,16 @@
 
 import { AwsClient } from 'aws4fetch';
 import { formatHttpErrorMessage, getGlobalProxyConfig, httpClient } from '../http';
-import { SyncDriverTestResult, SyncRemoteFileNotFoundError } from './webdav';
+import {
+  extractStrongEtag,
+  isStrongEtag,
+  SyncDownloadResult,
+  SyncDriverTestResult,
+  SyncRemoteConflictError,
+  SyncRemoteFileNotFoundError,
+  SyncUploadOptions,
+  SyncUploadResult,
+} from './webdav';
 
 export interface S3Config {
   endpoint: string; // 如 "https://s3.us-east-1.amazonaws.com" 或 "https://<account>.r2.cloudflarestorage.com"
@@ -153,7 +162,7 @@ export class S3SyncDriver {
     }
   }
 
-  async download(fileName?: string): Promise<string> {
+  async downloadWithMeta(fileName?: string): Promise<SyncDownloadResult> {
     const target = this.getTargetUrl(fileName);
     const res = await this.fetchSigned(target, {
       method: 'GET',
@@ -182,24 +191,65 @@ export class S3SyncDriver {
       throw new Error(`S3 下载失败: HTTP ${res.status} ${res.statusText}`);
     }
 
-    return await res.text();
+    return {
+      content: await res.text(),
+      etag: extractStrongEtag(res.headers),
+    };
   }
 
-  async upload(content: string, fileName?: string): Promise<void> {
+  async download(fileName?: string): Promise<string> {
+    const result = await this.downloadWithMeta(fileName);
+    return result.content;
+  }
+
+  async upload(
+    content: string,
+    fileName?: string,
+    options?: SyncUploadOptions
+  ): Promise<SyncUploadResult> {
     const target = this.getTargetUrl(fileName);
-    const res = await this.fetchSigned(target, {
+    const baseHeaders: Record<string, string> = {
+      'Content-Type': 'application/json; charset=utf-8',
+    };
+    const conditionalHeaders: Record<string, string> = {};
+    if (isStrongEtag(options?.expectedEtag)) {
+      conditionalHeaders['If-Match'] = options.expectedEtag.trim();
+    } else if (options?.requireAbsent) {
+      conditionalHeaders['If-None-Match'] = '*';
+    }
+    const hasConditional = Object.keys(conditionalHeaders).length > 0;
+
+    let res = await this.fetchSigned(target, {
       method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-      },
+      headers: hasConditional
+        ? { ...baseHeaders, ...conditionalHeaders }
+        : baseHeaders,
       body: content,
     });
 
+    // 兼容部分旧版自建 S3 兼容存储尚未实现条件 PutObject 返回 400 / 501 的场景，自动重新签名并降级无条件上传
+    if (hasConditional && (res.status === 400 || res.status === 501)) {
+      res = await this.fetchSigned(target, {
+        method: 'PUT',
+        headers: baseHeaders,
+        body: content,
+      });
+    }
+
+    if (res.status === 412 || (hasConditional && res.status === 409)) {
+      throw new SyncRemoteConflictError(
+        `S3 远端配置已被其他设备并发更新 (HTTP ${res.status})`
+      );
+    }
     if (res.status === 403) {
       throw new Error('S3 权限不足或密钥错误 (HTTP 403)');
     }
     if (!res.ok && res.status !== 200 && res.status !== 201) {
       throw new Error(`S3 上传失败: HTTP ${res.status} ${res.statusText}`);
     }
+
+    return {
+      etag: extractStrongEtag(res.headers),
+    };
   }
 }

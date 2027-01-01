@@ -11,6 +11,8 @@ import { systemCommands } from '../bridge/tauriCommands';
 import { encryptData, decryptData } from '../utils/crypto';
 import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
 import {
+  getBlockedWordTimestampsSnapshot,
+  getFieldTimestampsSnapshot,
   getMapEntryTimestampsSnapshot,
   getSectionTimestampsSnapshot,
   getTombstonesSnapshot,
@@ -160,6 +162,8 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
   const playbackSyncState = usePlaybackSyncStore.getState();
   const includeWatchHistory = playbackSyncState.settings.syncViaCloud !== false;
   const sectionUpdatedAt = getSectionTimestampsSnapshot();
+  const fieldUpdatedAt = getFieldTimestampsSnapshot();
+  const blockedWordUpdatedAt = getBlockedWordTimestampsSnapshot();
   const rawMapEntryUpdatedAt = getMapEntryTimestampsSnapshot();
   const mapEntryUpdatedAt = includeWatchHistory
     ? rawMapEntryUpdatedAt
@@ -194,6 +198,8 @@ export function getLocalConfigSnapshot(options?: { includeSecrets?: boolean }): 
     ...(includeWatchHistory ? { watchHistoryLedger: { ...playbackSyncState.records } } : {}),
     ...(!includeSecrets ? { secretsRedacted: true } : {}),
     ...(Object.keys(sectionUpdatedAt).length > 0 ? { sectionUpdatedAt } : {}),
+    ...(Object.keys(fieldUpdatedAt).length > 0 ? { fieldUpdatedAt } : {}),
+    ...(Object.keys(blockedWordUpdatedAt).length > 0 ? { blockedWordUpdatedAt } : {}),
     ...(Object.keys(mapEntryUpdatedAt).length > 0 ? { mapEntryUpdatedAt } : {}),
     ...(Object.keys(tombstones).length > 0 ? { tombstones } : {}),
   };
@@ -385,6 +391,8 @@ function applyResolvedSnapshotToStores(
     }
     replaceSyncMetaSnapshots({
       sectionUpdatedAt: resolved.sectionUpdatedAt ?? {},
+      fieldUpdatedAt: resolved.fieldUpdatedAt ?? {},
+      blockedWordUpdatedAt: resolved.blockedWordUpdatedAt ?? {},
       mapEntryUpdatedAt: nextMapEntryUpdatedAt,
       tombstones: resolved.tombstones ?? {},
     });

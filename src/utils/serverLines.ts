@@ -1,4 +1,8 @@
 import { ProxyConfig, formatProxyUrl } from '../api/http';
+import {
+  sanitizeTombstoneList,
+  type DeletedItemTombstone,
+} from '../services/configSyncMeta';
 
 /** 单条线路的连接策略：跟随全局 / 强制直连 / 强制代理 */
 export type RouteProxyMode = 'follow' | 'direct' | 'proxy';
@@ -94,6 +98,8 @@ export interface ServerBackupLine {
   lastSpeedSampleTitle?: string;
   /** 最近一次流媒体测速错误信息 */
   lastSpeedTestError?: string;
+  /** 该条备用线路（名称 / 地址 / 代理模式）最后修改时间戳（ms） */
+  updatedAt?: number;
 }
 
 export interface ResolvedServerLine {
@@ -203,6 +209,10 @@ export function sanitizeBackupLines(lines?: ServerBackupLine[] | null): ServerBa
     seenIds.add(id);
 
     const cleanName = (raw.name || '').trim() || formatLineHost(cleanUrl) || `备用线路 ${result.length + 1}`;
+    const updatedAt =
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+        ? Math.floor(raw.updatedAt)
+        : undefined;
     result.push({
       id,
       name: cleanName,
@@ -217,6 +227,7 @@ export function sanitizeBackupLines(lines?: ServerBackupLine[] | null): ServerBa
       lastSpeedTestAt: raw.lastSpeedTestAt,
       lastSpeedSampleTitle: raw.lastSpeedSampleTitle,
       lastSpeedTestError: raw.lastSpeedTestError,
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
     });
   }
 
@@ -485,6 +496,143 @@ export function mergeBackupLines(
   }
 
   return Array.from(byUrl.values());
+}
+
+/**
+ * 在本地新增/编辑服务器备用线路列表时，逐条计算单调 `updatedAt` 并维护被删线路墓碑：
+ * - 未发生配置变化（`name` / `url` / `proxyMode` 均未变）的既有线路保持原 `updatedAt`，绝不虚高；
+ * - 新增或被编辑的线路推进 `updatedAt > max(prevLine.updatedAt, matchingTombstone.deletedAt)` 并清除旧墓碑；
+ * - 被移除的线路写入 90 天 TTL 墓碑，确保多端合并时既保留他端并发新增线路，又能同步删除不复活。
+ */
+export function reconcileUpdatedBackupLines(params: {
+  prevLines?: ServerBackupLine[] | null;
+  nextLines?: ServerBackupLine[] | null;
+  prevTombstones?: DeletedItemTombstone[] | null;
+  prevLinesUpdatedAt?: number;
+  now?: number;
+}): {
+  backupLines: ServerBackupLine[];
+  deletedBackupLines: DeletedItemTombstone[];
+  changed: boolean;
+} {
+  const now = Math.floor(params.now ?? Date.now());
+  const prevClean = sanitizeBackupLines(params.prevLines);
+  const nextClean = sanitizeBackupLines(params.nextLines);
+  const baseTombstones = sanitizeTombstoneList(params.prevTombstones, now);
+  const legacyBaseline =
+    typeof params.prevLinesUpdatedAt === 'number' &&
+    Number.isFinite(params.prevLinesUpdatedAt) &&
+    params.prevLinesUpdatedAt > 0
+      ? Math.floor(params.prevLinesUpdatedAt)
+      : 0;
+
+  const prevById = new Map<string, ServerBackupLine>();
+  const prevByUrl = new Map<string, ServerBackupLine>();
+  for (const line of prevClean) {
+    prevById.set(line.id, line);
+    prevByUrl.set(line.url.toLowerCase(), line);
+  }
+
+  const findTombstoneMaxTs = (id: string, urlLower: string): number => {
+    let maxTs = 0;
+    for (const t of baseTombstones) {
+      if ((id && t.id === id) || (urlLower && t.key === urlLower)) {
+        if (t.deletedAt > maxTs) maxTs = t.deletedAt;
+      }
+    }
+    return maxTs;
+  };
+
+  const matchedPrevIds = new Set<string>();
+  const revivedIds = new Set<string>();
+  const revivedUrls = new Set<string>();
+  let changed = prevClean.length !== nextClean.length;
+
+  const reconciledLines = nextClean.map((line, idx) => {
+    const urlLower = line.url.toLowerCase();
+    let prevMatch = prevById.get(line.id);
+    if (!prevMatch || matchedPrevIds.has(prevMatch.id)) {
+      const byUrl = prevByUrl.get(urlLower);
+      if (byUrl && !matchedPrevIds.has(byUrl.id)) {
+        prevMatch = byUrl;
+      } else {
+        prevMatch = undefined;
+      }
+    }
+
+    if (prevMatch) {
+      matchedPrevIds.add(prevMatch.id);
+      if (prevClean[idx]?.id !== prevMatch.id) {
+        changed = true;
+      }
+      const lineModified =
+        prevMatch.url !== line.url ||
+        prevMatch.name !== line.name ||
+        prevMatch.proxyMode !== line.proxyMode;
+      if (lineModified) {
+        changed = true;
+      }
+      const prevTs = prevMatch.updatedAt ?? (legacyBaseline > 0 ? legacyBaseline : 0);
+      const tombFloor = findTombstoneMaxTs(line.id, urlLower);
+      const nextTs = lineModified
+        ? Math.max(now, prevTs + 1, tombFloor + 1)
+        : line.updatedAt ?? (prevTs > 0 ? prevTs : undefined);
+
+      if (tombFloor > 0 && (nextTs || 0) > tombFloor) {
+        revivedIds.add(line.id);
+        revivedUrls.add(urlLower);
+      }
+      if (prevMatch.url.toLowerCase() !== urlLower) {
+        // 既有线路改了 URL：为旧 URL 记录墓碑，防止远端旧 URL 副本并存复活
+        baseTombstones.push({
+          id: '',
+          key: prevMatch.url.toLowerCase(),
+          deletedAt: Math.max(now, prevTs + 1),
+        });
+      }
+      return {
+        ...line,
+        updatedAt: nextTs,
+      };
+    }
+
+    changed = true;
+    const tombFloor = findTombstoneMaxTs(line.id, urlLower);
+    const createdTs = Math.max(now, legacyBaseline + 1, tombFloor + 1);
+    revivedIds.add(line.id);
+    revivedUrls.add(urlLower);
+    return {
+      ...line,
+      updatedAt: createdTs,
+    };
+  });
+
+  const nextUrlSet = new Set(reconciledLines.map((l) => l.url.toLowerCase()));
+  const nextIdSet = new Set(reconciledLines.map((l) => l.id));
+  const rawNextTombs: DeletedItemTombstone[] = baseTombstones.filter((t) => {
+    if (t.id && (revivedIds.has(t.id) || nextIdSet.has(t.id))) return false;
+    if (t.key && (revivedUrls.has(t.key) || nextUrlSet.has(t.key))) return false;
+    return true;
+  });
+
+  for (const prevLine of prevClean) {
+    if (matchedPrevIds.has(prevLine.id)) continue;
+    changed = true;
+    const prevUrlLower = prevLine.url.toLowerCase();
+    if (nextUrlSet.has(prevUrlLower)) continue;
+    const prevTs = prevLine.updatedAt ?? legacyBaseline;
+    rawNextTombs.push({
+      id: prevLine.id,
+      key: prevUrlLower,
+      deletedAt: Math.max(now, prevTs + 1),
+    });
+  }
+
+  return {
+    backupLines: reconciledLines,
+    deletedBackupLines: sanitizeTombstoneList(rawNextTombs, now),
+    changed,
+  };
 }
 
 /**

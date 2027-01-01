@@ -310,6 +310,115 @@ export function isSkipSeasonCompatible(
 }
 
 /**
+ * 提取清空整条片头片尾记录时应写入的跨服同季规范墓碑键（带 `canon::` 前缀），
+ * 使离线其他服务器上的旧同剧同季记录在合并时也能被精准按时间折叠，不借尸还魂。
+ */
+export function collectSkipTombstoneWriteKeys(
+  storageKey: string,
+  entry?: SkipSegmentLike | null
+): string[] {
+  if (!entry) return [];
+  const keys = new Set<string>();
+  const seasonNum = resolveEntrySeasonNumber(storageKey, entry);
+  const seasonSuffix = seasonNum !== undefined ? `::s${seasonNum}` : '';
+  const hasProviderId = Boolean(
+    entry.seriesProviderIds &&
+      PROVIDER_KEY_PRIORITY.some((pKey) => Boolean(entry.seriesProviderIds?.[pKey]))
+  );
+  const validYear = isValidSkipSeriesYear(entry.seriesYear) ? entry.seriesYear : undefined;
+
+  if (entry.canonicalKey?.trim()) {
+    const rawCk = entry.canonicalKey.trim().toLowerCase();
+    const { baseKey, seasonNumber: ckSeason } = stripSkipCanonicalSeasonSuffix(rawCk);
+    const effSeason = seasonNum ?? ckSeason;
+    const effSeasonSuffix = effSeason !== undefined ? `::s${effSeason}` : '';
+    if (baseKey.startsWith('movie:')) {
+      if (!baseKey.startsWith('movie:title:') || validYear !== undefined || !hasProviderId) {
+        keys.add(`canon::${baseKey}`);
+      }
+    } else if (baseKey.startsWith('series:title:')) {
+      if (validYear !== undefined) {
+        const yearSuffix = `:${validYear}`;
+        const qualifiedBase = baseKey.endsWith(yearSuffix)
+          ? baseKey
+          : `${baseKey}${yearSuffix}`;
+        keys.add(`canon::${qualifiedBase}${effSeasonSuffix}`);
+      } else if (!hasProviderId) {
+        keys.add(`canon::${baseKey}${effSeasonSuffix}`);
+      }
+    } else if (baseKey.startsWith('series:')) {
+      keys.add(`canon::${baseKey}${effSeasonSuffix}`);
+    }
+  }
+
+  if (entry.seriesProviderIds) {
+    for (const pKey of PROVIDER_KEY_PRIORITY) {
+      const val = entry.seriesProviderIds[pKey];
+      if (val) {
+        keys.add(`canon::series:${pKey}:${val.toLowerCase()}${seasonSuffix}`);
+      }
+    }
+  }
+
+  if (entry.seriesName?.trim()) {
+    const norm = normalizeMediaTitle(entry.seriesName);
+    if (norm) {
+      if (validYear !== undefined) {
+        keys.add(`canon::series:title:${norm}:${validYear}${seasonSuffix}`);
+      } else if (!hasProviderId) {
+        keys.add(`canon::series:title:${norm}${seasonSuffix}`);
+      }
+    }
+  }
+
+  return Array.from(keys);
+}
+
+/**
+ * 提取校验/清理片头片尾跨服规范墓碑时适用的键列表：
+ * - 若条目具备父级 Series 外部 ProviderIds，仅校验外部 ID 规范键，绝不用 `:title:` 墓碑误杀同名翻拍剧；
+ * - 若无外部 ProviderIds，带显式 `seriesYear` 时仅匹配同年份 `:title:<norm>:<year>` 墓碑，无年份时匹配无年份 `:title:<norm>` 墓碑。
+ */
+export function collectSkipTombstoneCheckKeys(
+  storageKey: string,
+  entry?: SkipSegmentLike | null
+): string[] {
+  if (!entry) return [];
+  const seasonNum = resolveEntrySeasonNumber(storageKey, entry);
+  const seasonSuffix = seasonNum !== undefined ? `::s${seasonNum}` : '';
+  const providerKeys: string[] = [];
+
+  if (entry.seriesProviderIds) {
+    for (const pKey of PROVIDER_KEY_PRIORITY) {
+      const val = entry.seriesProviderIds[pKey];
+      if (val) {
+        providerKeys.push(`canon::series:${pKey}:${val.toLowerCase()}${seasonSuffix}`);
+      }
+    }
+  }
+
+  if (providerKeys.length > 0) {
+    const keys = new Set<string>(providerKeys);
+    if (entry.canonicalKey?.trim()) {
+      const { baseKey, seasonNumber: ckSeason } = stripSkipCanonicalSeasonSuffix(
+        entry.canonicalKey.trim().toLowerCase()
+      );
+      if (!baseKey.startsWith('series:title:') && !baseKey.startsWith('movie:title:')) {
+        const effSeason = seasonNum ?? ckSeason;
+        keys.add(
+          baseKey.startsWith('movie:')
+            ? `canon::${baseKey}`
+            : `canon::${baseKey}${effSeason !== undefined ? `::s${effSeason}` : ''}`
+        );
+      }
+    }
+    return Array.from(keys);
+  }
+
+  return collectSkipTombstoneWriteKeys(storageKey, entry);
+}
+
+/**
  * 构建跨服务器 / 媒体库重建 / 缺 SeriesId 时的片头片尾兜底规范键：
  * - 剧集/单集优先使用父级 Series 的外部 ProviderId（TMDB/TVDB/IMDb/Bangumi），其次规范化剧名，并附带显式季号后缀 `::s<N>` 防跨季冲撞；
  *   （注意：Episode 自身的 ProviderIds 是单集 ID 而非整剧 ID，严禁拿 Episode.ProviderIds 做整剧键）；

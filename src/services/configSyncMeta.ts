@@ -13,6 +13,22 @@ export type ConfigSectionKey =
 
 export type ConfigSectionTimestamps = Partial<Record<ConfigSectionKey, number>>;
 
+/**
+ * 各全局复合配置分节内部的字段级最后修改时间戳（ms）：
+ * - 键为字段路径（如 `'subScale'`、`'colorAdjust.brightness'`、`'skipOutroAction'`）；
+ * - 特殊键 `'__base'` 记录从旧版整节时间戳（v2 `sectionUpdatedAt`）平滑升级时的未改动字段基线水位，
+ *   确保仅修改单个字段时绝不虚高同分节其余未修改字段的时间戳。
+ */
+export type ConfigFieldTimestamps = Partial<Record<ConfigSectionKey, Record<string, number>>>;
+
+export interface BlockedWordSyncEntry {
+  state: 'added' | 'removed';
+  updatedAt: number;
+}
+
+/** 弹幕屏蔽词逐词因果状态表（支持多端并发增删词取并集且删词不复活，removed 项遵循 90 天 TTL） */
+export type BlockedWordTimestamps = Record<string, BlockedWordSyncEntry>;
+
 export type ConfigMapName =
   | 'videoLayouts'
   | 'itemOffsets'
@@ -53,11 +69,24 @@ export interface ConfigTombstones {
 export type TombstoneKind = keyof ConfigTombstones;
 
 const SECTION_TS_STORAGE_KEY = 'nocta_config_section_timestamps_v1';
+const FIELD_TS_STORAGE_KEY = 'nocta_config_field_timestamps_v1';
+const BLOCKED_WORDS_META_STORAGE_KEY = 'nocta_config_blocked_words_meta_v1';
 const MAP_ENTRY_TS_STORAGE_KEY = 'nocta_config_map_entry_timestamps_v1';
 const TOMBSTONES_STORAGE_KEY = 'nocta_config_tombstones_v1';
 
 /** 删除墓碑保留时长（90 天），防止同步文件无限膨胀 */
 export const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+export const ALL_CONFIG_SECTION_KEYS: ConfigSectionKey[] = [
+  'danmakuSettings',
+  'globalProxyConfig',
+  'streamSpeedTestConfig',
+  'engineType',
+  'skipSettings',
+  'playerPreferences',
+  'embyHostCollectorSettings',
+  'playbackSyncSettings',
+];
 
 const ALL_MAP_NAMES: ConfigMapName[] = [
   'videoLayouts',
@@ -128,20 +157,64 @@ export function sanitizeSectionTimestamps(
 ): ConfigSectionTimestamps {
   if (!raw || typeof raw !== 'object') return {};
   const result: ConfigSectionTimestamps = {};
-  const keys: ConfigSectionKey[] = [
-    'danmakuSettings',
-    'globalProxyConfig',
-    'streamSpeedTestConfig',
-    'engineType',
-    'skipSettings',
-    'playerPreferences',
-    'embyHostCollectorSettings',
-    'playbackSyncSettings',
-  ];
-  for (const k of keys) {
+  for (const k of ALL_CONFIG_SECTION_KEYS) {
     const ts = sanitizeTimestamp(raw[k]);
     if (ts !== undefined) {
       result[k] = ts;
+    }
+  }
+  return result;
+}
+
+export function sanitizeFieldTimestamps(
+  raw?: ConfigFieldTimestamps | null
+): ConfigFieldTimestamps {
+  if (!raw || typeof raw !== 'object') return {};
+  const result: ConfigFieldTimestamps = {};
+  for (const section of ALL_CONFIG_SECTION_KEYS) {
+    const secMap = raw[section];
+    if (!secMap || typeof secMap !== 'object' || Array.isArray(secMap)) continue;
+    const cleanSec: Record<string, number> = {};
+    for (const [rawKey, rawTs] of Object.entries(secMap)) {
+      const fieldKey = rawKey.trim();
+      if (!fieldKey) continue;
+      if (fieldKey === '__base') {
+        const num = Number(rawTs);
+        if (Number.isFinite(num) && num > 0) {
+          cleanSec.__base = Math.floor(num);
+        }
+        continue;
+      }
+      const ts = sanitizeTimestamp(rawTs);
+      if (ts !== undefined) {
+        cleanSec[fieldKey] = ts;
+      }
+    }
+    if (Object.keys(cleanSec).length > 0) {
+      result[section] = cleanSec;
+    }
+  }
+  return result;
+}
+
+export function sanitizeBlockedWordTimestamps(
+  raw?: BlockedWordTimestamps | null,
+  now: number = Date.now()
+): BlockedWordTimestamps {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const cutoff = now - TOMBSTONE_TTL_MS;
+  const result: BlockedWordTimestamps = {};
+  for (const [rawWord, rawEntry] of Object.entries(raw)) {
+    const word = rawWord.trim();
+    if (!word || !rawEntry || typeof rawEntry !== 'object') continue;
+    const state = rawEntry.state;
+    if (state !== 'added' && state !== 'removed') continue;
+    const updatedAt = sanitizeTimestamp(rawEntry.updatedAt);
+    if (updatedAt === undefined) continue;
+    if (state === 'removed' && updatedAt < cutoff) continue;
+    const existing = result[word];
+    if (!existing || updatedAt > existing.updatedAt) {
+      result[word] = { state, updatedAt };
     }
   }
   return result;
@@ -223,6 +296,12 @@ export function sanitizeTombstones(
 let cachedSectionTs: ConfigSectionTimestamps = sanitizeSectionTimestamps(
   readJsonStorage<ConfigSectionTimestamps>(SECTION_TS_STORAGE_KEY, {})
 );
+let cachedFieldTs: ConfigFieldTimestamps = sanitizeFieldTimestamps(
+  readJsonStorage<ConfigFieldTimestamps>(FIELD_TS_STORAGE_KEY, {})
+);
+let cachedBlockedWordTs: BlockedWordTimestamps = sanitizeBlockedWordTimestamps(
+  readJsonStorage<BlockedWordTimestamps>(BLOCKED_WORDS_META_STORAGE_KEY, {})
+);
 let cachedMapEntryTs: ConfigMapEntryTimestamps = sanitizeMapEntryTimestamps(
   readJsonStorage<ConfigMapEntryTimestamps>(MAP_ENTRY_TS_STORAGE_KEY, {})
 );
@@ -279,7 +358,124 @@ export function touchConfigSection(section: ConfigSectionKey, ts: number = Date.
     [section]: nextTs,
   };
   writeJsonStorage(SECTION_TS_STORAGE_KEY, cachedSectionTs);
+
+  if (cachedFieldTs[section]) {
+    const nextSecFields: Record<string, number> = { __base: nextTs };
+    for (const [k, v] of Object.entries(cachedFieldTs[section]!)) {
+      if (k !== '__base' && v > nextTs) {
+        nextSecFields[k] = v;
+      }
+    }
+    cachedFieldTs = {
+      ...cachedFieldTs,
+      [section]: nextSecFields,
+    };
+    writeJsonStorage(FIELD_TS_STORAGE_KEY, cachedFieldTs);
+  }
   return nextTs;
+}
+
+/**
+ * 精确推进复合配置分节内指定字段路径的修改时间戳：
+ * - 若该分节此前仅有旧版整节时间戳（v2 `sectionUpdatedAt`），自动将旧时间戳冻结到 `__base`，
+ *   保证未修改字段保持旧水位、不因单字段改动而虚高并覆盖他端并发修改；
+ * - 同步推进 `sectionUpdatedAt[section]` 以向后兼容 v1/v2 客户端。
+ */
+export function touchConfigFields(
+  section: ConfigSectionKey,
+  fieldPaths: string[],
+  ts: number = Date.now()
+): number {
+  if (isApplyingSyncedConfig() || isOsdOverlayWindow()) {
+    return cachedSectionTs[section] || 0;
+  }
+  const cleanPaths = Array.from(
+    new Set(fieldPaths.map((p) => p.trim()).filter((p) => p.length > 0 && p !== '__base'))
+  );
+  if (cleanPaths.length === 0) {
+    return cachedSectionTs[section] || 0;
+  }
+
+  const prevSecTs = cachedSectionTs[section] || 0;
+  const prevFields = cachedFieldTs[section];
+  let maxPrevFieldTs = prevSecTs;
+  if (prevFields) {
+    for (const p of cleanPaths) {
+      if ((prevFields[p] || 0) > maxPrevFieldTs) {
+        maxPrevFieldTs = prevFields[p];
+      }
+    }
+  }
+  const nextTs = Math.max(Math.floor(ts), maxPrevFieldTs + 1);
+
+  const nextSecFields: Record<string, number> = prevFields ? { ...prevFields } : {};
+  if (!prevFields && prevSecTs > 0) {
+    nextSecFields.__base = prevSecTs;
+  }
+  for (const p of cleanPaths) {
+    nextSecFields[p] = nextTs;
+  }
+
+  cachedFieldTs = {
+    ...cachedFieldTs,
+    [section]: nextSecFields,
+  };
+  writeJsonStorage(FIELD_TS_STORAGE_KEY, cachedFieldTs);
+
+  const nextSecOverall = Math.max(prevSecTs, nextTs);
+  cachedSectionTs = {
+    ...cachedSectionTs,
+    [section]: nextSecOverall,
+  };
+  writeJsonStorage(SECTION_TS_STORAGE_KEY, cachedSectionTs);
+
+  return nextTs;
+}
+
+/**
+ * 记录弹幕屏蔽词集合的增量添加与删除时间戳（支持多端 OR-Set 并集合并与删词防复活）。
+ */
+export function recordBlockedWordsDiff(
+  prevWords: readonly string[] | undefined,
+  nextWords: readonly string[] | undefined,
+  ts: number = Date.now()
+): void {
+  if (isApplyingSyncedConfig() || isOsdOverlayWindow()) return;
+
+  const prevSet = new Set((prevWords || []).map((w) => w.trim()).filter(Boolean));
+  const nextSet = new Set((nextWords || []).map((w) => w.trim()).filter(Boolean));
+
+  const added: string[] = [];
+  const removed: string[] = [];
+  for (const w of nextSet) {
+    if (!prevSet.has(w)) added.push(w);
+  }
+  for (const w of prevSet) {
+    if (!nextSet.has(w)) removed.push(w);
+  }
+  if (added.length === 0 && removed.length === 0) return;
+
+  const baseNow = Math.floor(ts);
+  const secBaseline = cachedSectionTs.danmakuSettings || 0;
+  const nextMap: BlockedWordTimestamps = sanitizeBlockedWordTimestamps(cachedBlockedWordTs, baseNow);
+
+  for (const w of added) {
+    const prevAt = nextMap[w]?.updatedAt || 0;
+    nextMap[w] = {
+      state: 'added',
+      updatedAt: Math.max(baseNow, prevAt + 1, secBaseline + 1),
+    };
+  }
+  for (const w of removed) {
+    const prevAt = nextMap[w]?.updatedAt || 0;
+    nextMap[w] = {
+      state: 'removed',
+      updatedAt: Math.max(baseNow, prevAt + 1, secBaseline + 1),
+    };
+  }
+
+  cachedBlockedWordTs = nextMap;
+  writeJsonStorage(BLOCKED_WORDS_META_STORAGE_KEY, cachedBlockedWordTs);
 }
 
 export function touchConfigMapEntry(
@@ -362,6 +558,27 @@ export function recordDeletedTombstone(
   writeJsonStorage(TOMBSTONES_STORAGE_KEY, cachedTombstones);
 }
 
+export function getMaxMatchingTombstoneTimestamp(
+  kind: TombstoneKind,
+  match: { id?: string; key?: string }
+): number {
+  const prevList = cachedTombstones[kind];
+  if (!prevList || prevList.length === 0) return 0;
+  const id = (match.id || '').trim();
+  const key = (match.key || '').trim().toLowerCase();
+  if (!id && !key) return 0;
+
+  let maxTs = 0;
+  for (const item of prevList) {
+    if ((id && item.id && item.id === id) || (key && item.key && item.key === key)) {
+      if (item.deletedAt > maxTs) {
+        maxTs = item.deletedAt;
+      }
+    }
+  }
+  return maxTs;
+}
+
 export function clearDeletedTombstone(
   kind: TombstoneKind,
   match: { id?: string; key?: string }
@@ -394,6 +611,26 @@ export function getSectionTimestampsSnapshot(): ConfigSectionTimestamps {
   return { ...cachedSectionTs };
 }
 
+export function getFieldTimestampsSnapshot(): ConfigFieldTimestamps {
+  const clean = sanitizeFieldTimestamps(cachedFieldTs);
+  const result: ConfigFieldTimestamps = {};
+  for (const sec of ALL_CONFIG_SECTION_KEYS) {
+    if (clean[sec]) {
+      result[sec] = { ...clean[sec]! };
+    }
+  }
+  return result;
+}
+
+export function getBlockedWordTimestampsSnapshot(now: number = Date.now()): BlockedWordTimestamps {
+  const clean = sanitizeBlockedWordTimestamps(cachedBlockedWordTs, now);
+  const result: BlockedWordTimestamps = {};
+  for (const [w, entry] of Object.entries(clean)) {
+    result[w] = { ...entry };
+  }
+  return result;
+}
+
 export function getMapEntryTimestampsSnapshot(now: number = Date.now()): ConfigMapEntryTimestamps {
   const clean = sanitizeMapEntryTimestamps(cachedMapEntryTs, now);
   const result: ConfigMapEntryTimestamps = {};
@@ -411,6 +648,8 @@ export function getTombstonesSnapshot(now: number = Date.now()): ConfigTombstone
 
 export function replaceSyncMetaSnapshots(meta: {
   sectionUpdatedAt?: ConfigSectionTimestamps;
+  fieldUpdatedAt?: ConfigFieldTimestamps;
+  blockedWordUpdatedAt?: BlockedWordTimestamps;
   mapEntryUpdatedAt?: ConfigMapEntryTimestamps;
   tombstones?: ConfigTombstones;
 }): void {
@@ -418,6 +657,14 @@ export function replaceSyncMetaSnapshots(meta: {
   if (meta.sectionUpdatedAt !== undefined) {
     cachedSectionTs = sanitizeSectionTimestamps(meta.sectionUpdatedAt);
     writeJsonStorage(SECTION_TS_STORAGE_KEY, cachedSectionTs);
+  }
+  if (meta.fieldUpdatedAt !== undefined) {
+    cachedFieldTs = sanitizeFieldTimestamps(meta.fieldUpdatedAt);
+    writeJsonStorage(FIELD_TS_STORAGE_KEY, cachedFieldTs);
+  }
+  if (meta.blockedWordUpdatedAt !== undefined) {
+    cachedBlockedWordTs = sanitizeBlockedWordTimestamps(meta.blockedWordUpdatedAt);
+    writeJsonStorage(BLOCKED_WORDS_META_STORAGE_KEY, cachedBlockedWordTs);
   }
   if (meta.mapEntryUpdatedAt !== undefined) {
     cachedMapEntryTs = sanitizeMapEntryTimestamps(meta.mapEntryUpdatedAt);

@@ -1,7 +1,12 @@
 // src/api/sync/smb.ts
 
 import { syncCommands } from '../../bridge/tauriCommands';
-import { SyncDriverTestResult } from './webdav';
+import {
+  SyncDownloadResult,
+  SyncDriverTestResult,
+  SyncUploadOptions,
+  SyncUploadResult,
+} from './webdav';
 
 export interface SmbConfig {
   host: string; // 如 "192.168.1.100" 或 "\\192.168.1.100"
@@ -48,13 +53,24 @@ export class SmbSyncDriver {
     }
   }
 
+  async downloadWithMeta(fileName?: string): Promise<SyncDownloadResult> {
+    return {
+      content: await this.download(fileName),
+    };
+  }
+
   async download(fileName?: string): Promise<string> {
     const file = fileName || this.config.fileName || 'nocta-sync.json';
     return await syncCommands.smbRead(this.getPayload(), file);
   }
 
-  async upload(content: string, fileName?: string): Promise<void> {
+  async upload(
+    content: string,
+    fileName?: string,
+    _options?: SyncUploadOptions
+  ): Promise<SyncUploadResult> {
     const file = fileName || this.config.fileName || 'nocta-sync.json';
     await syncCommands.smbWrite(this.getPayload(), file, content);
+    return {};
   }
 }

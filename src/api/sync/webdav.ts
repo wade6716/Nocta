@@ -22,6 +22,57 @@ export class SyncRemoteFileNotFoundError extends Error {
   }
 }
 
+/**
+ * 强类型远端并发写冲突错误（If-Match / If-None-Match 乐观锁校验返回 412 / S3 409 ConditionalRequestConflict 时抛出），
+ * 驱动上层自动重拉取最新远端快照并在内存重跑细粒度双向合并。
+ */
+export class SyncRemoteConflictError extends Error {
+  readonly code = 'SYNC_REMOTE_CONFLICT' as const;
+
+  constructor(message = '远端配置已被其他设备并发更新') {
+    super(message);
+    this.name = 'SyncRemoteConflictError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export interface SyncDownloadResult {
+  content: string;
+  etag?: string;
+}
+
+export interface SyncUploadOptions {
+  /** 仅当远端当前 ETag 与该强 ETag 一致时才允许覆盖（If-Match） */
+  expectedEtag?: string;
+  /** 仅当远端文件尚不存在时才允许创建（If-None-Match: *） */
+  requireAbsent?: boolean;
+}
+
+export interface SyncUploadResult {
+  etag?: string;
+}
+
+/**
+ * 判断是否为可用于 RFC 9110 `If-Match` 强比较的 Strong ETag（形如 `"..."` 且非 `W/"..."`）。
+ * 弱 ETag（如网关动态 gzip 转换出的 `W/"..."`）禁止送入 `If-Match`，以免标准服务端恒返 412。
+ */
+export function isStrongEtag(etag?: string | null): etag is string {
+  if (typeof etag !== 'string') return false;
+  const trimmed = etag.trim();
+  if (trimmed.length < 3 || /^W\//i.test(trimmed)) return false;
+  return trimmed.startsWith('"') && trimmed.endsWith('"');
+}
+
+export function extractStrongEtag(
+  headers?: Pick<Headers, 'get'> | null
+): string | undefined {
+  if (!headers || typeof headers.get !== 'function') return undefined;
+  const raw = headers.get('etag') ?? headers.get('ETag');
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return isStrongEtag(trimmed) ? trimmed : undefined;
+}
+
 export interface WebDavConfig {
   url: string; // e.g. "https://dav.jianguoyun.com/dav/nocta/"
   username: string;
@@ -269,7 +320,7 @@ export class WebDavSyncDriver {
     }
   }
 
-  async download(fileName?: string): Promise<string> {
+  async downloadWithMeta(fileName?: string): Promise<SyncDownloadResult> {
     const { res } = await this.request(
       (forceHttps) => this.getTargetUrl(fileName, forceHttps),
       {
@@ -297,22 +348,57 @@ export class WebDavSyncDriver {
       );
     }
 
-    return await res.text();
+    return {
+      content: await res.text(),
+      etag: extractStrongEtag(res.headers),
+    };
   }
 
-  async upload(content: string, fileName?: string): Promise<void> {
-    const putHeaders = {
+  async download(fileName?: string): Promise<string> {
+    const result = await this.downloadWithMeta(fileName);
+    return result.content;
+  }
+
+  async upload(
+    content: string,
+    fileName?: string,
+    options?: SyncUploadOptions
+  ): Promise<SyncUploadResult> {
+    const baseHeaders: Record<string, string> = {
       'Content-Type': 'application/json; charset=utf-8',
     };
+    const conditionalHeaders: Record<string, string> = {};
+    if (isStrongEtag(options?.expectedEtag)) {
+      conditionalHeaders['If-Match'] = options.expectedEtag.trim();
+    } else if (options?.requireAbsent) {
+      conditionalHeaders['If-None-Match'] = '*';
+    }
+    const hasConditional = Object.keys(conditionalHeaders).length > 0;
+    let activeHeaders: Record<string, string> = hasConditional
+      ? { ...baseHeaders, ...conditionalHeaders }
+      : baseHeaders;
 
     let { res } = await this.request(
       (forceHttps) => this.getTargetUrl(fileName, forceHttps),
       {
         method: 'PUT',
-        headers: putHeaders,
+        headers: activeHeaders,
         body: content,
       }
     );
+
+    // 兼容部分非标 WebDAV 服务对 If-Match / If-None-Match 返回 400 / 501 的情况，自动降级为无条件 PUT 重试一次
+    if (hasConditional && (res.status === 400 || res.status === 501)) {
+      activeHeaders = baseHeaders;
+      ({ res } = await this.request(
+        (forceHttps) => this.getTargetUrl(fileName, forceHttps),
+        {
+          method: 'PUT',
+          headers: activeHeaders,
+          body: content,
+        }
+      ));
+    }
 
     if (res.status === 404 || res.status === 409) {
       // 首次写入若子目录尚未创建，自动尝试 MKCOL 建目录后重试一次 PUT
@@ -321,12 +407,31 @@ export class WebDavSyncDriver {
         (forceHttps) => this.getTargetUrl(fileName, forceHttps),
         {
           method: 'PUT',
-          headers: putHeaders,
+          headers: activeHeaders,
           body: content,
         }
       ));
+      if (
+        activeHeaders !== baseHeaders &&
+        (res.status === 400 || res.status === 501)
+      ) {
+        activeHeaders = baseHeaders;
+        ({ res } = await this.request(
+          (forceHttps) => this.getTargetUrl(fileName, forceHttps),
+          {
+            method: 'PUT',
+            headers: activeHeaders,
+            body: content,
+          }
+        ));
+      }
     }
 
+    if (res.status === 412) {
+      throw new SyncRemoteConflictError(
+        'WebDAV 远端配置已被其他设备并发更新 (HTTP 412)'
+      );
+    }
     if (res.status === 401 || res.status === 403) {
       throw new Error(`WebDAV 认证失败 (HTTP ${res.status})，请检查账号密码`);
     }
@@ -341,5 +446,9 @@ export class WebDavSyncDriver {
         }`
       );
     }
+
+    return {
+      etag: extractStrongEtag(res.headers),
+    };
   }
 }

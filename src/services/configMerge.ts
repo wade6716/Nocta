@@ -2,7 +2,11 @@
 // 纯函数双向配置合并引擎：基于语义分组 LWW 时间戳与删除墓碑，彻底防止旧远端配置覆盖本地新修改。
 
 import type { ProxyConfig } from '../api/http';
-import type { SavedServer } from '../stores/useAuthStore';
+import type {
+  SavedServer,
+  SavedServerConfigFieldKey,
+  SavedServerConfigFieldTimestamps,
+} from '../stores/useAuthStore';
 import type { DanmuServerEntry } from '../stores/useDanmuStore';
 import {
   DEFAULT_PLAYER_PREFERENCES,
@@ -17,10 +21,15 @@ import {
   type VideoLayoutConfig,
 } from '../stores/usePlayerStore';
 import {
+  collectSkipTombstoneCheckKeys,
   hasActiveSkipSegments,
   mergeSkipSegmentEntries,
   sanitizeSkipSegmentsRecord,
 } from '../player/skipSegmentsUtils';
+import {
+  PLAYER_DICTIONARY_CAPS,
+  pruneRecordByTimestamp,
+} from '../utils/storageAdapter';
 import {
   DEFAULT_STREAM_SPEED_TEST_CONFIG,
   getActiveServerLine,
@@ -49,9 +58,13 @@ import {
 } from './watchHistoryLedger';
 import {
   TOMBSTONE_TTL_MS,
+  sanitizeBlockedWordTimestamps,
+  sanitizeFieldTimestamps,
   sanitizeMapEntryTimestamps,
   sanitizeSectionTimestamps,
   sanitizeTombstoneList,
+  type BlockedWordTimestamps,
+  type ConfigFieldTimestamps,
   type ConfigMapEntryTimestamps,
   type ConfigSectionKey,
   type ConfigSectionTimestamps,
@@ -59,8 +72,13 @@ import {
   type DeletedItemTombstone,
 } from './configSyncMeta';
 
-/** 当前配置数据结构版本号：未标注视为遗留 v1；v2 引入片头/片尾字段级 LWW 与统一入站规范化入口 */
-export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
+/**
+ * 当前配置数据结构版本号：
+ * - v1：未标注版本
+ * - v2：片头/片尾字段级 LWW 与统一入站规范化
+ * - v3：全局复合设置逐字段 LWW、屏蔽词因果 OR-Set、服务器单字段与逐条备用线路 LWW+墓碑、片头片尾跨服规范墓碑折叠
+ */
+export const CURRENT_CONFIG_SCHEMA_VERSION = 3;
 
 export interface NoctaConfigData {
   /** 配置数据结构版本（缺省视为 v1，导出与合并输出默认标注为 CURRENT_CONFIG_SCHEMA_VERSION） */
@@ -90,6 +108,10 @@ export interface NoctaConfigData {
   secretsRedacted?: boolean;
   /** 各全局配置分节的最后修改时间戳（ms） */
   sectionUpdatedAt?: ConfigSectionTimestamps;
+  /** 各全局复合配置分节内部的逐字段最后修改时间戳（ms，Schema v3） */
+  fieldUpdatedAt?: ConfigFieldTimestamps;
+  /** 弹幕屏蔽词逐词因果增删状态表（Schema v3，支持并发增词取并集与删词防复活） */
+  blockedWordUpdatedAt?: BlockedWordTimestamps;
   /** 字典类配置（画面布局、时间偏移、弹幕绑定/跳过段删除记录）的逐条目时间戳（ms） */
   mapEntryUpdatedAt?: ConfigMapEntryTimestamps;
   /** 删除墓碑（防止多端合并时已删除的服务器或弹幕节点复活） */
@@ -200,12 +222,16 @@ function preserveRedactedProxyConfig(
   winnerRedacted?: boolean
 ): ProxyConfig | undefined {
   if (!winner || !winnerRedacted || !loser) return winner;
+  const winServer = (winner.server || '').trim().toLowerCase();
+  const loseServer = (loser.server || '').trim().toLowerCase();
+  const winUrlSig = normalizeProxyEndpointSignature(winner.serverUrl);
+  const loseUrlSig = normalizeProxyEndpointSignature(loser.serverUrl);
+  const hasEndpoint = Boolean(winServer || winUrlSig);
   const sameEndpoint =
-    winner.type === loser.type &&
-    (winner.server || '').trim().toLowerCase() === (loser.server || '').trim().toLowerCase() &&
+    winServer === loseServer &&
     (winner.port ?? undefined) === (loser.port ?? undefined) &&
-    normalizeProxyEndpointSignature(winner.serverUrl) ===
-      normalizeProxyEndpointSignature(loser.serverUrl);
+    winUrlSig === loseUrlSig &&
+    (hasEndpoint || winner.type === loser.type);
   if (!sameEndpoint) return winner;
 
   const next: ProxyConfig = { ...winner };
@@ -298,56 +324,281 @@ function isLikelyRedactedServer(
   );
 }
 
+function mergeSingleBackupLinePair(
+  localLine: ServerBackupLine,
+  remoteLine: ServerBackupLine,
+  localFallbackTs: number,
+  remoteFallbackTs: number,
+  legacyPreferRemote: boolean,
+  preserveExplicitUpdatedAt: boolean
+): ServerBackupLine {
+  const lExplicit = localLine.updatedAt !== undefined;
+  const rExplicit = remoteLine.updatedAt !== undefined;
+  const lTs = lExplicit ? localLine.updatedAt! : localFallbackTs;
+  const rTs = rExplicit ? remoteLine.updatedAt! : remoteFallbackTs;
+  let useRemote: boolean;
+  if (lTs !== rTs) {
+    useRemote = rTs > lTs;
+  } else if (lExplicit !== rExplicit) {
+    useRemote = rExplicit;
+  } else if (lTs > 0) {
+    const lSig = `${localLine.url.toLowerCase()}\u0000${localLine.name || ''}\u0000${localLine.proxyMode || ''}`;
+    const rSig = `${remoteLine.url.toLowerCase()}\u0000${remoteLine.name || ''}\u0000${remoteLine.proxyMode || ''}`;
+    useRemote = lSig !== rSig ? rSig < lSig : legacyPreferRemote;
+  } else {
+    useRemote = legacyPreferRemote;
+  }
+  const winner = useRemote ? remoteLine : localLine;
+  const loser = useRemote ? localLine : remoteLine;
+  const useOtherTest = (loser.lastTestAt || 0) > (winner.lastTestAt || 0);
+  const useOtherSpeed = (loser.lastSpeedTestAt || 0) > (winner.lastSpeedTestAt || 0);
+  const canonicalLineId = pickCanonicalId(localLine.id, remoteLine.id);
+  const maxLineTs = Math.max(lTs, rTs);
+
+  return {
+    ...loser,
+    ...winner,
+    id: canonicalLineId || winner.id || loser.id,
+    name: winner.name || loser.name,
+    url: winner.url || loser.url,
+    proxyMode: winner.proxyMode ?? loser.proxyMode,
+    lastTestOk: useOtherTest ? loser.lastTestOk : winner.lastTestOk,
+    lastLatencyMs: useOtherTest ? loser.lastLatencyMs : winner.lastLatencyMs,
+    lastTestError: useOtherTest ? loser.lastTestError : winner.lastTestError,
+    lastTestAt: useOtherTest ? loser.lastTestAt : winner.lastTestAt,
+    lastMaxSpeedBps: useOtherSpeed ? loser.lastMaxSpeedBps : winner.lastMaxSpeedBps,
+    lastAvgSpeedBps: useOtherSpeed ? loser.lastAvgSpeedBps : winner.lastAvgSpeedBps,
+    lastSpeedTestAt: useOtherSpeed ? loser.lastSpeedTestAt : winner.lastSpeedTestAt,
+    lastSpeedSampleTitle: useOtherSpeed
+      ? loser.lastSpeedSampleTitle
+      : winner.lastSpeedSampleTitle,
+    lastSpeedTestError: useOtherSpeed
+      ? loser.lastSpeedTestError
+      : winner.lastSpeedTestError,
+    ...(preserveExplicitUpdatedAt && maxLineTs > 0
+      ? { updatedAt: maxLineTs }
+      : { updatedAt: undefined }),
+  };
+}
+
 function mergeServerBackupLinesLww(
   localLines: ServerBackupLine[] | undefined,
   remoteLines: ServerBackupLine[] | undefined,
   localLinesAt: number,
   remoteLinesAt: number,
-  legacyPreferRemote: boolean
-): { backupLines: ServerBackupLine[]; linesUpdatedAt?: number } {
-  if (localLinesAt === 0 && remoteLinesAt === 0) {
+  localDeletedLines: DeletedItemTombstone[] | undefined,
+  remoteDeletedLines: DeletedItemTombstone[] | undefined,
+  legacyPreferRemote: boolean,
+  now: number
+): {
+  backupLines: ServerBackupLine[];
+  linesUpdatedAt?: number;
+  deletedBackupLines?: DeletedItemTombstone[];
+} {
+  const localClean = sanitizeBackupLines(localLines);
+  const remoteClean = sanitizeBackupLines(remoteLines);
+  const localHasPerLineMeta =
+    Boolean(localDeletedLines && localDeletedLines.length > 0) ||
+    localClean.some((l) => (l.updatedAt || 0) > 0);
+  const remoteHasPerLineMeta =
+    Boolean(remoteDeletedLines && remoteDeletedLines.length > 0) ||
+    remoteClean.some((l) => (l.updatedAt || 0) > 0);
+
+  // 纯 v1/v2 双端兼容分支：双方均无逐线元数据
+  if (!localHasPerLineMeta && !remoteHasPerLineMeta) {
+    if (localLinesAt === 0 && remoteLinesAt === 0) {
+      return {
+        backupLines: mergeBackupLines(localClean, remoteClean),
+        linesUpdatedAt: undefined,
+      };
+    }
+
+    const useRemote = shouldUseRemote(localLinesAt, remoteLinesAt, legacyPreferRemote);
+    const winnerClean = useRemote ? remoteClean : localClean;
+    const loserClean = useRemote ? localClean : remoteClean;
+    const loserByUrl = new Map<string, ServerBackupLine>();
+    for (const line of loserClean) {
+      loserByUrl.set(line.url.toLowerCase(), line);
+    }
+
+    const mergedLegacy = winnerClean.map((line) => {
+      const other = loserByUrl.get(line.url.toLowerCase());
+      if (!other) return line;
+      return mergeSingleBackupLinePair(
+        useRemote ? other : line,
+        useRemote ? line : other,
+        localLinesAt,
+        remoteLinesAt,
+        legacyPreferRemote,
+        false
+      );
+    });
+
+    const maxTs = Math.max(localLinesAt, remoteLinesAt);
     return {
-      backupLines: mergeBackupLines(localLines, remoteLines),
-      linesUpdatedAt: undefined,
+      backupLines: mergedLegacy,
+      linesUpdatedAt: maxTs > 0 ? maxTs : undefined,
     };
   }
 
-  const useRemote = shouldUseRemote(localLinesAt, remoteLinesAt, legacyPreferRemote);
-  const winnerClean = sanitizeBackupLines(useRemote ? remoteLines : localLines);
-  const loserClean = sanitizeBackupLines(useRemote ? localLines : remoteLines);
-  const loserByUrl = new Map<string, ServerBackupLine>();
-  for (const line of loserClean) {
-    loserByUrl.set(line.url.toLowerCase(), line);
-  }
+  // Schema v3 逐条备用线路实体 LWW + 删除墓碑合并：支持双端并发新增不同线路且删线不复活
+  const combinedTombs = sanitizeTombstoneList(
+    [...(localDeletedLines || []), ...(remoteDeletedLines || [])],
+    now
+  );
 
-  // 以较新一方的线路列表成员与配置为准（支持真正删除/改名备用线路），同时融合双方最新的测速遥测
-  const merged = winnerClean.map((line) => {
-    const other = loserByUrl.get(line.url.toLowerCase());
-    if (!other) return line;
-    const useOtherTest = (other.lastTestAt || 0) > (line.lastTestAt || 0);
-    const useOtherSpeed = (other.lastSpeedTestAt || 0) > (line.lastSpeedTestAt || 0);
-    return {
-      ...line,
-      lastTestOk: useOtherTest ? other.lastTestOk : line.lastTestOk,
-      lastLatencyMs: useOtherTest ? other.lastLatencyMs : line.lastLatencyMs,
-      lastTestError: useOtherTest ? other.lastTestError : line.lastTestError,
-      lastTestAt: useOtherTest ? other.lastTestAt : line.lastTestAt,
-      lastMaxSpeedBps: useOtherSpeed ? other.lastMaxSpeedBps : line.lastMaxSpeedBps,
-      lastAvgSpeedBps: useOtherSpeed ? other.lastAvgSpeedBps : line.lastAvgSpeedBps,
-      lastSpeedTestAt: useOtherSpeed ? other.lastSpeedTestAt : line.lastSpeedTestAt,
-      lastSpeedSampleTitle: useOtherSpeed
-        ? other.lastSpeedSampleTitle
-        : line.lastSpeedSampleTitle,
-      lastSpeedTestError: useOtherSpeed
-        ? other.lastSpeedTestError
-        : line.lastSpeedTestError,
-    };
+  const remoteById = new Map<string, number>();
+  const remoteByUrl = new Map<string, number>();
+  remoteClean.forEach((line, idx) => {
+    remoteById.set(line.id, idx);
+    remoteByUrl.set(line.url.toLowerCase(), idx);
   });
 
-  const maxTs = Math.max(localLinesAt, remoteLinesAt);
+  const matchedRemoteIndices = new Set<number>();
+  const localFallbackLineTs = localHasPerLineMeta ? 0 : localLinesAt;
+  const remoteFallbackLineTs = remoteHasPerLineMeta ? 0 : remoteLinesAt;
+  const candidates: Array<{
+    line: ServerBackupLine;
+    effectiveTs: number;
+    fromLocalUrl?: string;
+    fromRemoteUrl?: string;
+  }> = [];
+
+  for (const lLine of localClean) {
+    const lUrl = lLine.url.toLowerCase();
+    let rIdx = remoteByUrl.get(lUrl);
+    if (rIdx === undefined || matchedRemoteIndices.has(rIdx)) {
+      const byId = remoteById.get(lLine.id);
+      if (byId !== undefined && !matchedRemoteIndices.has(byId)) {
+        // 仅当远端同 ID 线路的新 URL 未在本地另存为独立线路时才按同实体改址配对
+        const rUrl = remoteClean[byId].url.toLowerCase();
+        if (!localClean.some((other) => other.id !== lLine.id && other.url.toLowerCase() === rUrl)) {
+          rIdx = byId;
+        }
+      }
+    }
+
+    if (rIdx !== undefined && !matchedRemoteIndices.has(rIdx)) {
+      matchedRemoteIndices.add(rIdx);
+      const rLine = remoteClean[rIdx];
+      const mergedLine = mergeSingleBackupLinePair(
+        lLine,
+        rLine,
+        localFallbackLineTs,
+        remoteFallbackLineTs,
+        legacyPreferRemote,
+        true
+      );
+      candidates.push({
+        line: mergedLine,
+        effectiveTs:
+          mergedLine.updatedAt ?? Math.max(localFallbackLineTs, remoteFallbackLineTs),
+        fromLocalUrl: lUrl,
+        fromRemoteUrl: rLine.url.toLowerCase(),
+      });
+    } else {
+      const lTs = lLine.updatedAt ?? localFallbackLineTs;
+      // 若对端为无逐线元数据的旧版客户端且拥有更晚的 linesUpdatedAt，兼容其整组删除语义
+      if (!remoteHasPerLineMeta && remoteLinesAt > lTs) {
+        continue;
+      }
+      candidates.push({
+        line: lTs > 0 ? { ...lLine, updatedAt: lTs } : { ...lLine },
+        effectiveTs: lTs,
+        fromLocalUrl: lUrl,
+      });
+    }
+  }
+
+  remoteClean.forEach((rLine, idx) => {
+    if (matchedRemoteIndices.has(idx)) return;
+    const rUrl = rLine.url.toLowerCase();
+    const rTs = rLine.updatedAt ?? remoteFallbackLineTs;
+    if (!localHasPerLineMeta && localLinesAt > rTs) {
+      return;
+    }
+    candidates.push({
+      line: rTs > 0 ? { ...rLine, updatedAt: rTs } : { ...rLine },
+      effectiveTs: rTs,
+      fromRemoteUrl: rUrl,
+    });
+  });
+
+  const resurrectedIds = new Set<string>();
+  const resurrectedUrls = new Set<string>();
+  const survivingByUrl = new Map<string, ServerBackupLine>();
+  const resolvedUrlFromLocal = new Map<string, string>();
+  const resolvedUrlFromRemote = new Map<string, string>();
+  let maxOverallLineTs = Math.max(localLinesAt, remoteLinesAt);
+
+  for (const { line, effectiveTs, fromLocalUrl, fromRemoteUrl } of candidates) {
+    const urlLower = line.url.toLowerCase();
+    if (survivingByUrl.has(urlLower)) continue;
+    const tomb = getLatestMatchingTombstone(combinedTombs, line.id, urlLower);
+    if (tomb && tomb.deletedAt > effectiveTs) {
+      if (tomb.deletedAt > maxOverallLineTs) {
+        maxOverallLineTs = tomb.deletedAt;
+      }
+      continue;
+    }
+    if (tomb) {
+      if (line.id) resurrectedIds.add(line.id);
+      resurrectedUrls.add(urlLower);
+    }
+    survivingByUrl.set(urlLower, line);
+    if (fromLocalUrl) resolvedUrlFromLocal.set(fromLocalUrl, urlLower);
+    if (fromRemoteUrl) resolvedUrlFromRemote.set(fromRemoteUrl, urlLower);
+    if (effectiveTs > maxOverallLineTs) {
+      maxOverallLineTs = effectiveTs;
+    }
+  }
+
+  // 严格满足交换律与单轮收敛的确定性顺序：优先尊重 linesUpdatedAt 较新方的线路排序，同时间戳按存活 URL 序列字典序决胜
+  const localOrderUrls: string[] = [];
+  const seenLocalOrder = new Set<string>();
+  for (const l of localClean) {
+    const targetUrl = resolvedUrlFromLocal.get(l.url.toLowerCase());
+    if (targetUrl && survivingByUrl.has(targetUrl) && !seenLocalOrder.has(targetUrl)) {
+      seenLocalOrder.add(targetUrl);
+      localOrderUrls.push(targetUrl);
+    }
+  }
+  const remoteOrderUrls: string[] = [];
+  const seenRemoteOrder = new Set<string>();
+  for (const r of remoteClean) {
+    const targetUrl = resolvedUrlFromRemote.get(r.url.toLowerCase());
+    if (targetUrl && survivingByUrl.has(targetUrl) && !seenRemoteOrder.has(targetUrl)) {
+      seenRemoteOrder.add(targetUrl);
+      remoteOrderUrls.push(targetUrl);
+    }
+  }
+  const localOrderSig = localOrderUrls.join('\u0000');
+  const remoteOrderSig = remoteOrderUrls.join('\u0000');
+  const remoteOrderFirst =
+    localLinesAt !== remoteLinesAt
+      ? remoteLinesAt > localLinesAt
+      : remoteOrderSig < localOrderSig;
+  const orderedUrls = Array.from(
+    new Set(
+      remoteOrderFirst
+        ? [...remoteOrderUrls, ...localOrderUrls]
+        : [...localOrderUrls, ...remoteOrderUrls]
+    )
+  );
+  const survivingLines = orderedUrls
+    .map((u) => survivingByUrl.get(u)!)
+    .filter(Boolean);
+
+  const survivingTombstones = combinedTombs.filter((t) => {
+    if (t.id && resurrectedIds.has(t.id)) return false;
+    if (t.key && resurrectedUrls.has(t.key)) return false;
+    return true;
+  });
+
   return {
-    backupLines: merged,
-    linesUpdatedAt: maxTs > 0 ? maxTs : undefined,
+    backupLines: survivingLines,
+    linesUpdatedAt: maxOverallLineTs > 0 ? maxOverallLineTs : undefined,
+    ...(survivingTombstones.length > 0 ? { deletedBackupLines: survivingTombstones } : {}),
   };
 }
 
@@ -359,18 +610,30 @@ export function mergeSingleEmbyServer(
     localRedacted?: boolean;
     remoteRedacted?: boolean;
     canonicalId?: string;
+    now?: number;
   }
 ): SavedServer {
   const existing = reconcileServerLines(rawLocal);
   const r = reconcileServerLines(rawRemote);
   const legacyPreferRemote = options?.legacyPreferRemote ?? false;
+  const now = options?.now ?? Date.now();
   const localRedacted = isLikelyRedactedServer(existing, options?.localRedacted);
   const remoteRedacted = isLikelyRedactedServer(r, options?.remoteRedacted);
 
   // 1. 凭据组（username / password / accessToken / userId）
   const localCredAt = existing.credentialsUpdatedAt || 0;
   const remoteCredAt = r.credentialsUpdatedAt || 0;
-  let useRemoteCred = shouldUseRemote(localCredAt, remoteCredAt, legacyPreferRemote);
+  // 当双端凭据时间戳相同且 > 0 且账号密码一致时，优先保留本机（防止本机 401 静默刷新的鲜活 accessToken 被他端无关上传冲刷）
+  const sameCredIdentityOnTie =
+    localCredAt > 0 &&
+    localCredAt === remoteCredAt &&
+    !localRedacted &&
+    !remoteRedacted &&
+    (existing.username || '').trim().toLowerCase() === (r.username || '').trim().toLowerCase() &&
+    (existing.password ?? '') === (r.password ?? '');
+  let useRemoteCred = sameCredIdentityOnTie
+    ? Boolean(!existing.accessToken && r.accessToken)
+    : shouldUseRemote(localCredAt, remoteCredAt, legacyPreferRemote);
   let redactedOverride = false;
 
   // 脱敏备份防护：绝不用脱敏空凭据覆盖有效凭据；若本地缺凭据而远端有效则自动补齐
@@ -422,21 +685,85 @@ export function mergeSingleEmbyServer(
       : credWinner.userId || credLoser.userId;
   const resolvedUsername = credWinner.username || credLoser.username;
 
-  // 2. 基础配置组（name / primaryUrl / primaryLineName / primaryProxyMode / userAgent / proxyConfig / directLibrary / directPlayback）
+  // 2. 基础配置组（Schema v3 逐字段 LWW，防止修改名称/直连开关时覆盖另一端的自定义 UA 或单服代理）
   const localCfgAt = existing.configUpdatedAt || 0;
   const remoteCfgAt = r.configUpdatedAt || 0;
-  const useRemoteCfg = shouldUseRemote(localCfgAt, remoteCfgAt, legacyPreferRemote);
-  const cfgWinner = useRemoteCfg ? r : existing;
-  const cfgLoser = useRemoteCfg ? existing : r;
-  const cfgMaxTs = Math.max(localCfgAt, remoteCfgAt);
+  const localFieldMap = existing.configFieldUpdatedAt;
+  const remoteFieldMap = r.configFieldUpdatedAt;
+  const localHasCfgFields = Boolean(localFieldMap && Object.keys(localFieldMap).length > 0);
+  const remoteHasCfgFields = Boolean(remoteFieldMap && Object.keys(remoteFieldMap).length > 0);
+  const anyHasCfgFields = localHasCfgFields || remoteHasCfgFields;
+  const localCfgBase = localHasCfgFields ? (localFieldMap!.__base || 0) : localCfgAt;
+  const remoteCfgBase = remoteHasCfgFields ? (remoteFieldMap!.__base || 0) : remoteCfgAt;
+  const mergedCfgBase = Math.max(localCfgBase, remoteCfgBase);
+  const mergedCfgFieldMap: SavedServerConfigFieldTimestamps =
+    mergedCfgBase > 0 ? { __base: mergedCfgBase } : {};
 
-  // 3. 备用线路组
-  const { backupLines: mergedBackups, linesUpdatedAt } = mergeServerBackupLinesLww(
+  const pickCfgField = (field: SavedServerConfigFieldKey): {
+    useRemote: boolean;
+    maxTs: number;
+  } => {
+    const lExplicit = Boolean(localHasCfgFields && localFieldMap![field] !== undefined);
+    const rExplicit = Boolean(remoteHasCfgFields && remoteFieldMap![field] !== undefined);
+    const lTs = lExplicit ? localFieldMap![field]! : localHasCfgFields ? localCfgBase : localCfgAt;
+    const rTs = rExplicit ? remoteFieldMap![field]! : remoteHasCfgFields ? remoteCfgBase : remoteCfgAt;
+    const maxTs = Math.max(lTs, rTs);
+    const winnerWasExplicit =
+      (lExplicit && lTs === maxTs) || (rExplicit && rTs === maxTs);
+    if (anyHasCfgFields && maxTs > 0 && (maxTs !== mergedCfgBase || winnerWasExplicit)) {
+      mergedCfgFieldMap[field] = maxTs;
+    }
+    const useRemote =
+      lTs !== rTs
+        ? rTs > lTs
+        : lExplicit !== rExplicit
+        ? rExplicit
+        : legacyPreferRemote;
+    return {
+      useRemote,
+      maxTs,
+    };
+  };
+
+  const nameDecision = pickCfgField('name');
+  const primaryUrlDecision = pickCfgField('primaryUrl');
+  const primaryLineNameDecision = pickCfgField('primaryLineName');
+  const primaryProxyModeDecision = pickCfgField('primaryProxyMode');
+  const userAgentDecision = pickCfgField('userAgent');
+  const proxyConfigDecision = pickCfgField('proxyConfig');
+  const directLibraryDecision = pickCfgField('directLibrary');
+  const directPlaybackDecision = pickCfgField('directPlayback');
+
+  const cfgMaxTs = Math.max(
+    localCfgAt,
+    remoteCfgAt,
+    nameDecision.maxTs,
+    primaryUrlDecision.maxTs,
+    primaryLineNameDecision.maxTs,
+    primaryProxyModeDecision.maxTs,
+    userAgentDecision.maxTs,
+    proxyConfigDecision.maxTs,
+    directLibraryDecision.maxTs,
+    directPlaybackDecision.maxTs
+  );
+  const useRemoteCfgFallback = shouldUseRemote(localCfgAt, remoteCfgAt, legacyPreferRemote);
+  const cfgFallbackWinner = useRemoteCfgFallback ? r : existing;
+  const cfgFallbackLoser = useRemoteCfgFallback ? existing : r;
+
+  // 3. 备用线路组（逐线路实体 LWW + 删除墓碑 + 测速遥测独立择优）
+  const {
+    backupLines: mergedBackups,
+    linesUpdatedAt,
+    deletedBackupLines: mergedDeletedBackups,
+  } = mergeServerBackupLinesLww(
     existing.backupLines,
     r.backupLines,
     existing.linesUpdatedAt || 0,
     r.linesUpdatedAt || 0,
-    legacyPreferRemote
+    existing.deletedBackupLines,
+    r.deletedBackupLines,
+    legacyPreferRemote,
+    now
   );
 
   // 4. 激活线路组
@@ -458,55 +785,78 @@ export function mergeSingleEmbyServer(
     (r.primaryLastSpeedTestAt || 0) >= (existing.primaryLastSpeedTestAt || 0);
 
   const canonicalId = options?.canonicalId || pickCanonicalId(existing.id, r.id);
+  const proxyWinner = proxyConfigDecision.useRemote ? r : existing;
+  const proxyLoser = proxyConfigDecision.useRemote ? existing : r;
   const rawMergedProxyConfig =
-    cfgMaxTs > 0 ? cfgWinner.proxyConfig : cfgWinner.proxyConfig ?? cfgLoser.proxyConfig;
-  const cfgWinnerRedacted = useRemoteCfg
-    ? Boolean(options?.remoteRedacted)
-    : Boolean(options?.localRedacted);
-  const cfgLoserRedacted = useRemoteCfg
-    ? Boolean(options?.localRedacted)
-    : Boolean(options?.remoteRedacted);
-  const resolvedProxyConfig = preserveRedactedProxyConfig(
-    rawMergedProxyConfig,
-    cfgLoserRedacted ? undefined : cfgLoser.proxyConfig,
-    cfgWinnerRedacted
-  );
+    proxyConfigDecision.maxTs > 0
+      ? proxyWinner.proxyConfig
+      : proxyWinner.proxyConfig ?? proxyLoser.proxyConfig;
+  const oneSideSrvRedacted = Boolean(localRedacted) !== Boolean(remoteRedacted);
+  const unredactedSrvProxy = localRedacted ? r.proxyConfig : existing.proxyConfig;
+  const resolvedProxyConfig = oneSideSrvRedacted
+    ? preserveRedactedProxyConfig(rawMergedProxyConfig, unredactedSrvProxy, true)
+    : rawMergedProxyConfig;
+  if (
+    oneSideSrvRedacted &&
+    resolvedProxyConfig &&
+    rawMergedProxyConfig &&
+    (resolvedProxyConfig.password !== rawMergedProxyConfig.password ||
+      resolvedProxyConfig.serverUrl !== rawMergedProxyConfig.serverUrl)
+  ) {
+    const unredactedFieldMap = localRedacted ? remoteFieldMap : localFieldMap;
+    const unredactedHasFields = localRedacted ? remoteHasCfgFields : localHasCfgFields;
+    const unredactedBase = localRedacted ? remoteCfgBase : localCfgBase;
+    const unredactedCfgAt = localRedacted ? remoteCfgAt : localCfgAt;
+    const unredactedProxyTs = unredactedHasFields
+      ? (unredactedFieldMap!.proxyConfig ?? unredactedBase)
+      : unredactedCfgAt;
+    if (anyHasCfgFields) {
+      if (unredactedProxyTs > 0 && unredactedProxyTs !== mergedCfgBase) {
+        mergedCfgFieldMap.proxyConfig = unredactedProxyTs;
+      } else {
+        delete mergedCfgFieldMap.proxyConfig;
+      }
+    }
+  }
+
+  const pickOptionalField = <K extends keyof SavedServer>(
+    decision: { useRemote: boolean; maxTs: number },
+    key: K
+  ): SavedServer[K] => {
+    const win = decision.useRemote ? r : existing;
+    const lose = decision.useRemote ? existing : r;
+    if (decision.maxTs > 0) {
+      return win[key];
+    }
+    return win[key] !== undefined ? win[key] : lose[key];
+  };
 
   const merged = reconcileServerLines<SavedServer>({
-    ...cfgLoser,
-    ...cfgWinner,
+    ...cfgFallbackLoser,
+    ...cfgFallbackWinner,
     id: canonicalId,
-    name: cfgWinner.name || cfgLoser.name,
-    primaryUrl: getServerPrimaryUrl(cfgWinner) || getServerPrimaryUrl(cfgLoser),
-    primaryLineName:
-      cfgMaxTs > 0
-        ? cfgWinner.primaryLineName
-        : cfgWinner.primaryLineName ?? cfgLoser.primaryLineName,
-    primaryProxyMode: cfgWinner.primaryProxyMode ?? cfgLoser.primaryProxyMode,
-    userAgent:
-      cfgMaxTs > 0
-        ? cfgWinner.userAgent
-        : cfgWinner.userAgent !== undefined
-        ? cfgWinner.userAgent
-        : cfgLoser.userAgent,
+    name:
+      (nameDecision.useRemote ? r.name : existing.name) ||
+      (nameDecision.useRemote ? existing.name : r.name),
+    primaryUrl:
+      getServerPrimaryUrl(primaryUrlDecision.useRemote ? r : existing) ||
+      getServerPrimaryUrl(primaryUrlDecision.useRemote ? existing : r),
+    primaryLineName: pickOptionalField(primaryLineNameDecision, 'primaryLineName'),
+    primaryProxyMode:
+      (primaryProxyModeDecision.useRemote ? r.primaryProxyMode : existing.primaryProxyMode) ??
+      (primaryProxyModeDecision.useRemote ? existing.primaryProxyMode : r.primaryProxyMode),
+    userAgent: pickOptionalField(userAgentDecision, 'userAgent'),
     proxyConfig: resolvedProxyConfig,
-    directLibrary:
-      cfgMaxTs > 0
-        ? cfgWinner.directLibrary
-        : cfgWinner.directLibrary !== undefined
-        ? cfgWinner.directLibrary
-        : cfgLoser.directLibrary,
-    directPlayback:
-      cfgMaxTs > 0
-        ? cfgWinner.directPlayback
-        : cfgWinner.directPlayback !== undefined
-        ? cfgWinner.directPlayback
-        : cfgLoser.directPlayback,
+    directLibrary: pickOptionalField(directLibraryDecision, 'directLibrary'),
+    directPlayback: pickOptionalField(directPlaybackDecision, 'directPlayback'),
     username: resolvedUsername,
     userId: resolvedUserId,
     password: resolvedPassword,
     accessToken: resolvedAccessToken,
     backupLines: mergedBackups,
+    ...(mergedDeletedBackups && mergedDeletedBackups.length > 0
+      ? { deletedBackupLines: mergedDeletedBackups }
+      : { deletedBackupLines: undefined }),
     activeLineId: preferredActiveId,
     primaryLastTestOk: useRemotePrimaryTest ? r.primaryLastTestOk : existing.primaryLastTestOk,
     primaryLastLatencyMs: useRemotePrimaryTest
@@ -534,6 +884,9 @@ export function mergeSingleEmbyServer(
     lastActive: Math.max(existing.lastActive || 0, r.lastActive || 0),
     credentialsUpdatedAt: credEffectiveTs > 0 ? credEffectiveTs : undefined,
     configUpdatedAt: cfgMaxTs > 0 ? cfgMaxTs : undefined,
+    ...(anyHasCfgFields && Object.keys(mergedCfgFieldMap).length > 0
+      ? { configFieldUpdatedAt: mergedCfgFieldMap }
+      : { configFieldUpdatedAt: undefined }),
     linesUpdatedAt,
     activeLineUpdatedAt: activeLineMaxTs > 0 ? activeLineMaxTs : undefined,
   });
@@ -616,6 +969,7 @@ export function mergeEmbyServerLists(
         localRedacted: options?.localRedacted,
         remoteRedacted: options?.localRedacted,
         canonicalId,
+        now,
       });
 
       if (prevId && prevId !== merged.id) {
@@ -666,6 +1020,7 @@ export function mergeEmbyServerLists(
         localRedacted: options?.localRedacted,
         remoteRedacted: options?.remoteRedacted,
         canonicalId,
+        now,
       });
 
       if (prevId && prevId !== merged.id) {
@@ -1132,18 +1487,71 @@ export function normalizeIncomingConfigSchema(data: NoctaConfigData): NoctaConfi
 /**
  * 剥离本机运行态/私有选择字段后再比对远端差异，避免不同设备停留在不同服务器或弹幕延迟不同导致无限乒乓上传
  */
+function nonEmptyRecordOrUndefined<T extends Record<string, unknown>>(
+  rec?: T | null
+): T | undefined {
+  if (!rec || typeof rec !== 'object') return undefined;
+  return Object.keys(rec).length > 0 ? rec : undefined;
+}
+
+function isSameLiveCredentialTie(
+  a: SavedServer,
+  b: SavedServer,
+  aRedacted?: boolean,
+  bRedacted?: boolean
+): boolean {
+  const aCredAt = a.credentialsUpdatedAt || 0;
+  const bCredAt = b.credentialsUpdatedAt || 0;
+  if (aCredAt <= 0 || aCredAt !== bCredAt) return false;
+  if (isLikelyRedactedServer(a, aRedacted) || isLikelyRedactedServer(b, bRedacted)) {
+    return false;
+  }
+  if (!a.accessToken || !b.accessToken) return false;
+  return (
+    (a.username || '').trim().toLowerCase() === (b.username || '').trim().toLowerCase() &&
+    (a.password ?? '') === (b.password ?? '') &&
+    (a.userId || '') === (b.userId || '')
+  );
+}
+
 function normalizeForRemoteDiff(
   data: NoctaConfigData,
   validServerIds: Set<string>,
-  validDanmuIds: Set<string>
+  validDanmuIds: Set<string>,
+  peerData?: NoctaConfigData
 ): Record<string, unknown> {
   const {
     schemaVersion: _schemaVersion,
     currentServerId,
     activeDanmuServerId,
+    servers,
     danmuServers,
+    seriesOffsets,
+    seriesDanmakuBindings,
+    embyCollectedHosts,
     ...rest
   } = data;
+  const peerById = new Map<string, SavedServer>();
+  const peerByKey = new Map<string, SavedServer>();
+  for (const ps of peerData?.servers || []) {
+    if (ps.id) peerById.set(ps.id, ps);
+    peerByKey.set(getEmbyServerSemanticKey(ps), ps);
+  }
+  const cleanServers = (servers || []).map((srv) => {
+    const peer =
+      (srv.id ? peerById.get(srv.id) : undefined) ||
+      peerByKey.get(getEmbyServerSemanticKey(srv));
+    if (
+      peer &&
+      isSameLiveCredentialTie(srv, peer, data.secretsRedacted, peerData?.secretsRedacted)
+    ) {
+      return {
+        ...srv,
+        accessToken: '__SAME_CRED_LIVE_TOKEN__',
+      };
+    }
+    return srv;
+  });
   const cleanDanmu = (danmuServers || []).map((entry) => {
     const { status: _s, latency: _l, errorMessage: _e, ...persistent } = entry;
     return persistent;
@@ -1151,6 +1559,10 @@ function normalizeForRemoteDiff(
 
   return {
     ...rest,
+    servers: cleanServers,
+    seriesOffsets: nonEmptyRecordOrUndefined(seriesOffsets),
+    seriesDanmakuBindings: nonEmptyRecordOrUndefined(seriesDanmakuBindings),
+    embyCollectedHosts: nonEmptyRecordOrUndefined(embyCollectedHosts),
     danmuServers: cleanDanmu,
     // 只要双方都指向有效条目，本机当前选中的服务器/弹幕节点不触发乒乓回写；仅当原选中的条目失效时才更新
     currentServerId:
@@ -1165,6 +1577,243 @@ function normalizeForRemoteDiff(
 /**
  * 智能双向合并两套配置数据（返回合并后的完整配置与差异报告）
  */
+function pruneLwwRecordWithTimestamps<T>(
+  record: Record<string, T>,
+  timestamps: Record<string, number>,
+  maxEntries: number
+): {
+  merged: Record<string, T>;
+  timestamps: Record<string, number>;
+} {
+  const keys = Object.keys(record);
+  if (keys.length <= maxEntries) {
+    return { merged: record, timestamps };
+  }
+  const ranked = keys.map((key, index) => ({
+    key,
+    ts: timestamps[key] || 0,
+    index,
+  }));
+  ranked.sort((a, b) => {
+    if (b.ts !== a.ts) return b.ts - a.ts;
+    return b.index - a.index;
+  });
+  const keepSet = new Set(ranked.slice(0, maxEntries).map((item) => item.key));
+  const nextMerged: Record<string, T> = {};
+  for (const k of keys) {
+    if (keepSet.has(k)) {
+      nextMerged[k] = record[k];
+    }
+  }
+  // 仅移除因超出容量而被无墓碑淘汰的活跃条目时间戳，保留真正的已删条目墓碑（不在 record 中的键）
+  const nextTimestamps: Record<string, number> = {};
+  for (const [k, ts] of Object.entries(timestamps)) {
+    const wasActiveEntry = Object.prototype.hasOwnProperty.call(record, k);
+    if (!wasActiveEntry || keepSet.has(k)) {
+      nextTimestamps[k] = ts;
+    }
+  }
+  return { merged: nextMerged, timestamps: nextTimestamps };
+}
+
+function getNestedValue(obj: Record<string, unknown> | undefined, path: string): unknown {
+  if (!obj) return undefined;
+  const parts = path.split('.');
+  let cur: unknown = obj;
+  for (const p of parts) {
+    if (!cur || typeof cur !== 'object') return undefined;
+    cur = (cur as Record<string, unknown>)[p];
+  }
+  return cur;
+}
+
+function setNestedValue(target: Record<string, unknown>, path: string, value: unknown): void {
+  const parts = path.split('.');
+  let cur = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const p = parts[i];
+    const existing = cur[p];
+    if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+      cur[p] = {};
+    } else {
+      cur[p] = { ...(existing as Record<string, unknown>) };
+    }
+    cur = cur[p] as Record<string, unknown>;
+  }
+  const leaf = parts[parts.length - 1];
+  if (value === undefined) {
+    delete cur[leaf];
+  } else {
+    cur[leaf] = value;
+  }
+}
+
+function mergeBlockedWordsOrSet(params: {
+  localWords: readonly string[] | undefined;
+  remoteWords: readonly string[] | undefined;
+  localMeta: BlockedWordTimestamps;
+  remoteMeta: BlockedWordTimestamps;
+  localOrderTs: number;
+  remoteOrderTs: number;
+  localFallbackWordTs: number;
+  remoteFallbackWordTs: number;
+  localIsV3Tracked: boolean;
+  remoteIsV3Tracked: boolean;
+  legacyPreferRemote: boolean;
+  now: number;
+}): {
+  words: string[];
+  meta?: BlockedWordTimestamps;
+} {
+  const {
+    localWords,
+    remoteWords,
+    localMeta,
+    remoteMeta,
+    localOrderTs,
+    remoteOrderTs,
+    localFallbackWordTs,
+    remoteFallbackWordTs,
+    localIsV3Tracked,
+    remoteIsV3Tracked,
+    legacyPreferRemote,
+    now,
+  } = params;
+  const cutoff = now - TOMBSTONE_TTL_MS;
+  const cleanLocal = Array.from(
+    new Set((localWords || []).map((w) => w.trim()).filter(Boolean))
+  );
+  const cleanRemote = Array.from(
+    new Set((remoteWords || []).map((w) => w.trim()).filter(Boolean))
+  );
+  const hasLocalMeta = Object.keys(localMeta).length > 0;
+  const hasRemoteMeta = Object.keys(remoteMeta).length > 0;
+
+  // 纯 v1/v2 兼容分支：双端均无逐词元数据
+  if (!hasLocalMeta && !hasRemoteMeta) {
+    if (localOrderTs === 0 && remoteOrderTs === 0) {
+      const localSig = cleanLocal.join('\u0000');
+      const remoteSig = cleanRemote.join('\u0000');
+      const ordered = remoteSig < localSig
+        ? [...cleanRemote, ...cleanLocal]
+        : [...cleanLocal, ...cleanRemote];
+      return {
+        words: Array.from(new Set(ordered)),
+      };
+    }
+    const useRemote = shouldUseRemote(localOrderTs, remoteOrderTs, legacyPreferRemote);
+    return {
+      words: Array.from(new Set(useRemote ? cleanRemote : cleanLocal)),
+    };
+  }
+
+  const localSet = new Set(cleanLocal);
+  const remoteSet = new Set(cleanRemote);
+  const allCandidates = new Set<string>([
+    ...cleanLocal,
+    ...cleanRemote,
+    ...Object.keys(localMeta),
+    ...Object.keys(remoteMeta),
+  ]);
+
+  const resolveSideWordState = (
+    word: string,
+    sideSet: Set<string>,
+    sideMeta: BlockedWordTimestamps,
+    isSideV3Tracked: boolean,
+    sideFallbackWordTs: number
+  ): { state: 'added' | 'removed'; updatedAt: number; explicit: boolean } | undefined => {
+    const explicitEntry = sideMeta[word];
+    if (explicitEntry) {
+      // 若词仍在当前列表中但旧元数据标为 removed，以当前存活态矫正
+      if (sideSet.has(word) && explicitEntry.state === 'removed') {
+        return {
+          state: 'added',
+          updatedAt: Math.max(explicitEntry.updatedAt, sideFallbackWordTs),
+          explicit: true,
+        };
+      }
+      return { ...explicitEntry, explicit: true };
+    }
+    if (sideSet.has(word)) {
+      return { state: 'added', updatedAt: sideFallbackWordTs, explicit: false };
+    }
+    // 仅当对端为无 v3 元数据的旧版 v2 快照且曾整体修改过 danmakuSettings 时，缺失才视为整组删除
+    if (!isSideV3Tracked && sideFallbackWordTs > 0) {
+      return { state: 'removed', updatedAt: sideFallbackWordTs, explicit: false };
+    }
+    return undefined;
+  };
+
+  const survivingSet = new Set<string>();
+  const mergedMeta: BlockedWordTimestamps = {};
+
+  for (const word of allCandidates) {
+    const lState = resolveSideWordState(
+      word,
+      localSet,
+      localMeta,
+      localIsV3Tracked,
+      localFallbackWordTs
+    );
+    const rState = resolveSideWordState(
+      word,
+      remoteSet,
+      remoteMeta,
+      remoteIsV3Tracked,
+      remoteFallbackWordTs
+    );
+    if (!lState && !rState) continue;
+
+    let winner: { state: 'added' | 'removed'; updatedAt: number; explicit: boolean };
+    if (lState && rState) {
+      if (lState.updatedAt !== rState.updatedAt) {
+        winner = rState.updatedAt > lState.updatedAt ? rState : lState;
+      } else if (lState.state !== rState.state) {
+        // 同时间戳冲突优先保留用户添加的屏蔽词（Add-Wins OR-Set 语义）
+        winner = lState.state === 'added' ? lState : rState;
+      } else {
+        winner = rState.explicit ? rState : lState;
+      }
+    } else {
+      winner = (lState || rState)!;
+    }
+
+    const maxAt = Math.max(lState?.updatedAt || 0, rState?.updatedAt || 0);
+    if (winner.state === 'added') {
+      survivingSet.add(word);
+      if (maxAt > 0 && (lState?.explicit || rState?.explicit)) {
+        mergedMeta[word] = { state: 'added', updatedAt: maxAt };
+      }
+    } else if (maxAt >= cutoff && (lState?.explicit || rState?.explicit)) {
+      mergedMeta[word] = { state: 'removed', updatedAt: maxAt };
+    }
+  }
+
+  // 严格满足交换律与单轮收敛的存活词排序
+  const localSurviving = cleanLocal.filter((w) => survivingSet.has(w));
+  const remoteSurviving = cleanRemote.filter((w) => survivingSet.has(w));
+  const localOrderSig = localSurviving.join('\u0000');
+  const remoteOrderSig = remoteSurviving.join('\u0000');
+  const remoteOrderFirst =
+    localOrderTs !== remoteOrderTs
+      ? remoteOrderTs > localOrderTs
+      : remoteOrderSig < localOrderSig;
+  const remainingSorted = Array.from(survivingSet).sort();
+  const survivingWords = Array.from(
+    new Set(
+      remoteOrderFirst
+        ? [...remoteSurviving, ...localSurviving, ...remainingSorted]
+        : [...localSurviving, ...remoteSurviving, ...remainingSorted]
+    )
+  );
+
+  return {
+    words: survivingWords,
+    ...(Object.keys(mergedMeta).length > 0 ? { meta: mergedMeta } : {}),
+  };
+}
+
 export function mergeConfigDataWithReport(
   rawLocal: NoctaConfigData,
   rawRemote: NoctaConfigData,
@@ -1182,7 +1831,12 @@ export function mergeConfigDataWithReport(
 
   const localSecTs = sanitizeSectionTimestamps(local.sectionUpdatedAt);
   const remoteSecTs = sanitizeSectionTimestamps(remote.sectionUpdatedAt);
+  const localFieldTs = sanitizeFieldTimestamps(local.fieldUpdatedAt);
+  const remoteFieldTs = sanitizeFieldTimestamps(remote.fieldUpdatedAt);
+  const localBlockedWordTs = sanitizeBlockedWordTimestamps(local.blockedWordUpdatedAt, now);
+  const remoteBlockedWordTs = sanitizeBlockedWordTimestamps(remote.blockedWordUpdatedAt, now);
   const mergedSecTs: ConfigSectionTimestamps = {};
+  const mergedFieldTs: ConfigFieldTimestamps = {};
 
   const pickSection = (section: ConfigSectionKey): boolean => {
     const lTs = localSecTs[section] || 0;
@@ -1192,6 +1846,90 @@ export function mergeConfigDataWithReport(
       mergedSecTs[section] = maxTs;
     }
     return shouldUseRemote(lTs, rTs, legacyPreferRemote);
+  };
+
+  /**
+   * 复合设置分节逐字段 LWW 合并器（Schema v3）：
+   * - 支持顶层与嵌套属性路径（如 `'colorAdjust.contrast'`），不同设备并发修改同分节的不同字段互不覆盖；
+   * - 仅当至少一端携带该分节的 `fieldUpdatedAt` 时才输出 `mergedFieldTs[section]`，保证纯 v1/v2 双端零元数据膨胀。
+   */
+  const mergeSectionObjectFields = <T extends object>(
+    section: ConfigSectionKey,
+    fieldPaths: readonly string[],
+    localObj: Partial<T> | undefined,
+    remoteObj: Partial<T> | undefined,
+    defaultObj: T
+  ): { merged: Record<string, unknown>; maxSectionTs: number; preferRemoteBase: boolean } => {
+    const lSecTs = localSecTs[section] || 0;
+    const rSecTs = remoteSecTs[section] || 0;
+    const lMap = localFieldTs[section];
+    const rMap = remoteFieldTs[section];
+    const hasLMap = Boolean(lMap && Object.keys(lMap).length > 0);
+    const hasRMap = Boolean(rMap && Object.keys(rMap).length > 0);
+    const anyHasFieldMap = hasLMap || hasRMap;
+
+    const lBase = hasLMap ? (lMap!.__base || 0) : lSecTs;
+    const rBase = hasRMap ? (rMap!.__base || 0) : rSecTs;
+    const mergedBase = Math.max(lBase, rBase);
+    const secFieldOut: Record<string, number> = mergedBase > 0 ? { __base: mergedBase } : {};
+
+    const preferRemoteBase = shouldUseRemote(lSecTs, rSecTs, legacyPreferRemote);
+    const outObj: Record<string, unknown> = {
+      ...(defaultObj as Record<string, unknown>),
+      ...((preferRemoteBase ? localObj : remoteObj) as Record<string, unknown> | undefined),
+      ...((preferRemoteBase ? remoteObj : localObj) as Record<string, unknown> | undefined),
+    };
+
+    let maxSectionTs = Math.max(lSecTs, rSecTs);
+    for (const path of fieldPaths) {
+      const lExplicit = Boolean(hasLMap && lMap![path] !== undefined);
+      const rExplicit = Boolean(hasRMap && rMap![path] !== undefined);
+      const lTs = lExplicit ? lMap![path]! : hasLMap ? lBase : lSecTs;
+      const rTs = rExplicit ? rMap![path]! : hasRMap ? rBase : rSecTs;
+      const winTs = Math.max(lTs, rTs);
+      if (winTs > maxSectionTs) {
+        maxSectionTs = winTs;
+      }
+      const winnerWasExplicit =
+        (lExplicit && lTs === winTs) || (rExplicit && rTs === winTs);
+      if (anyHasFieldMap && winTs > 0 && (winTs !== mergedBase || winnerWasExplicit)) {
+        secFieldOut[path] = winTs;
+      }
+
+      const useRemote =
+        lTs !== rTs
+          ? rTs > lTs
+          : lExplicit !== rExplicit
+          ? rExplicit
+          : legacyPreferRemote;
+      const winnerSrc = (useRemote ? remoteObj : localObj) as Record<string, unknown> | undefined;
+      const loserSrc = (useRemote ? localObj : remoteObj) as Record<string, unknown> | undefined;
+      const defaultVal = getNestedValue(defaultObj as Record<string, unknown>, path);
+      const winVal = getNestedValue(winnerSrc, path);
+      const loseVal = getNestedValue(loserSrc, path);
+
+      // 当存在明确时间戳（winTs > 0）时严格尊重胜出方（包括将可选字段清空为 undefined），绝不让败方旧值回渗
+      const resolvedVal =
+        winTs > 0
+          ? winVal !== undefined
+            ? winVal
+            : defaultVal
+          : winVal !== undefined
+          ? winVal
+          : loseVal !== undefined
+          ? loseVal
+          : defaultVal;
+      setNestedValue(outObj, path, resolvedVal);
+    }
+
+    if (maxSectionTs > 0) {
+      mergedSecTs[section] = maxSectionTs;
+    }
+    if (anyHasFieldMap && Object.keys(secFieldOut).length > 0) {
+      mergedFieldTs[section] = secFieldOut;
+    }
+
+    return { merged: outObj, maxSectionTs, preferRemoteBase };
   };
 
   // 1. Emby 服务器合并（语义分组 LWW + 规范 ID 收敛 + 删除墓碑）
@@ -1288,8 +2026,8 @@ export function mergeConfigDataWithReport(
     }
   }
 
-  // 4 & 5. 视频/剧集时间偏移与画面排版偏好合并（逐条目 LWW + 重置删除防复活）
-  const offsetsResult = mergeLwwRecord(
+  // 4 & 5. 视频/剧集时间偏移与画面排版偏好合并（逐条目 LWW + 重置删除防复活 + 容量上限双端对齐裁剪）
+  const rawOffsetsResult = mergeLwwRecord(
     local.itemOffsets,
     remote.itemOffsets,
     localMapTs.itemOffsets,
@@ -1297,12 +2035,18 @@ export function mergeConfigDataWithReport(
     legacyPreferRemote,
     now
   );
+  const offsetsResult = pruneLwwRecordWithTimestamps(
+    rawOffsetsResult.merged,
+    rawOffsetsResult.timestamps,
+    PLAYER_DICTIONARY_CAPS.itemOffsets
+  );
+
   const hasSeriesOffsets =
     local.seriesOffsets !== undefined ||
     remote.seriesOffsets !== undefined ||
     Boolean(localMapTs.seriesOffsets) ||
     Boolean(remoteMapTs.seriesOffsets);
-  const seriesOffsetsResult = hasSeriesOffsets
+  const rawSeriesOffsetsResult = hasSeriesOffsets
     ? mergeLwwRecord(
         local.seriesOffsets,
         remote.seriesOffsets,
@@ -1312,7 +2056,15 @@ export function mergeConfigDataWithReport(
         now
       )
     : null;
-  const layoutsResult = mergeLwwRecord(
+  const seriesOffsetsResult = rawSeriesOffsetsResult
+    ? pruneLwwRecordWithTimestamps(
+        rawSeriesOffsetsResult.merged,
+        rawSeriesOffsetsResult.timestamps,
+        PLAYER_DICTIONARY_CAPS.seriesOffsets
+      )
+    : null;
+
+  const rawLayoutsResult = mergeLwwRecord(
     local.videoLayouts,
     remote.videoLayouts,
     localMapTs.videoLayouts,
@@ -1320,8 +2072,37 @@ export function mergeConfigDataWithReport(
     legacyPreferRemote,
     now
   );
+  const layoutsResult = pruneLwwRecordWithTimestamps(
+    rawLayoutsResult.merged,
+    rawLayoutsResult.timestamps,
+    PLAYER_DICTIONARY_CAPS.videoLayouts
+  );
 
-  // 6. 片头片尾标记合并（字段级 LWW 合并片头/片尾防互相覆盖 + 并发全清自动转墓碑防空壳乒乓 + 全清墓碑按字段折叠防旧字段复活）
+  bindingsResult.merged = pruneRecordByTimestamp(
+    bindingsResult.merged,
+    PLAYER_DICTIONARY_CAPS.danmakuBindings,
+    (b) => b.boundAt || 0
+  );
+  if (seriesBindingsResult) {
+    seriesBindingsResult.merged = pruneRecordByTimestamp(
+      seriesBindingsResult.merged,
+      PLAYER_DICTIONARY_CAPS.seriesDanmakuBindings,
+      (b) => b.boundAt || 0
+    );
+  }
+
+  // 6. 片头片尾标记合并（字段级 LWW + 跨服同季规范墓碑折叠 + 同服旧未分季键自动归并收敛 + 容量裁剪对齐）
+  const combinedSkipTombs: Record<string, number> = {};
+  const skipCutoff = now - TOMBSTONE_TTL_MS;
+  for (const src of [localMapTs.skipSegments, remoteMapTs.skipSegments]) {
+    if (!src) continue;
+    for (const [k, ts] of Object.entries(src)) {
+      if (ts >= skipCutoff) {
+        combinedSkipTombs[k] = Math.max(combinedSkipTombs[k] || 0, ts);
+      }
+    }
+  }
+
   const skipSegmentsResult = mergeTimestampedRecordWithDeletes(
     local.skipSegments,
     remote.skipSegments,
@@ -1338,6 +2119,90 @@ export function mergeConfigDataWithReport(
         outroUpdatedAt: delTs,
         updatedAt: delTs,
       })
+  );
+
+  // 6.1 折叠跨服同季规范墓碑（canon::*）：例如在服务器 1 全清某剧第 1 季后，离线服务器 2 的同剧第 1 季旧标记同步被折叠
+  for (const [k, entry] of Object.entries(skipSegmentsResult.merged)) {
+    let maxCanonDelTs = 0;
+    for (const ck of collectSkipTombstoneCheckKeys(k, entry)) {
+      if ((combinedSkipTombs[ck] || 0) > maxCanonDelTs) {
+        maxCanonDelTs = combinedSkipTombs[ck];
+      }
+    }
+    if (maxCanonDelTs <= 0) continue;
+    const folded = mergeSkipSegmentEntries(entry, {
+      itemId: entry.itemId,
+      introUpdatedAt: maxCanonDelTs,
+      outroUpdatedAt: maxCanonDelTs,
+      updatedAt: maxCanonDelTs,
+    } as SkipSegments);
+    if (!hasActiveSkipSegments(folded)) {
+      delete skipSegmentsResult.merged[k];
+      skipSegmentsResult.deleteTimestamps[k] = Math.max(
+        skipSegmentsResult.deleteTimestamps[k] || 0,
+        maxCanonDelTs,
+        entry.updatedAt || 0
+      );
+    } else {
+      skipSegmentsResult.merged[k] = folded;
+    }
+  }
+
+  // 6.2 同服遗留未分季键 `series_<id>` 向第一季新键 `series_<id>::S1` 自动折叠收敛，并写入因果墓碑防远端旧键回弹
+  for (const k of Object.keys(skipSegmentsResult.merged)) {
+    const legacyMatch = k.match(/^series_([^:]+)$/);
+    if (!legacyMatch) continue;
+    const legacyEntry = skipSegmentsResult.merged[k];
+    if (
+      !legacyEntry ||
+      (legacyEntry.seasonNumber !== undefined && legacyEntry.seasonNumber !== 1)
+    ) {
+      continue;
+    }
+    const season1Key = `${k}::S1`;
+    const season1Entry = skipSegmentsResult.merged[season1Key];
+    if (!season1Entry) continue;
+
+    const foldedS1 = mergeSkipSegmentEntries(legacyEntry, season1Entry);
+    delete skipSegmentsResult.merged[k];
+    const tombTs = Math.max(
+      skipSegmentsResult.deleteTimestamps[k] || 0,
+      (legacyEntry.updatedAt || 0) + 1,
+      foldedS1.updatedAt || 0
+    );
+    if (tombTs >= skipCutoff) {
+      skipSegmentsResult.deleteTimestamps[k] = tombTs;
+    }
+    if (hasActiveSkipSegments(foldedS1)) {
+      skipSegmentsResult.merged[season1Key] = {
+        ...foldedS1,
+        seasonNumber: foldedS1.seasonNumber ?? 1,
+      };
+    } else {
+      delete skipSegmentsResult.merged[season1Key];
+      if (tombTs >= skipCutoff) {
+        skipSegmentsResult.deleteTimestamps[season1Key] = Math.max(
+          skipSegmentsResult.deleteTimestamps[season1Key] || 0,
+          tombTs
+        );
+      }
+    }
+  }
+
+  // 透传 TTL 内的 canon::* 规范墓碑供后续与第三台离线设备合并使用
+  for (const [k, ts] of Object.entries(combinedSkipTombs)) {
+    if (k.startsWith('canon::') && ts >= skipCutoff) {
+      skipSegmentsResult.deleteTimestamps[k] = Math.max(
+        skipSegmentsResult.deleteTimestamps[k] || 0,
+        ts
+      );
+    }
+  }
+
+  skipSegmentsResult.merged = pruneRecordByTimestamp(
+    skipSegmentsResult.merged,
+    PLAYER_DICTIONARY_CAPS.skipSegments,
+    (s) => s.updatedAt || 0
   );
 
   const mergedMapEntryTs: ConfigMapEntryTimestamps = {};
@@ -1360,67 +2225,160 @@ export function mergeConfigDataWithReport(
     mergedMapEntryTs.skipSegments = skipSegmentsResult.deleteTimestamps;
   }
 
-  // 7. 弹幕偏好与屏蔽词合并（分节 LWW；双方均为旧版无时间戳时保留屏蔽词并集）
-  const useRemoteDanmaku = pickSection('danmakuSettings');
-  const danmakuHasTimestamp = Boolean(localSecTs.danmakuSettings || remoteSecTs.danmakuSettings);
-  const mergedBlockedWords = danmakuHasTimestamp
-    ? Array.from(
-        new Set(
-          (useRemoteDanmaku
-            ? remote.danmakuSettings?.blockedWords
-            : local.danmakuSettings?.blockedWords) || []
-        )
-      )
-    : Array.from(
-        new Set([
-          ...(local.danmakuSettings?.blockedWords || []),
-          ...(remote.danmakuSettings?.blockedWords || []),
-        ])
-      );
-  const mergedDanmakuSettings: DanmakuSettings = useRemoteDanmaku
-    ? {
-        ...local.danmakuSettings,
-        ...remote.danmakuSettings,
-        blockedWords: mergedBlockedWords,
+  // 7. 弹幕偏好（逐字段 LWW）与屏蔽词（因果 OR-Set 并集 + 删词不复活）合并
+  const DANMAKU_SCALAR_FIELDS = [
+    'visible',
+    'opacity',
+    'area',
+    'maxLines',
+    'speed',
+    'fontSize',
+    'fontWeight',
+    'strokeWidth',
+    'bottomMargin',
+    'colorMode',
+    'blockScroll',
+    'blockTop',
+    'blockBottom',
+    'blockColor',
+    'mergeDuplicates',
+    'showHeatmap',
+  ] as const;
+  const DEFAULT_DANMAKU_FALLBACK: DanmakuSettings = {
+    visible: true,
+    opacity: 0.85,
+    area: 0.75,
+    maxLines: 0,
+    speed: 144,
+    fontSize: 24,
+    fontWeight: 'bold',
+    strokeWidth: 2.5,
+    bottomMargin: 48,
+    colorMode: 'vibrant',
+    blockScroll: false,
+    blockTop: false,
+    blockBottom: false,
+    blockColor: false,
+    blockedWords: [],
+    mergeDuplicates: true,
+    showHeatmap: true,
+  };
+  const danmakuFieldMerged = mergeSectionObjectFields<DanmakuSettings>(
+    'danmakuSettings',
+    [...DANMAKU_SCALAR_FIELDS, 'blockedWords'],
+    local.danmakuSettings,
+    remote.danmakuSettings,
+    {
+      ...DEFAULT_DANMAKU_FALLBACK,
+      ...(local.danmakuSettings || {}),
+      ...(remote.danmakuSettings || {}),
+    }
+  );
+  const localDanmakuFieldMap = localFieldTs.danmakuSettings;
+  const remoteDanmakuFieldMap = remoteFieldTs.danmakuSettings;
+  const hasLocalDanmakuFields = Boolean(
+    localDanmakuFieldMap && Object.keys(localDanmakuFieldMap).length > 0
+  );
+  const hasRemoteDanmakuFields = Boolean(
+    remoteDanmakuFieldMap && Object.keys(remoteDanmakuFieldMap).length > 0
+  );
+  const localIsV3Words =
+    Object.keys(localBlockedWordTs).length > 0 || hasLocalDanmakuFields;
+  const remoteIsV3Words =
+    Object.keys(remoteBlockedWordTs).length > 0 || hasRemoteDanmakuFields;
+  const localBlockedOrderTs = hasLocalDanmakuFields
+    ? (localDanmakuFieldMap!.blockedWords ?? localDanmakuFieldMap!.__base ?? 0)
+    : (localSecTs.danmakuSettings || 0);
+  const remoteBlockedOrderTs = hasRemoteDanmakuFields
+    ? (remoteDanmakuFieldMap!.blockedWords ?? remoteDanmakuFieldMap!.__base ?? 0)
+    : (remoteSecTs.danmakuSettings || 0);
+  const localFallbackWordTs = localIsV3Words
+    ? (localDanmakuFieldMap?.__base ?? 0)
+    : (localSecTs.danmakuSettings || 0);
+  const remoteFallbackWordTs = remoteIsV3Words
+    ? (remoteDanmakuFieldMap?.__base ?? 0)
+    : (remoteSecTs.danmakuSettings || 0);
+  const blockedWordsMerged = mergeBlockedWordsOrSet({
+    localWords: local.danmakuSettings?.blockedWords,
+    remoteWords: remote.danmakuSettings?.blockedWords,
+    localMeta: localBlockedWordTs,
+    remoteMeta: remoteBlockedWordTs,
+    localOrderTs: localBlockedOrderTs,
+    remoteOrderTs: remoteBlockedOrderTs,
+    localFallbackWordTs,
+    remoteFallbackWordTs,
+    localIsV3Tracked: localIsV3Words,
+    remoteIsV3Tracked: remoteIsV3Words,
+    legacyPreferRemote,
+    now,
+  });
+  const mergedDanmakuSettings: DanmakuSettings = {
+    ...(danmakuFieldMerged.merged as unknown as DanmakuSettings),
+    blockedWords: blockedWordsMerged.words,
+  };
+
+  // 8. 其余全局复合分节设置（全部升级为逐字段 LWW，含脱敏代理密码保护）
+  const proxyFieldMerged = mergeSectionObjectFields<ProxyConfig>(
+    'globalProxyConfig',
+    ['type', 'serverUrl', 'server', 'port', 'username', 'password'],
+    local.globalProxyConfig,
+    remote.globalProxyConfig,
+    { type: 'system' }
+  );
+  const rawMergedGlobalProxy = proxyFieldMerged.merged as unknown as ProxyConfig;
+  const oneSideGlobalRedacted =
+    Boolean(local.secretsRedacted) !== Boolean(remote.secretsRedacted);
+  const unredactedGlobalProxy = local.secretsRedacted
+    ? remote.globalProxyConfig
+    : local.globalProxyConfig;
+  const mergedGlobalProxy: ProxyConfig = oneSideGlobalRedacted
+    ? preserveRedactedProxyConfig(rawMergedGlobalProxy, unredactedGlobalProxy, true) ||
+      rawMergedGlobalProxy
+    : rawMergedGlobalProxy;
+  if (oneSideGlobalRedacted && mergedFieldTs.globalProxyConfig) {
+    const unredactedMap = local.secretsRedacted
+      ? remoteFieldTs.globalProxyConfig
+      : localFieldTs.globalProxyConfig;
+    const unredactedHasFields = Boolean(
+      unredactedMap && Object.keys(unredactedMap).length > 0
+    );
+    const unredactedSecTs = local.secretsRedacted
+      ? remoteSecTs.globalProxyConfig || 0
+      : localSecTs.globalProxyConfig || 0;
+    const unredactedBase = unredactedHasFields
+      ? unredactedMap!.__base || 0
+      : unredactedSecTs;
+    const restoreUnredactedProxyFieldTs = (field: 'password' | 'serverUrl') => {
+      const unredactedTs = unredactedHasFields
+        ? unredactedMap![field] ?? unredactedBase
+        : unredactedSecTs;
+      const mergedBase = mergedFieldTs.globalProxyConfig!.__base || 0;
+      if (unredactedTs > 0 && unredactedTs !== mergedBase) {
+        mergedFieldTs.globalProxyConfig![field] = unredactedTs;
+      } else {
+        delete mergedFieldTs.globalProxyConfig![field];
       }
-    : {
-        ...remote.danmakuSettings,
-        ...local.danmakuSettings,
-        blockedWords: mergedBlockedWords,
-      };
+    };
+    if (mergedGlobalProxy.password !== rawMergedGlobalProxy.password) {
+      restoreUnredactedProxyFieldTs('password');
+    }
+    if (mergedGlobalProxy.serverUrl !== rawMergedGlobalProxy.serverUrl) {
+      restoreUnredactedProxyFieldTs('serverUrl');
+    }
+    if (Object.keys(mergedFieldTs.globalProxyConfig).length === 0) {
+      delete mergedFieldTs.globalProxyConfig;
+    }
+  }
 
-  // 8. 其余全局分节设置（全部按 sectionUpdatedAt 公平双向 LWW，含脱敏代理密码保护）
-  const useRemoteGlobalProxy = pickSection('globalProxyConfig');
-  const rawMergedGlobalProxy: ProxyConfig =
-    (useRemoteGlobalProxy ? remote.globalProxyConfig : local.globalProxyConfig) ||
-    local.globalProxyConfig ||
-    remote.globalProxyConfig;
-  const mergedGlobalProxy: ProxyConfig =
-    preserveRedactedProxyConfig(
-      rawMergedGlobalProxy,
-      useRemoteGlobalProxy
-        ? local.secretsRedacted
-          ? undefined
-          : local.globalProxyConfig
-        : remote.secretsRedacted
-        ? undefined
-        : remote.globalProxyConfig,
-      useRemoteGlobalProxy ? remote.secretsRedacted : local.secretsRedacted
-    ) || rawMergedGlobalProxy;
-
-  const useRemoteSpeedTest = pickSection('streamSpeedTestConfig');
+  const speedTestFieldMerged = mergeSectionObjectFields<StreamSpeedTestConfig>(
+    'streamSpeedTestConfig',
+    ['durationSec', 'maxTrafficMB'],
+    local.streamSpeedTestConfig,
+    remote.streamSpeedTestConfig,
+    DEFAULT_STREAM_SPEED_TEST_CONFIG
+  );
   const mergedSpeedTestConfig = normalizeStreamSpeedTestConfig(
-    useRemoteSpeedTest
-      ? {
-          ...DEFAULT_STREAM_SPEED_TEST_CONFIG,
-          ...(local.streamSpeedTestConfig || {}),
-          ...(remote.streamSpeedTestConfig || {}),
-        }
-      : {
-          ...DEFAULT_STREAM_SPEED_TEST_CONFIG,
-          ...(remote.streamSpeedTestConfig || {}),
-          ...(local.streamSpeedTestConfig || {}),
-        }
+    speedTestFieldMerged.merged as Partial<StreamSpeedTestConfig>
   );
 
   const useRemoteEngine = pickSection('engineType');
@@ -1429,69 +2387,101 @@ export function mergeConfigDataWithReport(
     local.engineType ||
     remote.engineType;
 
-  const useRemoteSkipSettings = pickSection('skipSettings');
-  const mergedSkipSettings: SkipSettings = useRemoteSkipSettings
-    ? {
-        ...DEFAULT_SKIP_SETTINGS,
-        ...(local.skipSettings || {}),
-        ...(remote.skipSettings || {}),
-      }
-    : {
-        ...DEFAULT_SKIP_SETTINGS,
-        ...(remote.skipSettings || {}),
-        ...(local.skipSettings || {}),
-      };
-
-  const useRemotePlayerPrefs = pickSection('playerPreferences');
-  const playerPrefsHasTimestamp = Boolean(
-    localSecTs.playerPreferences || remoteSecTs.playerPreferences
+  const skipSettingsFieldMerged = mergeSectionObjectFields<SkipSettings>(
+    'skipSettings',
+    ['skipIntroEnabled', 'skipOutroEnabled', 'skipOutroAction'],
+    local.skipSettings,
+    remote.skipSettings,
+    DEFAULT_SKIP_SETTINGS
   );
-  // 存在分节时间戳时直接以默认值为基底规范化胜出方，防止败方已清空的可选语言偏好回渗
-  const mergedPlayerPrefs = playerPrefsHasTimestamp
-    ? normalizePlayerPreferences(
-        useRemotePlayerPrefs ? remote.playerPreferences : local.playerPreferences,
-        DEFAULT_PLAYER_PREFERENCES
-      )
-    : useRemotePlayerPrefs
-    ? normalizePlayerPreferences(
-        remote.playerPreferences,
-        normalizePlayerPreferences(local.playerPreferences, DEFAULT_PLAYER_PREFERENCES)
-      )
-    : normalizePlayerPreferences(
-        local.playerPreferences,
-        normalizePlayerPreferences(remote.playerPreferences, DEFAULT_PLAYER_PREFERENCES)
-      );
+  const mergedSkipSettings: SkipSettings = {
+    ...DEFAULT_SKIP_SETTINGS,
+    ...(skipSettingsFieldMerged.merged as Partial<SkipSettings>),
+  };
 
-  const useRemoteCollectorSettings = pickSection('embyHostCollectorSettings');
-  const mergedCollectorSettings: EmbyHostCollectorSettings = useRemoteCollectorSettings
-    ? {
-        ...DEFAULT_EMBY_HOST_COLLECTOR_SETTINGS,
-        ...(local.embyHostCollectorSettings || {}),
-        ...(remote.embyHostCollectorSettings || {}),
-      }
-    : {
-        ...DEFAULT_EMBY_HOST_COLLECTOR_SETTINGS,
-        ...(remote.embyHostCollectorSettings || {}),
-        ...(local.embyHostCollectorSettings || {}),
-      };
+  const PLAYER_PREF_FIELD_PATHS = [
+    'hwdecMode',
+    'toneMapping',
+    'deband',
+    'videoAspect',
+    'colorAdjust.brightness',
+    'colorAdjust.contrast',
+    'colorAdjust.saturation',
+    'colorAdjust.gamma',
+    'audioDelay',
+    'nightMode',
+    'subDelay',
+    'subScale',
+    'subPos',
+    'subOpacity',
+    'subColor',
+    'subBorderSize',
+    'subBackOpacity',
+    'subBold',
+    'subOverrideAssStyle',
+    'subAvoidOsd',
+    'autoPlayNext',
+    'pauseOnHeadphoneDisconnect',
+    'defaultBottomAlign',
+    'longPressSpeed',
+    'seekStepSeconds',
+    'skipIntroSeconds',
+    'showRemainingTime',
+    'preferredAudioLang',
+    'preferredSubLang',
+    'bufferDurationSeconds',
+    'preloadNextEnabled',
+    'preloadNextDurationSeconds',
+    'cacheMemoryCapMB',
+    'preloadTriggerMode',
+    'preloadTriggerBufferSeconds',
+    'preloadTriggerRemainingSeconds',
+    'preloadTriggerProgressPercent',
+  ] as const;
+  const playerPrefsFieldMerged = mergeSectionObjectFields<PlayerPreferences>(
+    'playerPreferences',
+    PLAYER_PREF_FIELD_PATHS,
+    local.playerPreferences,
+    remote.playerPreferences,
+    DEFAULT_PLAYER_PREFERENCES
+  );
+  const mergedPlayerPrefs = normalizePlayerPreferences(
+    playerPrefsFieldMerged.merged as Partial<PlayerPreferences>,
+    DEFAULT_PLAYER_PREFERENCES
+  );
+
+  const collectorFieldMerged = mergeSectionObjectFields<EmbyHostCollectorSettings>(
+    'embyHostCollectorSettings',
+    ['enabled', 'probePlaybackRedirects'],
+    local.embyHostCollectorSettings,
+    remote.embyHostCollectorSettings,
+    DEFAULT_EMBY_HOST_COLLECTOR_SETTINGS
+  );
+  const mergedCollectorSettings: EmbyHostCollectorSettings = {
+    ...DEFAULT_EMBY_HOST_COLLECTOR_SETTINGS,
+    ...(collectorFieldMerged.merged as Partial<EmbyHostCollectorSettings>),
+  };
 
   const hasPlaybackSyncSettings = Boolean(
-    local.playbackSyncSettings || remote.playbackSyncSettings
+    local.playbackSyncSettings ||
+      remote.playbackSyncSettings ||
+      localFieldTs.playbackSyncSettings ||
+      remoteFieldTs.playbackSyncSettings ||
+      localSecTs.playbackSyncSettings ||
+      remoteSecTs.playbackSyncSettings
   );
-  const useRemotePlaybackSyncSettings = pickSection('playbackSyncSettings');
-  const mergedPlaybackSyncSettings: PlaybackSyncSettings | undefined = hasPlaybackSyncSettings
+  const playbackSyncFieldMerged = hasPlaybackSyncSettings
+    ? mergeSectionObjectFields<PlaybackSyncSettings>(
+        'playbackSyncSettings',
+        ['enabled', 'syncViaCloud', 'promptMode', 'syncEpisodes', 'syncMovies'],
+        local.playbackSyncSettings,
+        remote.playbackSyncSettings,
+        DEFAULT_PLAYBACK_SYNC_SETTINGS
+      )
+    : null;
+  const mergedPlaybackSyncSettings: PlaybackSyncSettings | undefined = playbackSyncFieldMerged
     ? normalizePlaybackSyncSettings(
-        useRemotePlaybackSyncSettings
-          ? {
-              ...DEFAULT_PLAYBACK_SYNC_SETTINGS,
-              ...(local.playbackSyncSettings || {}),
-              ...(remote.playbackSyncSettings || {}),
-            }
-          : {
-              ...DEFAULT_PLAYBACK_SYNC_SETTINGS,
-              ...(remote.playbackSyncSettings || {}),
-              ...(local.playbackSyncSettings || {}),
-            }
+        playbackSyncFieldMerged.merged as Partial<PlaybackSyncSettings>
       )
     : undefined;
 
@@ -1622,6 +2612,10 @@ export function mergeConfigDataWithReport(
     ...(mergedPlaybackSyncSettings ? { playbackSyncSettings: mergedPlaybackSyncSettings } : {}),
     ...(mergedWatchHistoryLedger !== undefined ? { watchHistoryLedger: mergedWatchHistoryLedger } : {}),
     ...(Object.keys(mergedSecTs).length > 0 ? { sectionUpdatedAt: mergedSecTs } : {}),
+    ...(Object.keys(mergedFieldTs).length > 0 ? { fieldUpdatedAt: mergedFieldTs } : {}),
+    ...(blockedWordsMerged.meta && Object.keys(blockedWordsMerged.meta).length > 0
+      ? { blockedWordUpdatedAt: blockedWordsMerged.meta }
+      : {}),
     ...(Object.keys(mergedMapEntryTs).length > 0 ? { mapEntryUpdatedAt: mergedMapEntryTs } : {}),
     ...(Object.keys(mergedTombstones).length > 0 ? { tombstones: mergedTombstones } : {}),
   };
@@ -1633,7 +2627,12 @@ export function mergeConfigDataWithReport(
     cfg: NoctaConfigData,
     stripWatchHistory: boolean
   ): NoctaConfigData => {
-    const clone: NoctaConfigData = { ...cfg };
+    const clone: NoctaConfigData = {
+      ...cfg,
+      seriesOffsets: nonEmptyRecordOrUndefined(cfg.seriesOffsets),
+      seriesDanmakuBindings: nonEmptyRecordOrUndefined(cfg.seriesDanmakuBindings),
+      embyCollectedHosts: nonEmptyRecordOrUndefined(cfg.embyCollectedHosts),
+    };
     delete clone.schemaVersion;
     if (stripWatchHistory) {
       delete clone.watchHistoryLedger;
@@ -1655,8 +2654,8 @@ export function mergeConfigDataWithReport(
     stripLocalDiffMeta(merged, !mergedWantsCloudLedger)
   );
   const remoteChanged = !deepEqual(
-    normalizeForRemoteDiff(rawRemote, validServerIds, validDanmuIds),
-    normalizeForRemoteDiff(merged, validServerIds, validDanmuIds)
+    normalizeForRemoteDiff(rawRemote, validServerIds, validDanmuIds, merged),
+    normalizeForRemoteDiff(merged, validServerIds, validDanmuIds, rawRemote)
   );
   const serversOrProxyChanged =
     !deepEqual(

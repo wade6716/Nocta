@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
+  AlertCircle,
   Check,
   CheckCircle2,
   Activity,
@@ -21,8 +22,13 @@ import {
 } from 'lucide-react';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useDanmuStore } from '../../stores/useDanmuStore';
+import { usePlayerStore } from '../../stores/usePlayerStore';
 import { CrossServerSyncPanel } from '../../components/settings/CrossServerSyncPanel';
-import { useSyncStore, SyncProviderType } from '../../stores/useSyncStore';
+import {
+  hasConfiguredSyncEndpoint,
+  useSyncStore,
+  SyncProviderType,
+} from '../../stores/useSyncStore';
 import {
   exportLocalConfig,
   parseBackupPayload,
@@ -39,6 +45,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 export const SyncTab: React.FC = () => {
   const embyServerCount = useAuthStore((s) => s.servers.length);
   const danmuServerCount = useDanmuStore((s) => s.servers.length);
+  const skipSegmentCount = usePlayerStore((s) => Object.keys(s.skipSegments).length);
   // 导出导入与多端同步状态
   const syncStore = useSyncStore(
     useShallow((s) => ({
@@ -51,6 +58,7 @@ export const SyncTab: React.FC = () => {
       lastSyncMessage: s.lastSyncMessage,
       lastSyncStatus: s.lastSyncStatus,
       lastSyncTime: s.lastSyncTime,
+      pendingLocalDirtyAt: s.pendingLocalDirtyAt,
       provider: s.provider,
       s3: s.s3,
       smb: s.smb,
@@ -63,6 +71,7 @@ export const SyncTab: React.FC = () => {
       webdav: s.webdav,
     }))
   );
+  const hasConfiguredEndpoint = hasConfiguredSyncEndpoint(syncStore);
   const [exportIncludeSecrets, setExportIncludeSecrets] = useState(true);
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [exporting, setExporting] = useState(false);
@@ -245,7 +254,7 @@ export const SyncTab: React.FC = () => {
         source: 'file_import',
       });
       setImportSuccessMsg(
-        `导入成功！已应用 ${stats.serverCount} 个服务器、${stats.danmuServerCount} 个弹幕节点、${stats.bindingCount} 个弹幕绑定`
+        `导入成功！已应用 ${stats.serverCount} 个服务器、${stats.danmuServerCount} 个弹幕节点、${stats.bindingCount} 个弹幕绑定、${stats.skipSegmentCount} 条片头片尾`
       );
     } catch (err: any) {
       setImportError(err.message || '导入配置失败');
@@ -275,8 +284,37 @@ export const SyncTab: React.FC = () => {
 
   const handleSyncNow = async (mode: 'smart_merge' | 'upload_only' | 'download_only') => {
     setSyncActionMsg(null);
+    const wasDisabled = !useSyncStore.getState().enabled;
     const res = await syncStore.syncNow(mode);
+    if (res.success && wasDisabled && (mode === 'smart_merge' || mode === 'upload_only')) {
+      // 用户手动执行同步成功后自动开启多端同步总开关，彻底避免“显示同步正常但后台未启用”的陷阱
+      syncStore.updateSyncConfig({
+        enabled: true,
+        autoSyncOnStartup: true,
+        autoSyncOnChange: true,
+      });
+      setSyncActionMsg({
+        text: `${res.message}（已为你自动开启多端自动同步）`,
+        ok: true,
+      });
+      return;
+    }
     setSyncActionMsg({ text: res.message, ok: res.success });
+  };
+
+  const handleToggleSyncEnabled = (nextEnabled: boolean) => {
+    if (nextEnabled) {
+      const ensureAutoFlags =
+        !syncStore.autoSyncOnStartup && !syncStore.autoSyncOnChange
+          ? { autoSyncOnStartup: true, autoSyncOnChange: true }
+          : {};
+      syncStore.updateSyncConfig({ enabled: true, ...ensureAutoFlags });
+      if (hasConfiguredEndpoint && !syncStore.isSyncing) {
+        void handleSyncNow('smart_merge');
+      }
+    } else {
+      syncStore.updateSyncConfig({ enabled: false });
+    }
   };
 
   return (
@@ -319,7 +357,7 @@ export const SyncTab: React.FC = () => {
                         <div className="flex justify-between">
                           <span>包含数据概览：</span>
                           <span className="text-gray-300 font-mono">
-                            {embyServerCount} 个服务器 · {danmuServerCount} 个弹幕源
+                            {embyServerCount} 个服务器 · {danmuServerCount} 个弹幕源 · {skipSegmentCount} 条片头片尾
                           </span>
                         </div>
                       </div>
@@ -640,13 +678,32 @@ export const SyncTab: React.FC = () => {
                       <input
                         type="checkbox"
                         checked={syncStore.enabled}
-                        onChange={(e) => syncStore.updateSyncConfig({ enabled: e.target.checked })}
+                        onChange={(e) => handleToggleSyncEnabled(e.target.checked)}
                         className="rounded border-white/20 text-primary focus:ring-primary accent-primary"
                       />
                       <span className="font-semibold text-white">启用配置同步</span>
                     </label>
                   </div>
                 </div>
+
+                {!syncStore.enabled && hasConfiguredEndpoint && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300">
+                    <div className="flex items-start space-x-2">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        已填写远程同步地址，但尚未勾选<strong>「启用配置同步」</strong>，片头片尾与播放偏好变更不会自动上传或在多设备间拉取。
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleSyncEnabled(true)}
+                      disabled={syncStore.isSyncing}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-semibold text-xs transition cursor-pointer shrink-0 self-start sm:self-center"
+                    >
+                      开启并立即同步
+                    </button>
+                  </div>
+                )}
 
                 {/* 协议选择标签页 */}
                 <div className="flex items-center space-x-2 border-b border-white/10 pb-2">
@@ -955,11 +1012,16 @@ export const SyncTab: React.FC = () => {
                 <div className="bg-white/5 border border-white/10 rounded-xl p-4 space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                     <div className="space-y-1">
-                      <div className="flex items-center space-x-2">
+                      <div className="flex items-center space-x-2 flex-wrap gap-y-1">
                         <span className="text-gray-400">同步状态：</span>
-                        {syncStore.lastSyncStatus === 'success' && (
+                        {syncStore.lastSyncStatus === 'success' && syncStore.enabled && (
                           <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-semibold">
-                            同步正常
+                            自动同步已启用
+                          </span>
+                        )}
+                        {syncStore.lastSyncStatus === 'success' && !syncStore.enabled && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-semibold">
+                            仅手动同步（自动同步未开启）
                           </span>
                         )}
                         {syncStore.lastSyncStatus === 'error' && (
@@ -974,9 +1036,16 @@ export const SyncTab: React.FC = () => {
                         )}
                         {syncStore.lastSyncStatus === 'idle' && (
                           <span className="px-2 py-0.5 rounded-full bg-gray-500/20 text-gray-400 text-[10px]">
-                            尚未同步
+                            {syncStore.enabled ? '等待同步' : '尚未启用'}
                           </span>
                         )}
+                        {syncStore.pendingLocalDirtyAt &&
+                          !syncStore.isSyncing &&
+                          (syncStore.enabled || hasConfiguredEndpoint) && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px]">
+                              有待推送变更
+                            </span>
+                          )}
                         {syncStore.lastSyncTime && (
                           <span className="text-[10px] text-gray-500">
                             {new Date(syncStore.lastSyncTime).toLocaleString()}
@@ -1086,7 +1155,12 @@ export const SyncTab: React.FC = () => {
 
                     {pendingOverwriteMode === 'download_only' ? (
                       <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-red-500/15 border border-red-500/35 text-xs">
-                        <span className="text-red-300 text-[11px]">确认覆盖本机？</span>
+                        <span className="text-red-300 text-[11px]">
+                          {syncStore.pendingLocalDirtyAt &&
+                          (syncStore.enabled || hasConfiguredEndpoint)
+                            ? '本机有未上传修改，覆盖将丢失！确认覆盖？'
+                            : '确认覆盖本机？'}
+                        </span>
                         <button
                           type="button"
                           onClick={() => {

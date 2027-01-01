@@ -2,17 +2,27 @@ import { MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } f
 import { EmbyChapter, EmbyItem, extractIntroRange, ticksToSeconds } from '../../api/embyClient';
 import { formatTime } from '../../components/player/PlayerOsd';
 import { MiniHudState } from '../../components/player/MiniActionHud';
+import type { SavedServer } from '../../stores/useAuthStore';
 import { getSkipKey, usePlayerStore } from '../../stores/usePlayerStore';
 import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
+import { extractCanonicalProviderIds } from '../../services/watchHistoryLedger';
+import {
+  getCachedSeriesDetailForLedger,
+  getOrFetchSeriesDetailForLedger,
+} from '../../services/watchHistoryRecorder';
 import {
   buildSkipCanonicalKey,
   computeOutroSegmentPatch,
   getNormalizedSkipSeriesName,
+  getSkipSeriesProviderIds,
   getSkipSeriesYear,
+  isSkipSeriesLikeItem,
   OUTRO_AUTO_COUNTDOWN_MS,
   resolveEffectiveOutroStart,
   resolveOutroTriggerSpec,
+  resolveSkipSeasonNumber,
   resolveSkipSegmentsForItem,
+  type SkipSeriesMetadataContext,
 } from '../skipSegmentsUtils';
 import { IPlayerEngine } from '../types';
 
@@ -41,15 +51,20 @@ export interface OutroToastState {
 }
 
 interface UseSkipSegmentsControllerParams {
+  currentServer?: SavedServer | null;
   item: EmbyItem | null;
   itemId?: string;
   initialTime: number;
   effectiveDuration: number;
   chapters: EmbyChapter[];
   isLoadingVideo: boolean;
+  hasFirstFrame?: boolean;
   videoError: string | null;
   initialTimeRef: MutableRefObject<number>;
   lastValidTimeRef: MutableRefObject<number>;
+  preserveInitialTimeOnceRef?: MutableRefObject<boolean>;
+  skipInitialIntroOnceRef?: MutableRefObject<boolean>;
+  userSeekedItemIdRef?: MutableRefObject<string | null>;
   engineRef: MutableRefObject<IPlayerEngine | null>;
   onSeek: (targetSeconds: number) => void;
   onSeekDelta: (delta: number) => void;
@@ -61,15 +76,20 @@ interface UseSkipSegmentsControllerParams {
  * 统一管理片头自动跳过、Emby 章节片头识别、手动片头/片尾标记、片尾倒计时轻提示。
  */
 export function useSkipSegmentsController({
+  currentServer,
   item,
   itemId,
   initialTime,
   effectiveDuration,
   chapters,
   isLoadingVideo,
+  hasFirstFrame = false,
   videoError,
   initialTimeRef,
   lastValidTimeRef,
+  preserveInitialTimeOnceRef,
+  skipInitialIntroOnceRef,
+  userSeekedItemIdRef,
   engineRef,
   onSeek,
   onSeekDelta,
@@ -90,8 +110,57 @@ export function useSkipSegmentsController({
   const outroDismissedRef = useRef(false);
   const outroToastShownRef = useRef(false);
   const initialSkipNoticeKeyRef = useRef('');
+  const didSkipIntroForItemIdRef = useRef<string | null>(null);
+  const playFromStartItemIdRef = useRef<string | null>(null);
+  const itemSessionOpenedAtRef = useRef<number>(Date.now());
   const skipNoticeTimerRef = useRef<number | null>(null);
   const skipOutroRef = useRef<() => void>(() => {});
+
+  const [fetchedParentSeries, setFetchedParentSeries] = useState<EmbyItem | null>(null);
+
+  useEffect(() => {
+    if (!currentServer || !item || item.Type !== 'Episode' || !item.SeriesId) {
+      setFetchedParentSeries(null);
+      return;
+    }
+    const cached = getCachedSeriesDetailForLedger(currentServer, item.SeriesId);
+    if (cached) {
+      setFetchedParentSeries(cached);
+      return;
+    }
+    let cancelled = false;
+    void getOrFetchSeriesDetailForLedger(currentServer, item.SeriesId).then((res) => {
+      if (!cancelled && res) {
+        setFetchedParentSeries(res);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentServer, item?.Id, item?.Type, item?.SeriesId]);
+
+  const seriesContext = useMemo<SkipSeriesMetadataContext | undefined>(() => {
+    const parent =
+      item?.Type === 'Episode' && item.SeriesId
+        ? fetchedParentSeries?.Id === String(item.SeriesId)
+          ? fetchedParentSeries
+          : currentServer
+          ? getCachedSeriesDetailForLedger(currentServer, item.SeriesId)
+          : null
+        : item?.Type === 'Series'
+        ? item
+        : null;
+    if (!parent) return undefined;
+    const seriesProviderIds = extractCanonicalProviderIds(parent.ProviderIds);
+    const seriesYear = getSkipSeriesYear(parent);
+    if (Object.keys(seriesProviderIds).length === 0 && seriesYear === undefined) {
+      return undefined;
+    }
+    return {
+      ...(Object.keys(seriesProviderIds).length > 0 ? { seriesProviderIds } : {}),
+      ...(seriesYear !== undefined ? { seriesYear } : {}),
+    };
+  }, [currentServer, item, fetchedParentSeries]);
 
   const onSeekRef = useRef(onSeek);
   const onSeekDeltaRef = useRef(onSeekDelta);
@@ -99,6 +168,7 @@ export function useSkipSegmentsController({
   const showMiniHudRef = useRef(showMiniHud);
   const effectiveDurationRef = useRef(effectiveDuration);
   const chaptersRef = useRef(chapters);
+  const seriesContextRef = useRef<SkipSeriesMetadataContext | undefined>(seriesContext);
 
   onSeekRef.current = onSeek;
   onSeekDeltaRef.current = onSeekDelta;
@@ -106,15 +176,16 @@ export function useSkipSegmentsController({
   showMiniHudRef.current = showMiniHud;
   effectiveDurationRef.current = effectiveDuration;
   chaptersRef.current = chapters;
+  seriesContextRef.current = seriesContext;
 
   const skipKey = item ? getSkipKey(item) : '';
   const skipMatch = useMemo(
-    () => resolveSkipSegmentsForItem(skipSegments, item),
-    [item, skipSegments]
+    () => resolveSkipSegmentsForItem(skipSegments, item, seriesContext),
+    [item, skipSegments, seriesContext]
   );
   const rawSkipSegments = skipMatch?.segments;
 
-  const isSeries = Boolean(item?.SeriesId || item?.Type === 'Series');
+  const isSeries = isSkipSeriesLikeItem(item);
   const effectiveTotalDuration =
     effectiveDuration || (item ? ticksToSeconds(item.RunTimeTicks || 0) : 0);
   const resolvedOutroStart =
@@ -168,7 +239,11 @@ export function useSkipSegmentsController({
       return { seconds: rawTime, skipped: false };
     }
 
-    const segments = resolveSkipSegmentsForItem(state.skipSegments, currentItem)?.segments;
+    const segments = resolveSkipSegmentsForItem(
+      state.skipSegments,
+      currentItem,
+      seriesContextRef.current
+    )?.segments;
     const runtime = ticksToSeconds(currentItem.RunTimeTicks || 0);
     const manualIntroEnd = segments?.introEnd;
     const itemChapters =
@@ -197,30 +272,138 @@ export function useSkipSegmentsController({
     return { seconds: introEnd, skipped: true };
   }, []);
 
-  // 切换影片/剧集时重置片尾会话级状态
+  // 切换影片/剧集时重置片尾会话级状态（若为同集兄弟条目切换清晰度 preserveInitialTimeOnceRef，则保留已跳过标记防误跳）
   useEffect(() => {
     outroDismissedRef.current = false;
     outroToastShownRef.current = false;
     initialSkipNoticeKeyRef.current = '';
+    didSkipIntroForItemIdRef.current =
+      preserveInitialTimeOnceRef?.current && item?.Id ? item.Id : null;
+    playFromStartItemIdRef.current =
+      skipInitialIntroOnceRef?.current && item?.Id ? item.Id : null;
+    if (userSeekedItemIdRef) {
+      userSeekedItemIdRef.current = null;
+    }
+    itemSessionOpenedAtRef.current = Date.now();
     outroToastRef.current = null;
     setOutroToast(null);
     setOutroRemainingMs(OUTRO_TOAST_MS);
-  }, [item?.Id]);
+  }, [item?.Id, preserveInitialTimeOnceRef, skipInitialIntroOnceRef]);
 
-  // 起播阶段统一处理记忆进度与自动跳过片头
   useEffect(() => {
+    if (skipInitialIntroOnceRef?.current && item?.Id) {
+      playFromStartItemIdRef.current = item.Id;
+    }
+    if (preserveInitialTimeOnceRef?.current && item?.Id) {
+      didSkipIntroForItemIdRef.current = item.Id;
+    }
+  });
+
+  // 起播阶段统一处理记忆进度与自动跳过片头（切清晰度版本 / 从头播放时严格保留目标秒数，不覆写为 introEnd）
+  useEffect(() => {
+    if (
+      preserveInitialTimeOnceRef?.current ||
+      skipInitialIntroOnceRef?.current ||
+      (item?.Id && playFromStartItemIdRef.current === item.Id)
+    ) {
+      initialTimeRef.current = initialTime;
+      lastValidTimeRef.current = initialTime;
+      return;
+    }
+
     const resolved = resolveInitialPlaybackTime(initialTime);
     initialTimeRef.current = resolved.seconds;
     lastValidTimeRef.current = resolved.seconds;
 
     if (resolved.skipped && item) {
+      didSkipIntroForItemIdRef.current = item.Id;
       const noticeKey = `${item.Id}:${resolved.seconds}`;
       if (initialSkipNoticeKeyRef.current !== noticeKey) {
         initialSkipNoticeKeyRef.current = noticeKey;
         showSkipNotice(`已跳过片头 → ${formatTime(resolved.seconds)}`);
       }
     }
-  }, [initialTime, item?.Id, itemId, resolveInitialPlaybackTime, showSkipNotice, initialTimeRef, lastValidTimeRef]);
+  }, [
+    initialTime,
+    item?.Id,
+    itemId,
+    resolveInitialPlaybackTime,
+    showSkipNotice,
+    initialTimeRef,
+    lastValidTimeRef,
+    preserveInitialTimeOnceRef,
+    skipInitialIntroOnceRef,
+  ]);
+
+  // 异步元数据回填（enrichCurrentItem / 父剧集 ProviderIds / 启动云同步拉取）后的片头自动补跳：
+  // 解决首屏缺 SeriesId 或刚拉下远端片头标记时引擎已从 0:00 开播导致漏跳片头的问题
+  useEffect(() => {
+    if (
+      !item?.Id ||
+      !skipSettings.skipIntroEnabled ||
+      !hasFirstFrame ||
+      isLoadingVideo ||
+      videoError
+    ) {
+      return;
+    }
+    if (
+      didSkipIntroForItemIdRef.current === item.Id ||
+      playFromStartItemIdRef.current === item.Id ||
+      userSeekedItemIdRef?.current === item.Id ||
+      preserveInitialTimeOnceRef?.current ||
+      skipInitialIntroOnceRef?.current
+    ) {
+      return;
+    }
+    // 仅在起播后 12 秒窗口内触发补跳，避免观影中途回拖或手动标记时误跳
+    if (Date.now() - itemSessionOpenedAtRef.current > 12_000) {
+      return;
+    }
+    const introEnd = rawSkipSegments?.introEnd;
+    if (typeof introEnd !== 'number' || !Number.isFinite(introEnd) || introEnd <= 1) {
+      return;
+    }
+    const total = effectiveDuration || ticksToSeconds(item.RunTimeTicks || 0);
+    if (total > 0 && introEnd >= total - 5) {
+      return;
+    }
+    if (initialTime >= introEnd - 1) {
+      return;
+    }
+    const liveSec = Math.max(
+      0,
+      lastValidTimeRef.current ||
+        engineRef.current?.currentTime ||
+        usePlaybackTimeStore.getState().currentTime ||
+        0
+    );
+    if (liveSec >= Math.min(12, introEnd - 1.5)) {
+      return;
+    }
+
+    didSkipIntroForItemIdRef.current = item.Id;
+    const noticeKey = `${item.Id}:${introEnd}`;
+    initialSkipNoticeKeyRef.current = noticeKey;
+    onSeekRef.current(introEnd);
+    showSkipNotice(`已跳过片头 → ${formatTime(introEnd)}`);
+  }, [
+    item?.Id,
+    item?.RunTimeTicks,
+    rawSkipSegments?.introEnd,
+    skipSettings.skipIntroEnabled,
+    hasFirstFrame,
+    isLoadingVideo,
+    videoError,
+    initialTime,
+    effectiveDuration,
+    showSkipNotice,
+    lastValidTimeRef,
+    preserveInitialTimeOnceRef,
+    skipInitialIntroOnceRef,
+    userSeekedItemIdRef,
+    engineRef,
+  ]);
 
   // 同步于真实 onTimeUpdate 检查片尾起点（不依赖 React 节流时钟）
   const checkOutroAtTime = useCallback((cur: number, dur: number) => {
@@ -242,10 +425,11 @@ export function useSkipSegmentsController({
     }
     const currentItem = state.item;
     const segments = currentItem
-      ? resolveSkipSegmentsForItem(state.skipSegments, currentItem)?.segments
+      ? resolveSkipSegmentsForItem(state.skipSegments, currentItem, seriesContextRef.current)
+          ?.segments
       : undefined;
     const total = dur || (currentItem ? ticksToSeconds(currentItem.RunTimeTicks || 0) : 0);
-    const isCurrentSeries = Boolean(currentItem?.SeriesId || currentItem?.Type === 'Series');
+    const isCurrentSeries = isSkipSeriesLikeItem(currentItem);
     const liveChapters =
       chaptersRef.current.length > 0 ? chaptersRef.current : currentItem?.Chapters;
     const outroStart =
@@ -330,12 +514,16 @@ export function useSkipSegmentsController({
         return;
       }
 
-      const existingMatch = resolveSkipSegmentsForItem(state.skipSegments, item);
+      const existingMatch = resolveSkipSegmentsForItem(
+        state.skipSegments,
+        item,
+        seriesContextRef.current
+      );
       const existingSegments = existingMatch?.segments;
       const existingOutro = resolveEffectiveOutroStart(
         existingSegments,
         total,
-        Boolean(item.SeriesId || item.Type === 'Series')
+        isSkipSeriesLikeItem(item)
       );
       if (existingOutro !== undefined && seconds >= existingOutro - 1) {
         showSkipNotice('片头结束必须早于已标记的片尾开始');
@@ -343,10 +531,19 @@ export function useSkipSegmentsController({
       }
 
       const rounded = Math.round(seconds);
-      const canonicalKey = buildSkipCanonicalKey(item) || existingSegments?.canonicalKey;
+      const canonicalKey =
+        buildSkipCanonicalKey(item, seriesContextRef.current) || existingSegments?.canonicalKey;
       const seriesName = getNormalizedSkipSeriesName(item) || existingSegments?.seriesName;
       const directExisting = state.skipSegments[skipKey];
-      const seriesYear = getSkipSeriesYear(item) ?? directExisting?.seriesYear;
+      const seasonNumber = resolveSkipSeasonNumber(item) ?? directExisting?.seasonNumber;
+      const seriesProviderIds =
+        getSkipSeriesProviderIds(item, seriesContextRef.current) ??
+        existingSegments?.seriesProviderIds ??
+        directExisting?.seriesProviderIds;
+      const seriesYear =
+        getSkipSeriesYear(item, seriesContextRef.current) ??
+        existingSegments?.seriesYear ??
+        directExisting?.seriesYear;
       const migratedOutroTs =
         existingSegments?.outroUpdatedAt ??
         (existingSegments?.updatedAt && existingSegments.updatedAt > 0
@@ -356,10 +553,11 @@ export function useSkipSegmentsController({
         (directExisting?.outroStart === undefined && existingSegments?.outroStart !== undefined) ||
         (directExisting?.outroOffsetFromEnd === undefined &&
           existingSegments?.outroOffsetFromEnd !== undefined);
+      didSkipIntroForItemIdRef.current = item.Id;
       setSkipSegment(skipKey, {
         itemId: item.Id,
         introEnd: rounded,
-        // 若此前片尾保存在单集键或跨服旧 SeriesId 键下，合并迁移到主存储键并保留原片尾时间戳防止虚高
+        // 若此前片尾保存在同季单集键或跨服同季旧键下，合并迁移到主存储键并保留原片尾时间戳防止虚高
         ...(directExisting?.outroStart === undefined && existingSegments?.outroStart !== undefined
           ? { outroStart: existingSegments.outroStart }
           : {}),
@@ -372,6 +570,8 @@ export function useSkipSegmentsController({
           : {}),
         ...(canonicalKey ? { canonicalKey } : {}),
         ...(seriesName ? { seriesName } : {}),
+        ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+        ...(seriesProviderIds ? { seriesProviderIds } : {}),
         ...(seriesYear !== undefined ? { seriesYear } : {}),
       });
       showSkipNotice(`片头结束已标记：${formatTime(rounded)}`);
@@ -401,7 +601,11 @@ export function useSkipSegmentsController({
         return;
       }
 
-      const existingMatch = resolveSkipSegmentsForItem(state.skipSegments, item);
+      const existingMatch = resolveSkipSegmentsForItem(
+        state.skipSegments,
+        item,
+        seriesContextRef.current
+      );
       const existingSegments = existingMatch?.segments;
       const existingIntro = existingSegments?.introEnd;
       if (existingIntro !== undefined && seconds <= existingIntro + 1) {
@@ -409,12 +613,21 @@ export function useSkipSegmentsController({
         return;
       }
 
-      const isCurrentSeries = Boolean(item.SeriesId || item.Type === 'Series');
+      const isCurrentSeries = isSkipSeriesLikeItem(item);
       const patch = computeOutroSegmentPatch(seconds, total, item.Id, isCurrentSeries);
-      const canonicalKey = buildSkipCanonicalKey(item) || existingSegments?.canonicalKey;
+      const canonicalKey =
+        buildSkipCanonicalKey(item, seriesContextRef.current) || existingSegments?.canonicalKey;
       const seriesName = getNormalizedSkipSeriesName(item) || existingSegments?.seriesName;
       const directExisting = state.skipSegments[skipKey];
-      const seriesYear = getSkipSeriesYear(item) ?? directExisting?.seriesYear;
+      const seasonNumber = resolveSkipSeasonNumber(item) ?? directExisting?.seasonNumber;
+      const seriesProviderIds =
+        getSkipSeriesProviderIds(item, seriesContextRef.current) ??
+        existingSegments?.seriesProviderIds ??
+        directExisting?.seriesProviderIds;
+      const seriesYear =
+        getSkipSeriesYear(item, seriesContextRef.current) ??
+        existingSegments?.seriesYear ??
+        directExisting?.seriesYear;
       const migratedIntroTs =
         existingSegments?.introUpdatedAt ??
         (existingSegments?.updatedAt && existingSegments.updatedAt > 0
@@ -424,7 +637,7 @@ export function useSkipSegmentsController({
         directExisting?.introEnd === undefined && existingSegments?.introEnd !== undefined;
       setSkipSegment(skipKey, {
         ...patch,
-        // 若此前片头保存在单集键或跨服旧 SeriesId 键下，合并迁移到主存储键并保留原片头时间戳防止虚高
+        // 若此前片头保存在同季单集键或跨服同季旧键下，合并迁移到主存储键并保留原片头时间戳防止虚高
         ...(directExisting?.introEnd === undefined && existingSegments?.introEnd !== undefined
           ? { introEnd: existingSegments.introEnd }
           : {}),
@@ -433,6 +646,8 @@ export function useSkipSegmentsController({
           : {}),
         ...(canonicalKey ? { canonicalKey } : {}),
         ...(seriesName ? { seriesName } : {}),
+        ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+        ...(seriesProviderIds ? { seriesProviderIds } : {}),
         ...(seriesYear !== undefined ? { seriesYear } : {}),
       });
       outroToastShownRef.current = false;
@@ -450,7 +665,11 @@ export function useSkipSegmentsController({
     (field: 'introEnd' | 'outroStart') => {
       if (!skipKey) return;
       const state = usePlayerStore.getState();
-      const matched = resolveSkipSegmentsForItem(state.skipSegments, item);
+      const matched = resolveSkipSegmentsForItem(
+        state.skipSegments,
+        item,
+        seriesContextRef.current
+      );
       const keysToClear = new Set<string>([skipKey]);
       if (item?.Id) {
         keysToClear.add(`item_${item.Id}`);
@@ -501,11 +720,28 @@ export function useSkipSegmentsController({
 
   skipOutroRef.current = handleSkipOutro;
 
-  // 检测 Emby 片头区间（显示跳过片头胶囊）
-  const introRange = useMemo(
+  // 检测片头区间（优先结合手动标记片头，回退 Emby 章节片头，确保浅续播/冷开场/关闭自动跳片头时仍显示「跳过片头」胶囊）
+  const chapterIntroRange = useMemo(
     () => extractIntroRange(chapters, effectiveDuration),
     [chapters, effectiveDuration]
   );
+
+  const introRange = useMemo(() => {
+    const manualIntroEnd = currentSkipSegments?.introEnd;
+    if (
+      typeof manualIntroEnd === 'number' &&
+      Number.isFinite(manualIntroEnd) &&
+      manualIntroEnd > 3 &&
+      (effectiveDuration <= 0 || manualIntroEnd < effectiveDuration - 5)
+    ) {
+      const start =
+        chapterIntroRange && chapterIntroRange.start < manualIntroEnd - 3
+          ? chapterIntroRange.start
+          : 0;
+      return { start, end: manualIntroEnd };
+    }
+    return chapterIntroRange;
+  }, [currentSkipSegments?.introEnd, chapterIntroRange, effectiveDuration]);
 
   const showSkipIntro = usePlaybackTimeStore((s) =>
     Boolean(

@@ -390,33 +390,32 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // 离开播放页后标记播放进度脏状态，供首页与继续观看静默刷新最新进度
+  // 离开播放页后标记播放进度脏状态，供首页与继续观看静默刷新最新进度；
+  // 进入详情页或播放页时若距上次多端同步已超过 45 秒（或存在未推送脏标记），后台静默同步最新片头片尾与进度
   const prevPathRef = useRef(location.pathname);
   useEffect(() => {
     const prevPath = prevPathRef.current;
-    if (prevPath.startsWith('/player') && !location.pathname.startsWith('/player')) {
+    const nextPath = location.pathname;
+    if (prevPath.startsWith('/player') && !nextPath.startsWith('/player')) {
       useMediaStore.getState().markPlaybackDirty();
     }
-    prevPathRef.current = location.pathname;
+    const enteringDetail = !prevPath.startsWith('/detail') && nextPath.startsWith('/detail');
+    const enteringPlayer = !prevPath.startsWith('/player') && nextPath.startsWith('/player');
+    if (enteringDetail || enteringPlayer) {
+      void useSyncStore.getState().syncIfNeeded({
+        minIntervalMs: 45_000,
+        reason: enteringPlayer ? 'enter_player' : 'enter_detail',
+      });
+    }
+    prevPathRef.current = nextPath;
   }, [location.pathname]);
 
-  // 应用启动时自动拉取并合并多端配置
+  // 应用启动时自动拉取并合并多端配置（含补推上次关窗前未完成的本地变更）
   useEffect(() => {
-    const { enabled, autoSyncOnStartup, syncNow } = useSyncStore.getState();
-    if (enabled && autoSyncOnStartup) {
-      console.log('[Nocta Sync] 正在执行启动自动同步...');
-      syncNow('smart_merge')
-        .then((res) => {
-          if (res.success) {
-            console.log('[Nocta Sync] 启动同步成功:', res.message);
-          } else {
-            console.warn('[Nocta Sync] 启动同步未完成:', res.message);
-          }
-        })
-        .catch((err) => {
-          console.error('[Nocta Sync] 启动同步异常:', err);
-        });
-    }
+    void useSyncStore.getState().syncIfNeeded({
+      minIntervalMs: 0,
+      reason: 'app_startup',
+    });
   }, []);
 
   // 应用启动 3 秒后静默检查客户端更新（不阻塞首页加载）

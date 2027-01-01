@@ -13,7 +13,9 @@ import {
   hasActiveSkipSegments,
   mergeSkipSegmentEntries,
   sanitizeSkipSegmentsRecord,
+  type SkipSegmentItemLike,
 } from '../player/skipSegmentsUtils';
+import type { CanonicalProviderIds } from '../services/watchHistoryLedger';
 import { HwdecMode, ToneMappingMode, VideoAspectPreset } from '../player/types';
 import {
   clampSubtitleBackOpacity,
@@ -154,6 +156,10 @@ export interface SkipSegments {
   canonicalKey?: string;
   /** 规范化剧集名（辅助跨服匹配） */
   seriesName?: string;
+  /** 剧集季号（0 为特别篇/OVA，1+ 为正片季；防跨季冲撞） */
+  seasonNumber?: number;
+  /** 父级剧集外部刮削 ID（TMDB/TVDB/IMDb/Bangumi，仅取自 Series） */
+  seriesProviderIds?: CanonicalProviderIds;
   /** 剧集首播/制作年份（仅来自 item.Type === 'Series'，严禁取分集年份；防止同名翻拍剧集误匹配） */
   seriesYear?: number;
   updatedAt: number;
@@ -171,7 +177,7 @@ export const DEFAULT_SKIP_SETTINGS: SkipSettings = {
   skipOutroAction: 'auto',
 };
 
-export function getSkipKey(item: { Id: string; SeriesId?: string | number; Type?: string }): string {
+export function getSkipKey(item: SkipSegmentItemLike): string {
   return getSkipStorageKey(item);
 }
 
@@ -985,6 +991,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       const nextSeriesId = cur.SeriesId || detail.SeriesId;
       const nextSeriesName = cur.SeriesName || detail.SeriesName;
       const nextSeasonId = cur.SeasonId || detail.SeasonId;
+      const nextSeasonName = cur.SeasonName || detail.SeasonName;
+      const nextParentId = cur.ParentId || detail.ParentId;
       const nextParentIndex =
         cur.ParentIndexNumber !== undefined ? cur.ParentIndexNumber : detail.ParentIndexNumber;
       const nextIndex = cur.IndexNumber !== undefined ? cur.IndexNumber : detail.IndexNumber;
@@ -1002,6 +1010,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         nextSeriesId === cur.SeriesId &&
         nextSeriesName === cur.SeriesName &&
         nextSeasonId === cur.SeasonId &&
+        nextSeasonName === cur.SeasonName &&
+        nextParentId === cur.ParentId &&
         nextParentIndex === cur.ParentIndexNumber &&
         nextIndex === cur.IndexNumber &&
         nextProdYear === cur.ProductionYear &&
@@ -1019,6 +1029,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           SeriesId: nextSeriesId,
           SeriesName: nextSeriesName,
           SeasonId: nextSeasonId,
+          SeasonName: nextSeasonName,
+          ParentId: nextParentId,
           ParentIndexNumber: nextParentIndex,
           IndexNumber: nextIndex,
           ProductionYear: nextProdYear,

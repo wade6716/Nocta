@@ -1,4 +1,8 @@
-import { readStorageRaw, writeStorageRaw } from '../utils/storageAdapter';
+import {
+  readStorageRaw,
+  removeStorageKey,
+  writeStorageRaw,
+} from '../utils/storageAdapter';
 // src/stores/useSyncStore.ts
 
 import { create } from 'zustand';
@@ -42,6 +46,8 @@ export interface SyncState {
   lastSyncStatus: 'success' | 'error' | 'idle' | 'syncing';
   lastSyncMessage: string | null;
   lastSyncDiffSummary: string | null;
+  /** 本地存在尚未成功推送至远端的配置变更时间戳（持久化防关窗/断网丢失） */
+  pendingLocalDirtyAt: number | null;
 
   // Actions
   updateSyncConfig: (partial: Partial<Omit<SyncState, 'webdav' | 's3' | 'smb'>>) => void;
@@ -52,13 +58,59 @@ export interface SyncState {
   syncNow: (
     mode?: 'smart_merge' | 'upload_only' | 'download_only'
   ) => Promise<{ success: boolean; message: string }>;
+  syncIfNeeded: (options?: {
+    minIntervalMs?: number;
+    reason?: string;
+  }) => Promise<void>;
 }
 
 const SYNC_CONFIG_KEY = 'nocta_sync_configuration_v1';
+const SYNC_DIRTY_AT_KEY = 'nocta_sync_dirty_at_v1';
 const AUTO_SYNC_DEBOUNCE_MS = 4000;
 const AUTO_SYNC_FAST_DEBOUNCE_MS = 300;
 const AUTO_SYNC_TRAILING_MS = 1200;
+const AUTO_PULL_DEFAULT_COOLDOWN_MS = 60_000;
+const DIRTY_RETRY_MIN_COOLDOWN_MS = 5_000;
 const MAX_FUTURE_CLOCK_SKEW_MS = 300_000;
+
+export function hasConfiguredSyncEndpoint(
+  state: Pick<SyncState, 'provider' | 'webdav' | 's3' | 'smb'>
+): boolean {
+  switch (state.provider) {
+    case 'webdav':
+      return Boolean(state.webdav?.url?.trim());
+    case 's3':
+      return Boolean(
+        state.s3?.endpoint?.trim() &&
+          state.s3?.bucket?.trim() &&
+          state.s3?.accessKeyId?.trim()
+      );
+    case 'smb':
+      return Boolean(state.smb?.host?.trim() && state.smb?.share?.trim());
+    default:
+      return false;
+  }
+}
+
+function readPersistedDirtyAt(): number | null {
+  try {
+    const raw = readStorageRaw(SYNC_DIRTY_AT_KEY);
+    if (!raw) return null;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? Math.floor(num) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedDirtyAt(ts: number | null): void {
+  if (isOsdOverlayWindow()) return;
+  if (ts && Number.isFinite(ts) && ts > 0) {
+    writeStorageRaw(SYNC_DIRTY_AT_KEY, String(Math.floor(ts)));
+  } else {
+    removeStorageKey(SYNC_DIRTY_AT_KEY);
+  }
+}
 
 function clampSyncTimestamp(...candidates: Array<number | undefined | null>): number {
   const now = Date.now();
@@ -99,6 +151,7 @@ let autoSyncTimerHighPriority = false;
 let pendingAutoSync = false;
 let pendingAutoSyncFast = false;
 let pendingFailedRetryUsed = false;
+let lastAutoReconcileAttemptAt = 0;
 
 function cancelScheduledAutoSync() {
   if (autoSyncTimer) {
@@ -141,25 +194,39 @@ const DEFAULT_SMB: SmbConfig = {
 };
 
 function loadInitialSyncState() {
+  const pendingLocalDirtyAt = readPersistedDirtyAt();
   try {
     const raw = readStorageRaw(SYNC_CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      const autoSyncOnStartup = parsed.autoSyncOnStartup ?? false;
-      return {
+      const alreadyMigratedV2 = parsed.syncDefaultsMigratedV2 === true;
+      // v2 默认迁移：修复旧版 autoSyncOnStartup 默认为 false（且连带导致 autoSyncOnChange 回退为 false）造成多设备不拉取远端的问题；
+      // 迁移标记落盘后，完整尊重用户后续显式取消勾选的选择。
+      const autoSyncOnStartup = alreadyMigratedV2
+        ? (parsed.autoSyncOnStartup ?? true)
+        : true;
+      const autoSyncOnChange = alreadyMigratedV2
+        ? (parsed.autoSyncOnChange ?? true)
+        : true;
+      const loaded = {
         enabled: parsed.enabled ?? false,
-        provider: parsed.provider ?? 'webdav',
+        provider: (parsed.provider ?? 'webdav') as SyncProviderType,
         webdav: { ...DEFAULT_WEBDAV, ...(parsed.webdav || {}) },
         s3: { ...DEFAULT_S3, ...(parsed.s3 || {}) },
         smb: { ...DEFAULT_SMB, ...(parsed.smb || {}) },
         encryptionPassphrase: parsed.encryptionPassphrase ?? '',
         autoSyncOnStartup,
-        autoSyncOnChange: parsed.autoSyncOnChange ?? autoSyncOnStartup,
+        autoSyncOnChange,
         lastSyncTime: parsed.lastSyncTime ?? null,
-        lastSyncStatus: parsed.lastSyncStatus ?? 'idle',
+        lastSyncStatus: (parsed.lastSyncStatus ?? 'idle') as SyncState['lastSyncStatus'],
         lastSyncMessage: parsed.lastSyncMessage ?? null,
         lastSyncDiffSummary: parsed.lastSyncDiffSummary ?? null,
+        pendingLocalDirtyAt,
       };
+      if (!alreadyMigratedV2 && !isOsdOverlayWindow()) {
+        persistSyncState(loaded);
+      }
+      return loaded;
     }
   } catch (e) {
     console.error('Failed to load sync store:', e);
@@ -172,18 +239,20 @@ function loadInitialSyncState() {
     s3: DEFAULT_S3,
     smb: DEFAULT_SMB,
     encryptionPassphrase: '',
-    autoSyncOnStartup: false,
+    autoSyncOnStartup: true,
     autoSyncOnChange: true,
     lastSyncTime: null,
     lastSyncStatus: 'idle' as const,
     lastSyncMessage: null,
     lastSyncDiffSummary: null,
+    pendingLocalDirtyAt,
   };
 }
 
 function persistSyncState(state: Partial<SyncState>) {
   try {
     const payload = {
+      syncDefaultsMigratedV2: true,
       enabled: state.enabled,
       provider: state.provider,
       webdav: state.webdav,
@@ -383,13 +452,18 @@ export const useSyncStore = create<SyncState>((set, get) => {
           const msg = '本地配置已成功上传并覆盖远端备份';
           const diffSummary = '单向覆盖上传至远端';
           const now = Date.now();
-          set({
+          const clearDirty = getLocalConfigMutationSeq() === lastHandledMutationSeq;
+          if (clearDirty) {
+            writePersistedDirtyAt(null);
+          }
+          set((prev) => ({
             isSyncing: false,
             lastSyncTime: now,
             lastSyncStatus: 'success',
             lastSyncMessage: msg,
             lastSyncDiffSummary: diffSummary,
-          });
+            ...(clearDirty ? { pendingLocalDirtyAt: null } : { pendingLocalDirtyAt: prev.pendingLocalDirtyAt }),
+          }));
           persistSyncState({
             ...get(),
             lastSyncTime: now,
@@ -409,8 +483,9 @@ export const useSyncStore = create<SyncState>((set, get) => {
             passphrase
           );
           const stats = applyConfigToStores(remoteData, 'replace');
+          writePersistedDirtyAt(null);
 
-          const msg = `已从远端拉取并全量还原配置 (${stats.serverCount} 个服务器, ${stats.danmuServerCount} 个弹幕节点, ${stats.bindingCount} 个弹幕绑定)`;
+          const msg = `已从远端拉取并全量还原配置 (${stats.serverCount} 个服务器, ${stats.danmuServerCount} 个弹幕节点, ${stats.bindingCount} 个弹幕绑定, ${stats.skipSegmentCount} 条片头片尾)`;
           const diffSummary = '单向全量还原至本地';
           const now = clampSyncTimestamp(remotePayload.exportedAt);
           set({
@@ -419,6 +494,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
             lastSyncStatus: 'success',
             lastSyncMessage: msg,
             lastSyncDiffSummary: diffSummary,
+            pendingLocalDirtyAt: null,
           });
           persistSyncState({
             ...get(),
@@ -456,13 +532,18 @@ export const useSyncStore = create<SyncState>((set, get) => {
           const msg = '远端尚无配置文件，已自动完成首次全量上传';
           const diffSummary = '首次初始化上传';
           const now = Date.now();
-          set({
+          const clearDirty = getLocalConfigMutationSeq() === lastHandledMutationSeq;
+          if (clearDirty) {
+            writePersistedDirtyAt(null);
+          }
+          set((prev) => ({
             isSyncing: false,
             lastSyncTime: now,
             lastSyncStatus: 'success',
             lastSyncMessage: msg,
             lastSyncDiffSummary: diffSummary,
-          });
+            ...(clearDirty ? { pendingLocalDirtyAt: null } : { pendingLocalDirtyAt: prev.pendingLocalDirtyAt }),
+          }));
           persistSyncState({
             ...get(),
             lastSyncTime: now,
@@ -491,6 +572,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
           serverCount: 0,
           danmuServerCount: 0,
           bindingCount: 0,
+          skipSegmentCount: 0,
           layoutCount: 0,
           blockedWordCount: 0,
         };
@@ -516,6 +598,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
                 serverCount: report.merged.servers.length,
                 danmuServerCount: report.merged.danmuServers.length,
                 bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
+                skipSegmentCount: Object.keys(report.merged.skipSegments || {}).length,
                 layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
                 blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
               };
@@ -550,6 +633,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
                   serverCount: report.merged.servers.length,
                   danmuServerCount: report.merged.danmuServers.length,
                   bindingCount: Object.keys(report.merged.danmakuBindings || {}).length,
+                  skipSegmentCount: Object.keys(report.merged.skipSegments || {}).length,
                   layoutCount: Object.keys(report.merged.videoLayouts || {}).length,
                   blockedWordCount: report.merged.danmakuSettings?.blockedWords?.length || 0,
                 };
@@ -580,7 +664,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
           }
         }
 
-        const summary = `(${finalStats.serverCount} 个服务器, ${finalStats.danmuServerCount} 个弹幕节点, ${finalStats.bindingCount} 个弹幕绑定)`;
+        const summary = `(${finalStats.serverCount} 个服务器, ${finalStats.danmuServerCount} 个弹幕节点, ${finalStats.bindingCount} 个弹幕绑定, ${finalStats.skipSegmentCount} 条片头片尾)`;
         const msg = !anyLocalChanged && !anyRemoteChanged
           ? `双端配置已是最新，无需更新 ${summary}`
           : anyRemoteChanged && !anyLocalChanged
@@ -590,13 +674,19 @@ export const useSyncStore = create<SyncState>((set, get) => {
           : `智能同步完成：已双向合并并写回远端 ${summary}`;
 
         const now = clampSyncTimestamp(initialRemotePayload.exportedAt, uploadedExportedAt);
-        set({
+        const clearDirty =
+          lastHandledMutationSeq >= 0 && getLocalConfigMutationSeq() === lastHandledMutationSeq;
+        if (clearDirty) {
+          writePersistedDirtyAt(null);
+        }
+        set((prev) => ({
           isSyncing: false,
           lastSyncTime: now,
           lastSyncStatus: 'success',
           lastSyncMessage: msg,
           lastSyncDiffSummary: latestDiffSummaryText,
-        });
+          ...(clearDirty ? { pendingLocalDirtyAt: null } : { pendingLocalDirtyAt: prev.pendingLocalDirtyAt }),
+        }));
         persistSyncState({
           ...get(),
           lastSyncTime: now,
@@ -616,6 +706,7 @@ export const useSyncStore = create<SyncState>((set, get) => {
         persistSyncState({ ...get(), lastSyncStatus: 'error', lastSyncMessage: errorMsg });
         return { success: false, message: errorMsg };
       } finally {
+        lastAutoReconcileAttemptAt = Date.now();
         if (syncSucceeded) {
           pendingFailedRetryUsed = false;
           if (lastHandledMutationSeq >= 0 && getLocalConfigMutationSeq() === lastHandledMutationSeq) {
@@ -640,12 +731,55 @@ export const useSyncStore = create<SyncState>((set, get) => {
         }
       }
     },
+
+    syncIfNeeded: async (options) => {
+      if (isOsdOverlayWindow()) return;
+      const state = get();
+      if (!state.enabled || state.isSyncing || !hasConfiguredSyncEndpoint(state)) {
+        return;
+      }
+
+      const hasDirtyToPush = Boolean(state.pendingLocalDirtyAt && state.autoSyncOnChange);
+      const canAutoPull = Boolean(state.autoSyncOnStartup);
+      if (!hasDirtyToPush && !canAutoPull) {
+        return;
+      }
+
+      const now = Date.now();
+      const minIntervalMs =
+        options?.minIntervalMs ?? AUTO_PULL_DEFAULT_COOLDOWN_MS;
+      if (hasDirtyToPush) {
+        // 若存在上次关窗/网络抖动遗留的本地未同步变更，仅做短冷却防风暴后立即补跑双向合并
+        const dirtyCooldown = Math.min(minIntervalMs, DIRTY_RETRY_MIN_COOLDOWN_MS);
+        if (dirtyCooldown > 0 && now - lastAutoReconcileAttemptAt < dirtyCooldown) {
+          return;
+        }
+      } else {
+        const baseline = Math.max(lastAutoReconcileAttemptAt, state.lastSyncTime || 0);
+        if (minIntervalMs > 0 && baseline > 0 && now - baseline < minIntervalMs) {
+          return;
+        }
+      }
+
+      lastAutoReconcileAttemptAt = now;
+      const res = await get().syncNow('smart_merge');
+      if (!res.success) {
+        console.warn(
+          `[Nocta Sync] 自动同步 (${options?.reason || 'auto'}) 未完成:`,
+          res.message
+        );
+      }
+    },
   };
 });
 
-// 仅在主窗口订阅本地配置变更，按优先级防抖自动触发智能合并推送（严禁在 macOS OSD 浮层窗口触发）
+// 仅在主窗口订阅本地配置变更，持久化脏标记并按优先级防抖自动触发智能合并推送（严禁在 macOS OSD 浮层窗口触发）
 if (!isOsdOverlayWindow()) {
   registerLocalConfigMutationListener((reason) => {
+    const dirtyAt = Date.now();
+    writePersistedDirtyAt(dirtyAt);
+    useSyncStore.setState({ pendingLocalDirtyAt: dirtyAt });
+
     const highPriority = HIGH_PRIORITY_SYNC_REASONS.has(reason);
     scheduleDebouncedAutoSync(
       highPriority ? AUTO_SYNC_FAST_DEBOUNCE_MS : AUTO_SYNC_DEBOUNCE_MS,
@@ -653,12 +787,32 @@ if (!isOsdOverlayWindow()) {
     );
   });
 
-  // 仅保留 visibilitychange(hidden) 刷新同步；移除 beforeunload/pagehide 异步 PUT 防止窗口销毁截断远端同步文件
+  // 窗口隐藏时刷出在途防抖推送；窗口恢复可见、重新聚焦或网络重连时按冷却节流自动拉取/补推多端最新配置
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         flushPendingAutoSync();
+      } else if (document.visibilityState === 'visible') {
+        void useSyncStore.getState().syncIfNeeded({
+          minIntervalMs: AUTO_PULL_DEFAULT_COOLDOWN_MS,
+          reason: 'visibility_visible',
+        });
       }
+    });
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', () => {
+      void useSyncStore.getState().syncIfNeeded({
+        minIntervalMs: AUTO_PULL_DEFAULT_COOLDOWN_MS,
+        reason: 'window_focus',
+      });
+    });
+    window.addEventListener('online', () => {
+      void useSyncStore.getState().syncIfNeeded({
+        minIntervalMs: 1_000,
+        reason: 'network_online',
+      });
     });
   }
 }

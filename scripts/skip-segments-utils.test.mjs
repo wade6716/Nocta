@@ -3,13 +3,17 @@ import assert from 'node:assert/strict';
 import {
   buildSkipCanonicalKey,
   computeOutroSegmentPatch,
+  extractEpisodicVideoInfo,
   getSkipSeriesYear,
+  getSkipStorageKey,
+  isSkipSeriesLikeItem,
   mergeSkipSegmentEntries,
   OUTRO_ASK_TOAST_MS,
   OUTRO_AUTO_COUNTDOWN_MS,
   OUTRO_AUTO_LEAD_SECONDS,
   resolveEffectiveOutroStart,
   resolveOutroTriggerSpec,
+  resolveSkipSeasonNumber,
   resolveSkipSegmentsForItem,
   sanitizeSkipSegmentsRecord,
   shouldTriggerAutoNext,
@@ -412,4 +416,252 @@ test('cross-key migration preserves original field timestamps even when primary 
   assert.equal(merged.outroStart, undefined);
   assert.equal(merged.outroOffsetFromEnd, undefined);
   assert.equal(merged.outroUpdatedAt, 2500);
+});
+
+test('per-season isolation prevents Season 2 / Specials (S0) from overwriting Season 1 while keeping legacy v1/v2 fallback for Season 1', () => {
+  const s1Ep = {
+    Id: 'ep-s1e1',
+    Type: 'Episode',
+    SeriesId: '1001',
+    SeriesName: '葬送的芙莉莲',
+    ParentIndexNumber: 1,
+    IndexNumber: 1,
+  };
+  const s2Ep = {
+    Id: 'ep-s2e1',
+    Type: 'Episode',
+    SeriesId: '1001',
+    SeriesName: '葬送的芙莉莲',
+    ParentIndexNumber: 2,
+    IndexNumber: 1,
+  };
+  const spEp = {
+    Id: 'ep-s0e1',
+    Type: 'Episode',
+    SeriesId: '1001',
+    SeriesName: '葬送的芙莉莲',
+    ParentIndexNumber: 0,
+    SeasonName: 'Specials',
+    IndexNumber: 1,
+  };
+
+  assert.equal(getSkipStorageKey(s1Ep), 'series_1001::S1');
+  assert.equal(getSkipStorageKey(s2Ep), 'series_1001::S2');
+  assert.equal(getSkipStorageKey(spEp), 'series_1001::S0');
+
+  const skipSegments = {
+    // 历史遗留未分季记录（无 seasonNumber / 无 ::S1 后缀）
+    series_1001: {
+      itemId: 'ep-legacy',
+      introEnd: 88,
+      outroStart: 1320,
+      outroOffsetFromEnd: 90,
+      canonicalKey: 'series:title:葬送的芙莉莲',
+      seriesName: '葬送的芙莉莲',
+      introUpdatedAt: 1000,
+      outroUpdatedAt: 1000,
+      updatedAt: 1000,
+    },
+    // 第 2 季拥有不同的 OP/ED，且修改时间更晚 (t=5000)
+    'series_1001::S2': {
+      itemId: 'ep-s2e1',
+      introEnd: 105,
+      outroStart: 1360,
+      outroOffsetFromEnd: 75,
+      canonicalKey: buildSkipCanonicalKey(s2Ep),
+      seriesName: '葬送的芙莉莲',
+      seasonNumber: 2,
+      introUpdatedAt: 5000,
+      outroUpdatedAt: 5000,
+      updatedAt: 5000,
+    },
+  };
+
+  // 1. 播放第 1 季时：命中历史遗留 series_1001 (88s)，绝不被更晚标记的第 2 季 (105s) 覆盖！
+  const matchS1 = resolveSkipSegmentsForItem(skipSegments, s1Ep);
+  assert.ok(matchS1);
+  assert.equal(matchS1.segments.introEnd, 88);
+  assert.equal(matchS1.segments.outroOffsetFromEnd, 90);
+  assert.equal(matchS1.allMatchedKeys.includes('series_1001::S2'), false);
+
+  // 2. 播放第 2 季时：仅命中 series_1001::S2 (105s)，不混入第 1 季！
+  const matchS2 = resolveSkipSegmentsForItem(skipSegments, s2Ep);
+  assert.ok(matchS2);
+  assert.equal(matchS2.segments.introEnd, 105);
+  assert.deepEqual(matchS2.allMatchedKeys, ['series_1001::S2']);
+
+  // 3. 播放第 0 季（特别篇/OVA）时：不套用正片季 OP/ED
+  const matchSp = resolveSkipSegmentsForItem(skipSegments, spEp);
+  assert.equal(matchSp, undefined);
+});
+
+test('standalone scraped season Series ("第一季" vs "第二季") isolate properly and align cross-server with multi-season Series S2', () => {
+  // 服务器 B 将第一季、第二季刮削为两个独立 Series（ParentIndexNumber 均为 1）
+  const standaloneS1 = {
+    Id: 'b-s1-ep2',
+    Type: 'Episode',
+    SeriesId: 'srvB_101',
+    SeriesName: '凡人修仙传 第一季',
+    ParentIndexNumber: 1,
+  };
+  const standaloneS2 = {
+    Id: 'b-s2-ep2',
+    Type: 'Episode',
+    SeriesId: 'srvB_202',
+    SeriesName: '凡人修仙传 第二季',
+    ParentIndexNumber: 1,
+  };
+  // 服务器 A 为单剧多季结构，第二季 ParentIndexNumber 为 2
+  const multiSeasonServerAS2 = {
+    Id: 'a-s2-ep5',
+    Type: 'Episode',
+    SeriesId: 'srvA_999',
+    SeriesName: '凡人修仙传',
+    ParentIndexNumber: 2,
+  };
+
+  assert.equal(resolveSkipSeasonNumber(standaloneS1), 1);
+  assert.equal(resolveSkipSeasonNumber(standaloneS2), 2);
+  assert.equal(resolveSkipSeasonNumber(multiSeasonServerAS2), 2);
+
+  const skipSegments = {
+    [getSkipStorageKey(standaloneS1)]: {
+      itemId: standaloneS1.Id,
+      introEnd: 90,
+      canonicalKey: buildSkipCanonicalKey(standaloneS1),
+      seriesName: '凡人修仙传',
+      seasonNumber: 1,
+      introUpdatedAt: 2000,
+      updatedAt: 2000,
+    },
+    [getSkipStorageKey(standaloneS2)]: {
+      itemId: standaloneS2.Id,
+      introEnd: 112,
+      canonicalKey: buildSkipCanonicalKey(standaloneS2),
+      seriesName: '凡人修仙传',
+      seasonNumber: 2,
+      introUpdatedAt: 4000,
+      updatedAt: 4000,
+    },
+  };
+
+  // 独立第一季不被独立第二季覆盖
+  const resS1 = resolveSkipSegmentsForItem(skipSegments, standaloneS1);
+  assert.ok(resS1);
+  assert.equal(resS1.segments.introEnd, 90);
+  assert.deepEqual(resS1.allMatchedKeys, ['series_srvB_101::S1']);
+
+  // 另一台服务器的多季结构 S2 能跨服自动复用独立第二季的标记
+  const resCrossServerS2 = resolveSkipSegmentsForItem(skipSegments, multiSeasonServerAS2);
+  assert.ok(resCrossServerS2);
+  assert.equal(resCrossServerS2.segments.introEnd, 112);
+});
+
+test('cross-server Series ProviderIds match across completely different language titles while respecting season isolation', () => {
+  const serverAEnEp = {
+    Id: 'en-ep1',
+    Type: 'Episode',
+    SeriesId: 'en-100',
+    SeriesName: "Frieren: Beyond Journey's End",
+    ParentIndexNumber: 1,
+  };
+  const serverAContext = {
+    seriesProviderIds: { tmdb: '209867', tvdb: '424536' },
+    seriesYear: 2023,
+  };
+
+  const skipSegments = {
+    [getSkipStorageKey(serverAEnEp)]: {
+      itemId: serverAEnEp.Id,
+      introEnd: 94,
+      outroStart: 1330,
+      outroOffsetFromEnd: 90,
+      canonicalKey: buildSkipCanonicalKey(serverAEnEp, serverAContext),
+      seriesName: 'frierenbeyondjourneysend',
+      seasonNumber: 1,
+      seriesProviderIds: serverAContext.seriesProviderIds,
+      seriesYear: 2023,
+      introUpdatedAt: 6000,
+      outroUpdatedAt: 6000,
+      updatedAt: 6000,
+    },
+  };
+
+  // 设备 B 连接中文刮削服（剧名与英文完全不同，但 TMDB ID 一致）
+  const serverBZhS1 = {
+    Id: 'zh-ep3',
+    Type: 'Episode',
+    SeriesId: 'zh-888',
+    SeriesName: '葬送的芙莉莲',
+    ParentIndexNumber: 1,
+  };
+  const matched = resolveSkipSegmentsForItem(skipSegments, serverBZhS1, {
+    seriesProviderIds: { tmdb: '209867' },
+  });
+  assert.ok(matched);
+  assert.equal(matched.segments.introEnd, 94);
+  assert.equal(matched.segments.outroOffsetFromEnd, 90);
+
+  // 同 TMDB ID 的第 2 季不会误套用第 1 季片头
+  const serverBZhS2 = { ...serverBZhS1, Id: 'zh-s2e1', ParentIndexNumber: 2 };
+  assert.equal(
+    resolveSkipSegmentsForItem(skipSegments, serverBZhS2, {
+      seriesProviderIds: { tmdb: '209867' },
+    }),
+    undefined
+  );
+});
+
+test('unscraped folder Video episodes share skip segments across episodes without colliding standalone movies in a shared folder', () => {
+  const folderEp1 = {
+    Id: 'vid-101',
+    Type: 'Video',
+    ParentId: 'folder-anime',
+    Name: '[ANi] 胆大党 - 01 [1080P][Baha].mkv',
+  };
+  const folderEp2 = {
+    Id: 'vid-102',
+    Type: 'Video',
+    ParentId: 'folder-anime',
+    Name: '[ANi] 胆大党 - 02 [1080P][Baha].mkv',
+  };
+
+  assert.ok(extractEpisodicVideoInfo(folderEp1));
+  assert.equal(isSkipSeriesLikeItem(folderEp1), true);
+  assert.equal(getSkipStorageKey(folderEp1), getSkipStorageKey(folderEp2));
+
+  const segments = {
+    [getSkipStorageKey(folderEp1)]: {
+      itemId: folderEp1.Id,
+      introEnd: 90,
+      outroStart: 1350,
+      outroOffsetFromEnd: 90,
+      canonicalKey: buildSkipCanonicalKey(folderEp1),
+      seriesName: '胆大党',
+      introUpdatedAt: 3000,
+      outroUpdatedAt: 3000,
+      updatedAt: 3000,
+    },
+  };
+  const ep2Match = resolveSkipSegmentsForItem(segments, folderEp2);
+  assert.ok(ep2Match);
+  assert.equal(ep2Match.segments.introEnd, 90);
+  assert.equal(ep2Match.segments.outroOffsetFromEnd, 90);
+
+  // 同一文件夹下的多部独立电影（无分集号特征）必须严格按单文件 item_<Id> 隔离
+  const movieA = {
+    Id: 'mv-a',
+    Type: 'Video',
+    ParentId: 'folder-movies',
+    Name: 'Inception (2010) 2160p.mkv',
+  };
+  const movieB = {
+    Id: 'mv-b',
+    Type: 'Video',
+    ParentId: 'folder-movies',
+    Name: 'Interstellar (2014) 2160p.mkv',
+  };
+  assert.equal(isSkipSeriesLikeItem(movieA), false);
+  assert.equal(getSkipStorageKey(movieA), 'item_mv-a');
+  assert.equal(getSkipStorageKey(movieB), 'item_mv-b');
 });

@@ -55,6 +55,7 @@ export interface ConfigStats {
   serverCount: number;
   danmuServerCount: number;
   bindingCount: number;
+  skipSegmentCount: number;
   layoutCount: number;
   blockedWordCount: number;
 }
@@ -402,6 +403,7 @@ function applyResolvedSnapshotToStores(
     serverCount: resolved.servers?.length || 0,
     danmuServerCount: resolved.danmuServers?.length || 0,
     bindingCount: Object.keys(resolved.danmakuBindings || {}).length,
+    skipSegmentCount: Object.keys(resolved.skipSegments || {}).length,
     layoutCount: Object.keys(resolved.videoLayouts || {}).length,
     blockedWordCount: resolved.danmakuSettings?.blockedWords?.length || 0,
   };

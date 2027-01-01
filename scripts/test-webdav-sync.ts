@@ -371,3 +371,126 @@ test('S3SyncDriver Path-Style always appends /{bucket} even when bucket matches 
   assert.equal(seenUrls[2], 'https://my-vault.oss-cn-hangzhou.aliyuncs.com/nocta/nocta-sync.json');
   assert.equal(seenUrls[3], 'https://my-vault.oss-cn-hangzhou.aliyuncs.com/nocta/nocta-sync.json');
 });
+
+test('syncIfNeeded pushes persisted dirty skipSegments across devices via WebDAV and clears dirty marker on completion', async () => {
+  const storageMap = new Map<string, string>();
+  const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const mockStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+    clear: () => {
+      storageMap.clear();
+    },
+    key: (idx: number) => Array.from(storageMap.keys())[idx] ?? null,
+    get length() {
+      return storageMap.size;
+    },
+  } as Storage;
+  (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+
+  let remoteCloudFile: string | null = null;
+  let putCount = 0;
+  let getCount = 0;
+
+  try {
+    const [{ usePlayerStore }, { useSyncStore }] = await Promise.all([
+      import('../src/stores/usePlayerStore'),
+      import('../src/stores/useSyncStore'),
+    ]);
+
+    // 配置 WebDAV（暂时关闭 autoSyncOnChange 定时器以避免与测试手动触发竞争，验证 dirty 标记与 syncIfNeeded 行为）
+    useSyncStore.getState().updateWebDavConfig({
+      url: 'https://dav.example.com/nocta-multi',
+      username: 'sync-user',
+      password: 'sync-password',
+      fileName: 'nocta-sync.json',
+    });
+    useSyncStore.getState().updateSyncConfig({
+      enabled: true,
+      provider: 'webdav',
+      autoSyncOnStartup: true,
+      autoSyncOnChange: false,
+      encryptionPassphrase: '',
+    });
+
+    // 1. 设备 A 标记了某剧第 1 季片头片尾 -> 应立即落盘持久化 dirty 时间戳
+    usePlayerStore.getState().setSkipSegment('series_777::S1', {
+      itemId: 'ep-777-1',
+      introEnd: 92,
+      outroStart: 1340,
+      outroOffsetFromEnd: 85,
+      canonicalKey: 'series:tmdb:209867::s1',
+      seriesName: '葬送的芙莉莲',
+      seasonNumber: 1,
+      seriesProviderIds: { tmdb: '209867' },
+    });
+    assert.ok(useSyncStore.getState().pendingLocalDirtyAt !== null);
+    assert.ok(storageMap.get('nocta_sync_dirty_at_v1'));
+
+    // 重新允许 autoSyncOnChange，模拟上次关窗未完成上传后新启动执行 syncIfNeeded
+    useSyncStore.getState().updateSyncConfig({ autoSyncOnChange: true });
+
+    await withMockFetch(
+      async (_input, init) => {
+        const method = (init?.method || 'GET').toUpperCase();
+        if (method === 'GET') {
+          getCount += 1;
+          if (!remoteCloudFile) {
+            return new Response(null, { status: 404, statusText: 'Not Found' });
+          }
+          return new Response(remoteCloudFile, { status: 200, statusText: 'OK' });
+        }
+        if (method === 'PUT') {
+          putCount += 1;
+          remoteCloudFile = String(init?.body || '');
+          return new Response(null, { status: 201, statusText: 'Created' });
+        }
+        return new Response(null, { status: 405 });
+      },
+      async () => {
+        await useSyncStore.getState().syncIfNeeded({ minIntervalMs: 0, reason: 'app_startup' });
+        assert.equal(putCount, 1);
+        assert.equal(useSyncStore.getState().pendingLocalDirtyAt, null);
+        assert.equal(storageMap.get('nocta_sync_dirty_at_v1'), undefined);
+        assert.match(useSyncStore.getState().lastSyncMessage || '', /首次全量上传/);
+
+        // 冷却窗口内无新脏数据时，重复窗口聚焦不会制造多余 WebDAV 请求
+        const prevGetCount = getCount;
+        await useSyncStore.getState().syncIfNeeded({
+          minIntervalMs: 60_000,
+          reason: 'window_focus',
+        });
+        assert.equal(getCount, prevGetCount);
+
+        // 2. 模拟设备 B 本地尚无该剧片头片尾，唤醒窗口过冷却期后自动拉取 WebDAV 配置
+        useSyncStore.getState().updateSyncConfig({ autoSyncOnChange: false });
+        usePlayerStore.getState().importPlayerConfigs({ skipSegments: {} }, 'replace');
+        assert.equal(usePlayerStore.getState().skipSegments['series_777::S1'], undefined);
+
+        await useSyncStore.getState().syncIfNeeded({
+          minIntervalMs: 0,
+          reason: 'enter_player',
+        });
+
+        const pulled = usePlayerStore.getState().skipSegments['series_777::S1'];
+        assert.ok(pulled);
+        assert.equal(pulled.introEnd, 92);
+        assert.equal(pulled.outroOffsetFromEnd, 85);
+        assert.equal(pulled.seasonNumber, 1);
+        assert.deepEqual(pulled.seriesProviderIds, { tmdb: '209867' });
+        assert.match(useSyncStore.getState().lastSyncMessage || '', /条片头片尾/);
+      }
+    );
+  } finally {
+    if (prevLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
+    }
+  }
+});

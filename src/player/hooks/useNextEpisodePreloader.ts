@@ -18,7 +18,13 @@ import {
   SkipSegments,
   SkipSettings,
 } from '../../stores/usePlayerStore';
-import { resolveSkipSegmentsForItem } from '../skipSegmentsUtils';
+import {
+  getSkipSeriesYear,
+  resolveSkipSegmentsForItem,
+  type SkipSeriesMetadataContext,
+} from '../skipSegmentsUtils';
+import { extractCanonicalProviderIds } from '../../services/watchHistoryLedger';
+import { getCachedSeriesDetailForLedger } from '../../services/watchHistoryRecorder';
 import { usePlaybackTimeStore } from '../../stores/usePlaybackTimeStore';
 import {
   fetchAndPreparePlaybackSession,
@@ -72,7 +78,8 @@ export function resolveNextPreloadStartSeconds(
   targetItem: EmbyItem,
   skipSegments: Record<string, SkipSegments>,
   skipSettings: SkipSettings,
-  explicitInitialSec?: number
+  explicitInitialSec?: number,
+  seriesContext?: SkipSeriesMetadataContext | null
 ): { startSec: number; skippedIntro: boolean; durationSec: number } {
   const durationSec = ticksToSeconds(targetItem.RunTimeTicks || 0);
   const resumeSec =
@@ -88,7 +95,8 @@ export function resolveNextPreloadStartSeconds(
     };
   }
 
-  const manualIntro = resolveSkipSegmentsForItem(skipSegments, targetItem)?.segments.introEnd;
+  const manualIntro = resolveSkipSegmentsForItem(skipSegments, targetItem, seriesContext)
+    ?.segments.introEnd;
   const chapterIntroRange = extractIntroRange(targetItem.Chapters, durationSec);
   const chapterIntro =
     chapterIntroRange && chapterIntroRange.start <= 5 ? chapterIntroRange.end : undefined;
@@ -165,11 +173,26 @@ export function useNextEpisodePreloader({
     released: boolean;
   } | null>(null);
 
+  const nextSeriesContext = useMemo<SkipSeriesMetadataContext | undefined>(() => {
+    if (!currentServer || !nextEpisode?.SeriesId) return undefined;
+    const parent = getCachedSeriesDetailForLedger(currentServer, nextEpisode.SeriesId);
+    if (!parent) return undefined;
+    const seriesProviderIds = extractCanonicalProviderIds(parent.ProviderIds);
+    const seriesYear = getSkipSeriesYear(parent);
+    if (Object.keys(seriesProviderIds).length === 0 && seriesYear === undefined) {
+      return undefined;
+    }
+    return {
+      ...(Object.keys(seriesProviderIds).length > 0 ? { seriesProviderIds } : {}),
+      ...(seriesYear !== undefined ? { seriesYear } : {}),
+    };
+  }, [currentServer, nextEpisode?.SeriesId]);
+
   // 根据下一集 ID、片头标记与跳过开关动态计算预加载配置指纹（变更时自动作废重算）
   const nextIntroHint = useMemo(() => {
     if (!nextEpisode) return null;
-    return resolveNextPreloadStartSeconds(nextEpisode, skipSegments, skipSettings);
-  }, [nextEpisode, skipSegments, skipSettings]);
+    return resolveNextPreloadStartSeconds(nextEpisode, skipSegments, skipSettings, undefined, nextSeriesContext);
+  }, [nextEpisode, skipSegments, skipSettings, nextSeriesContext]);
 
   const activeLine = getActiveServerLine(currentServer);
   const activeLineProxyMode = activeLine?.proxyMode || 'follow';
@@ -453,7 +476,8 @@ export function useNextEpisodePreloader({
           session.item,
           session.initialTime,
           skipSegments,
-          skipSettings
+          skipSettings,
+          nextSeriesContext
         );
         const mediaDurationSec =
           ticksToSeconds(session.item.RunTimeTicks || 0) || latestState.durationSec;
@@ -622,7 +646,8 @@ function usePlayerStoreSnapshotForIntro(
   item: EmbyItem,
   initialSec: number,
   skipSegments: Record<string, SkipSegments>,
-  skipSettings: SkipSettings
+  skipSettings: SkipSettings,
+  seriesContext?: SkipSeriesMetadataContext
 ) {
-  return resolveNextPreloadStartSeconds(item, skipSegments, skipSettings, initialSec);
+  return resolveNextPreloadStartSeconds(item, skipSegments, skipSettings, initialSec, seriesContext);
 }

@@ -262,6 +262,7 @@ export const PlayerPage: React.FC = () => {
   const pendingSeekRef = useRef<PendingSeekEntry | null>(null);
   const seekSeqCounterRef = useRef(0);
   const preserveInitialTimeOnceRef = useRef(false);
+  const userSeekedItemIdRef = useRef<string | null>(null);
   const [abLoopA, setAbLoopA] = useState<number | null>(null);
   const [abLoopB, setAbLoopB] = useState<number | null>(null);
 
@@ -711,15 +712,20 @@ export const PlayerPage: React.FC = () => {
     handleCancelOutro,
     handleSkipIntro,
   } = useSkipSegmentsController({
+    currentServer,
     item,
     itemId,
     initialTime,
     effectiveDuration,
     chapters,
     isLoadingVideo,
+    hasFirstFrame,
     videoError,
     initialTimeRef,
     lastValidTimeRef,
+    preserveInitialTimeOnceRef,
+    skipInitialIntroOnceRef,
+    userSeekedItemIdRef,
     engineRef,
     onSeek: (target) => seekRef.current(target),
     onSeekDelta: (delta) => seekDeltaRef.current(delta),
@@ -2252,6 +2258,7 @@ export const PlayerPage: React.FC = () => {
     targetSeconds: number,
     opts?: { fromDeltaFlush?: boolean; prevSecondsOverride?: number }
   ) => {
+    userSeekedItemIdRef.current = item?.Id || itemIdRef.current || null;
     markUserSeekActivity();
     if (!opts?.fromDeltaFlush) {
       resetDeltaSeekSession();
@@ -2362,6 +2369,8 @@ export const PlayerPage: React.FC = () => {
       ) {
         return;
       }
+      userSeekedItemIdRef.current =
+        usePlayerStore.getState().item?.Id || itemIdRef.current || null;
       markUserSeekActivity();
       const liveTime = lastValidTimeRef.current ?? usePlaybackTimeStore.getState().currentTime;
       if (deltaSeekOriginTimeRef.current === null) {
